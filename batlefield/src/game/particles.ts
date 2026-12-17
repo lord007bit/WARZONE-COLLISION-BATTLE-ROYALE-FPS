@@ -649,7 +649,22 @@ export class ParticleFX {
     this.setFlashLight(this.scratchVec.set(pos.x, pos.y + 1.5, pos.z), radius * 9, 0.14);
   }
 
-  supplySmoke(pos: THREE.Vector3) {
+  /**
+   * Supply-crate smoke.
+   *
+   * `tall` switches to the phase-5E "pillar": a slower, much larger, higher column
+   * that a player can see across a valley, which is the whole point of a dramatic
+   * drop. Both variants come out of the same fixed pool, so neither allocates.
+   */
+  supplySmoke(pos: THREE.Vector3, tall = false) {
+    if (tall) {
+      this.smoke.emit(pos.x + (Math.random() - 0.5) * 0.6, pos.y + 0.6, pos.z + (Math.random() - 0.5) * 0.6, {
+        count: 3, spread: 0.4, speed: 2.0, up: 7.5,
+        life: [3.2, 5.4], size: [3.0, 6.2],
+        color: [[0.9, 0.16, 0.12], [0.72, 0.09, 0.08]], grav: 0.5, drag: 0.8,
+      });
+      return;
+    }
     this.smoke.emit(pos.x + (Math.random() - 0.5), pos.y + 0.4, pos.z + (Math.random() - 0.5), {
       count: 2, spread: 0.2, speed: 1.2, up: 3.2,
       life: [1.4, 2.6], size: [2.2, 4],

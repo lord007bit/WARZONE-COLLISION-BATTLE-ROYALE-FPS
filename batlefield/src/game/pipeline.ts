@@ -25,6 +25,7 @@ import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import type { AssetManager, SkyKind } from "./assets";
+import { gasGrade } from "./gasmask";
 
 export type QualitySetting = "low" | "medium" | "high";
 
@@ -136,6 +137,8 @@ export class RenderPipeline {
   private height = 1;
   private pixelRatio = 1;
   private disposed = false;
+  /** 0..1 gas exposure, applied to the vignette (task 5F). */
+  private gasAmount = 0;
   private environmentIntensity = 0.4;
   private backgroundIntensity = 0.55;
   private backgroundVisible = true;
@@ -218,6 +221,24 @@ export class RenderPipeline {
     this.bloomPass = null;
     this.vignettePass = null;
     this.outputPass = null;
+  }
+
+  /**
+   * Grades the screen for gas exposure (task 5F).
+   *
+   * 0 is the match's normal vignette, 1 is "you are standing in the cloud": the
+   * tint goes red and the vignette tightens. Called every frame from the zone
+   * damage path, so it only writes two uniforms.
+   */
+  setGasGrade(amount: number): void {
+    const k = Number.isFinite(amount) ? Math.max(0, Math.min(1, amount)) : 0;
+    if (Math.abs(k - this.gasAmount) < 0.002) return;
+    this.gasAmount = k;
+    const grade = gasGrade(k, postBudget(this.quality).vignetteStrength);
+    const pass = this.vignettePass;
+    if (!pass) return;
+    pass.uniforms.uTint.value.setRGB(grade.tint.r, grade.tint.g, grade.tint.b);
+    pass.uniforms.uStrength.value = grade.strength;
   }
 
   setSize(width: number, height: number, pixelRatio?: number): void {

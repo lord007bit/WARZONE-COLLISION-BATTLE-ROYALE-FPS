@@ -24,8 +24,43 @@ import { VehicleManager, Vehicle } from "./vehicles";
 import { Zone } from "./zone";
 import { Player, InputState, PlayerHooks } from "./player";
 import { PerfMonitor } from "./perf";
+import { Aircraft } from "./aircraft";
+import {
+  FLIGHT,
+  advance as advanceInsertion,
+  airspeed,
+  altimeter,
+  atPathEnd,
+  canSkip,
+  createInsertion,
+  dropEta,
+  flightPath,
+  freefallFov,
+  headingOf,
+  insertionView,
+  jumpWindow,
+  normaliseDeg,
+  type InsertionState,
+} from "./insertion";
 import { distanceToRay, type ViewFrame } from "@/lib/project";
 import { chainOnKill, chainTick, isNearMiss, nearMissPan } from "./feedback";
+import {
+  CASH,
+  BUY_ITEMS,
+  MAX_MATCH_CASH,
+  canBuy,
+  credit,
+  formatCash,
+  isBuyItemId,
+  newLedger,
+  payoutFor,
+  purchase,
+  type Ledger,
+} from "@/lib/economy";
+import { CashProps, STATION_RADIUS, StationProps, activeSites, nearestSite, placeCashBundles } from "./stations";
+import { hasThreatMeter, threatLevel } from "./contracts";
+import { maskBar } from "./gasmask";
+import { SELF_REVIVE } from "./revive";
 import {
   FLASH,
   FIRE,
@@ -48,13 +83,14 @@ import { CAMERA_SHAKE_GAIN } from "./feel";
 import { REDUCED_MOTION_SHAKE } from "@/lib/accessibility";
 import { ViewModel } from "./viewmodel";
 import {
-  GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
+  GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats, InsertionReadout,
+  BuyStationView,
   SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
   AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo, NetState, CalloutLine,
 } from "./types";
 import { WEAPONS, ATTACHMENTS, magSizeWith, rarityDmgMult } from "./weaponsData";
 import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, pick, fmtTime } from "./utils";
-import { audio } from "./audio";
+import { audio, type LoopHandle } from "./audio";
 import { PointerControl, type FallbackReason } from "./controls";
 import { GameInitError } from "./capabilities";
 import {
@@ -79,7 +115,7 @@ import {
   eliminationDistance, recapEntries, recordRecap, type DamageRecap,
 } from "./deathRecap";
 import { PeerRenderer } from "./peers";
-import { DEFAULT_KEYBINDS, held, pressed, type Keybinds } from "@/lib/keybinds";
+import { DEFAULT_KEYBINDS, bindingHint, held, pressed, type Keybinds } from "@/lib/keybinds";
 import { CALLOUT_LABELS, CALLOUT_LIMIT, CALLOUT_TTL, type CalloutKind } from "@/lib/accessibility";
 import type {
   LocalStateWire, NetEventType, NetEventWire, PeerWire,
@@ -213,6 +249,48 @@ export class Game {
 
   // match state
   plane = new THREE.Group();
+  /** The hero C-130 and its wingmen (task 5D); null outside a match. */
+  aircraft: Aircraft | null = null;
+  /** Insertion clock + path + drop-point choice (task 5D). */
+  insertion: InsertionState | null = null;
+  /** Drop point chosen on the tactical map before the jump. */
+  dropPointX: number | null = null;
+  dropPointZ: number | null = null;
+  // ---- Phase 5E: economy ----
+  /** The only writer of cash. Everything reads this. */
+  ledger: Ledger = newLedger();
+  /** Cash picked up in the last second, for the HUD's animated delta. */
+  cashDelta = 0;
+  private cashDeltaT = 0;
+  /** Buy stations: props once, visibility by zone phase. */
+  stations: StationProps | null = null;
+  cashProps: CashProps | null = null;
+  /** True while the terminal overlay owns the screen. */
+  stationOpen = false;
+  private stationSite = "";
+  /** UAV sweep: seconds left, pulses remaining, and the reveal radius. */
+  private uavT = 0;
+  private uavPulseT = 0;
+  private uavPulses = 0;
+  /** Pending airstrike: where, when, and how many bombs have landed. */
+  private airstrike: { x: number; z: number; t: number; warn: number; bombs: number } | null = null;
+  /** MOST WANTED: true once the player is the marked target. */
+  private wanted = false;
+  // ---- Phase 5F: gas mask, gas grade and the final-circle heartbeat ----
+  /** The mask's breathing loop (null when not masked). */
+  private maskLoop: LoopHandle | null = null;
+  /** Gas damage multiplier from a working filter (1 = unprotected). */
+  private gasScale = 1;
+  /** 0..1 exposure, fed to the pipeline's red-shift. */
+  private gasExposure = 0;
+  /** Heartbeat cadence in the final circles. */
+  private heartbeatT = 0;
+  /** Direction the plane is travelling (unit, XZ). */
+  planeDir = new THREE.Vector3(0, 0, 1);
+  private cabinLoop: { stop: () => void } | null = null;
+  /** Freefall wind rush (task 5D). Distinct from the weather `windLoop`. */
+  private dropWindLoop: { stop: () => void; setLevel?: (v: number) => void } | null = null;
+  private insertionHornPlayed = false;
   planeFrom = new THREE.Vector3();
   planeTo = new THREE.Vector3();
   planeT = 0;
@@ -329,6 +407,12 @@ export class Game {
     this.zone.wall.visible = false;
     this.bindSettings(settings);
     this.buildPlane();
+    // Economy props are built once and reused across matches: eight terminals
+    // and one instanced bundle mesh cost nothing to keep resident.
+    this.stations = new StationProps(activeSites(0));
+    this.scene.add(this.stations.group);
+    this.cashProps = new CashProps([]);
+    this.scene.add(this.cashProps.group);
   }
 
   /**
@@ -396,6 +480,23 @@ export class Game {
     audio.cancelPending();
     this.grenadeArc?.dispose();
     this.grenadeArc = null;
+    this.cabinLoop?.stop();
+    this.cabinLoop = null;
+    this.dropWindLoop?.stop();
+    this.dropWindLoop = null;
+    this.maskLoop?.stop();
+    this.maskLoop = null;
+    this.aircraft?.dispose();
+    this.aircraft = null;
+    // Economy props own merged geometry, an instanced mesh and two materials.
+    this.stations?.dispose();
+    this.stations = null;
+    this.cashProps?.dispose();
+    this.cashProps = null;
+    this.sky.dispose();
+    // The zone owns a shader material and a cylinder geometry; both are per-Game.
+    this.zone.dispose();
+    this.insertion = null;
     this.fx.dispose();
     this.world.dispose();
     this.pipeline.dispose();
@@ -718,30 +819,19 @@ export class Game {
   // ============================================================
   // MATCH SETUP
   // ============================================================
+  /**
+   * Builds the hero C-130 (task 5D).
+   *
+   * The airframe lives in `aircraft.ts` because it is a budget decision as much
+   * as an art one: merged per material, one instanced prop mesh, two escorts on
+   * the high tier only. `this.plane` stays the transform the rest of the engine
+   * moves around.
+   */
   private buildPlane() {
-    const fusM = new THREE.MeshStandardMaterial({ color: 0x5a6152, roughness: 0.6, metalness: 0.3 });
-    const darkM = new THREE.MeshStandardMaterial({ color: 0x33373c, roughness: 0.7 });
-    const fus = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.2, 26, 10), fusM);
-    fus.rotation.x = Math.PI / 2;
-    this.plane.add(fus);
-    const nose = new THREE.Mesh(new THREE.SphereGeometry(2.2, 10, 8), fusM);
-    nose.position.z = 13; // nose forward (+Z)
-    this.plane.add(nose);
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(30, 0.5, 4.5), fusM);
-    wing.position.z = 2;
-    this.plane.add(wing);
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.6, 4.5, 3), darkM);
-    tail.position.set(0, 3.4, -11.5);
-    this.plane.add(tail);
-    const hstab = new THREE.Mesh(new THREE.BoxGeometry(9, 0.4, 2.4), darkM);
-    hstab.position.set(0, 1.4, -11.5);
-    this.plane.add(hstab);
-    for (const sx of [-7, 7]) {
-      const eng = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 3.4, 8), darkM);
-      eng.rotation.x = Math.PI / 2;
-      eng.position.set(sx, -1, 3);
-      this.plane.add(eng);
-    }
+    const quality = this.settings.quality === "low" ? "low" : this.settings.quality === "medium" ? "medium" : "high";
+    this.aircraft?.dispose();
+    this.aircraft = new Aircraft(quality);
+    this.plane = this.aircraft.group;
     this.plane.visible = false;
     this.scene.add(this.plane);
   }
@@ -777,6 +867,28 @@ export class Game {
     this.killStreak = 0;
     this.killStreakT = 0;
     this.grenadeArc?.hide();
+    this.ledger = newLedger();
+    this.cashDelta = 0;
+    this.cashDeltaT = 0;
+    this.stationOpen = false;
+    this.maskLoop?.stop();
+    this.maskLoop = null;
+    this.gasScale = 1;
+    this.gasExposure = 0;
+    this.heartbeatT = 0;
+    // The grade is a pipeline uniform, so a new match must clear it explicitly or
+    // the island would start red from the previous fight.
+    this.pipeline.setGasGrade(0)
+    this.uavT = 0;
+    this.uavPulses = 0;
+    this.airstrike = null;
+    this.wanted = false;
+    if (this.stations) {
+      this.stations.dispose();
+      this.stations = new StationProps(activeSites(0));
+      this.scene.add(this.stations.group);
+    }
+    this.cashProps?.setBundles(placeCashBundles(this.rng, 34));
     this.recentDamage = [];
     this.inventoryOpen = false;
     this.totalTeams = teamCountForMode(mode);
@@ -784,6 +896,8 @@ export class Game {
     const reconPoi = pick(this.rng, POIS);
     this.reconPoi = { name: reconPoi.name, x: reconPoi.x, z: reconPoi.z };
     this.contracts = rollContracts(this.rng, this.reconPoi);
+    // MOST WANTED marks the player from the first second of the match.
+    this.wanted = this.contracts.some((c) => c.id === "mostWanted");
     this.contractTickAcc = 0;
     this.matchTime = 0;
     this.deathInfo = null;
@@ -835,15 +949,21 @@ export class Game {
       }
     }
 
-    // ---- plane path ----
+    // ---- plane path (task 5D: the flight is a pure function of time) ----
     const ang = this.rng() * Math.PI * 2;
-    const dir = new THREE.Vector3(Math.cos(ang), 0, Math.sin(ang));
-    this.planeFrom.copy(dir).multiplyScalar(-820).setY(240);
-    this.planeTo.copy(dir).multiplyScalar(820).setY(240);
+    const path = flightPath(ang);
+    this.insertion = createInsertion(path);
+    this.insertionHornPlayed = false;
+    this.dropPointX = null;
+    this.dropPointZ = null;
+    const dir = this.planeDir.set(Math.cos(ang), 0, Math.sin(ang));
+    this.planeFrom.set(path.ax, path.alt, path.az);
+    this.planeTo.set(path.bx, path.alt, path.bz);
     this.planeT = 0;
     this.plane.position.copy(this.planeFrom);
     this.plane.visible = true;
     this.plane.rotation.set(0, Math.atan2(dir.x, dir.z), 0); // +Z faces travel dir
+    this.aircraft?.update(0, 1);
     this.canJump = false;
 
     // player starts in plane
@@ -854,6 +974,7 @@ export class Game {
     this.vm.setWeapon(this.player.weapon);
     this.setPhase("infil");
     this.planeLoop = audio.startPlaneLoop();
+    this.cabinLoop = audio.startCabinDrone();
     // Ask for pointer lock inside the deploy click gesture; if the browser
     // refuses, PointerControl drops to the drag fallback on its own.
     this.controls.request();
@@ -922,7 +1043,7 @@ export class Game {
       this.rainLoop.stop();
       this.rainLoop = null;
     }
-    this.windLoop?.setLevel?.(0.35 + 0.65 * params.rainLevel);
+    this.dropWindLoop?.setLevel?.(0.35 + 0.65 * params.rainLevel);
 
     const changed = kind !== this.weatherKind;
     this.weatherKind = kind;
@@ -1142,8 +1263,11 @@ export class Game {
 
   private rewardContract(c: ContractState): void {
     this.player.plates = Math.min(this.player.plates + 2, 5);
+    // Contracts are the big payday: 900–1500, deterministic from the match rng.
+    const reward = payoutFor("contract", CASH.contractMin + this.rng() * (CASH.contractMax - CASH.contractMin));
+    this.addCash("contract", reward);
     audio.contractDone();
-    this.announce("CONTRACT COMPLETE", `${c.name} — +2 ARMOR PLATES`, "good");
+    this.announce("CONTRACT COMPLETE", `${c.name} — +${formatCash(reward)} · +2 ARMOR PLATES`, "good");
   }
 
   // ============================================================
@@ -1174,7 +1298,12 @@ export class Game {
     },
     reloadSound: (s) => audio.reload(s),
     equipSound: () => audio.equip(),
-    footstep: (surf, vol) => audio.footstep(surf, vol),
+    // A boot ducking the ambience is what makes a footstep audible in a firefight
+    // and, from the top three onward, what makes it *tense* (task 5F).
+    footstep: (surf, vol) => {
+      audio.footstep(surf, vol);
+      audio.duckAmbience(vol > 1 ? 0.45 : 0.3);
+    },
     healSound: (k) => (k === "plate" ? audio.plate() : audio.heal()),
     landDamage: (dmg) => {
       const r = this.player.applyDamage(dmg);
@@ -1187,6 +1316,13 @@ export class Game {
     },
     interactPressed: () => this.tryPickup(),
     toggleFire: () => this.tryUse(),
+    // Phase 5F: the self-revive channel finished. The kit is already spent.
+    selfRevived: () => {
+      audio.contractDone();
+      audio.stinger(true);
+      this.announce("BACK UP", "Self-revive complete — move", "good");
+      this.camShake = Math.min(0.6, this.camShake + 0.2);
+    },
     // Phase 5B: a heavy landing throws dust, a slide scrapes, a mantle grabs.
     landDust: (x, y, z, strength) => {
       this.fx.dustKick(this.tmpV.set(x, y + 0.05, z));
@@ -1854,7 +1990,12 @@ export class Game {
   // KILLS / DEATH
   // ============================================================
   private onBotKilled(b: Bot, killer: { player?: boolean; bot?: Bot }, headshot: boolean) {
-    if (killer.player) this.registerKillStreak();
+    if (killer.player) {
+      this.registerKillStreak();
+      // Cash for the kill, paid through the ledger so the HUD cannot drift.
+      this.addCash("kill");
+      audio.ledgerTick(1);
+    }
     // squad members get downed instead of dying (once per match)
     if (!b.downed && !b.everDowned) {
       const mates = this.bots.bots.filter(
@@ -1964,8 +2105,13 @@ export class Game {
     if (!this.player.downed && mates.length > 0 && this.mode !== "solo") {
       // go down
       this.player.downed = true;
-      this.player.bleedout = 30;
+      this.player.bleedout = SELF_REVIVE.bleedoutSeconds;
       this.player.hp = 20;
+      // A downed operator is not wearing a mask: stop the breathing loop rather
+      // than leaving it playing under the death card.
+      this.player.stopSelfRevive();
+      this.maskLoop?.stop();
+      this.maskLoop = null;
       this.announce("YOU ARE DOWN", "A squadmate is coming — stay alive", "warn");
       audio.stinger(false);
       return;
@@ -2092,19 +2238,434 @@ export class Game {
   }
 
   // ============================================================
+  // ECONOMY — cash, the terminal's stock and its effects (task 5E)
+  // ============================================================
+
+  /** The single write path for money. Returns the amount actually credited. */
+  private addCash(source: Parameters<typeof payoutFor>[0], contractReward?: number): number {
+    const before = this.ledger.cash;
+    this.ledger = credit(this.ledger, payoutFor(source, contractReward));
+    const gain = this.ledger.cash - before;
+    if (gain > 0) {
+      this.cashDelta += gain;
+      this.cashDeltaT = 1.6;
+    }
+    return gain;
+  }
+
+  /** The terminal's current stock, priced and validated against the ledger. */
+  private stationView(): BuyStationView {
+    const p = this.player;
+    const squadmateDown = this.bots.bots.some((b) => b.friendly && !b.alive);
+    return {
+      site: this.stationSite,
+      cash: this.ledger.cash,
+      items: BUY_ITEMS.map((item) => {
+        const check = canBuy(item.id, this.ledger, {
+          platesFull: p.plates >= 5,
+          hasMask: p.hasMask,
+          hasSelfRevive: p.selfRevives > 0,
+          squadmateDown,
+          inInsertion: this.phase === "infil" || this.phase === "drop",
+          uavActive: this.uavT > 0,
+        });
+        return {
+          id: item.id,
+          label: item.label,
+          price: item.price,
+          blurb: item.blurb,
+          ok: check.ok,
+          reason: check.reason,
+        };
+      }),
+    };
+  }
+
+  /** Opens the terminal at the player's feet (E near a station). */
+  private openStation(): void {
+    const site = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
+    if (!site) return;
+    this.stationOpen = true;
+    this.stationSite = site.name;
+    this.setUiBlocking(true);
+    this.controls.release();
+    audio.terminalBoot();
+    this.emit({ type: "buyStation", station: this.stationView() });
+  }
+
+  /** Closes the terminal and hands the mouse back. */
+  closeStation(): void {
+    if (!this.stationOpen) return;
+    this.stationOpen = false;
+    this.emit({ type: "buyStation", station: null });
+    this.setUiBlocking(false);
+    audio.uiClick();
+    if (this.isInMatch()) this.controls.request();
+  }
+
+  /**
+   * One purchase: check, debit, grant, announce.
+   *
+   * The grant happens only after `purchase()` returns an `ok` ledger, so a
+   * refused transaction leaves the world untouched. The overlay refreshes from
+   * `stationView()` afterwards, which is why the HUD cannot show a stale price.
+   */
+  buyItem(id: string): boolean {
+    if (!this.stationOpen || !isBuyItemId(id)) return false;
+    const res = purchase(id, this.ledger, {
+      platesFull: this.player.plates >= 5,
+      hasMask: this.player.hasMask,
+      hasSelfRevive: this.player.selfRevives > 0,
+      squadmateDown: this.bots.bots.some((b) => b.friendly && !b.alive),
+      uavActive: this.uavT > 0,
+    });
+    if (!res.ok) {
+      this.announce("REFUSED", "That purchase is not available right now", "warn");
+      audio.uiClick();
+      return false;
+    }
+    this.ledger = res.ledger;
+    this.applyPurchase(id);
+    audio.purchaseConfirm();
+    this.emit({ type: "buyStation", station: this.stationView() });
+    return true;
+  }
+
+  /** Grants what was bought. Split out so `buyItem` stays a transaction. */
+  private applyPurchase(id: string): void {
+    const p = this.player;
+    switch (id) {
+      case "armorBundle": {
+        p.plates = Math.min(5, p.plates + 3);
+        p.armor = p.maxArmor;
+        audio.plate();
+        this.announce("ARMOUR BUNDLE", "3 plates fitted", "good");
+        return;
+      }
+      case "gasMask": {
+        p.hasMask = true;
+        p.maskDurability = 100;
+        this.announce("GAS MASK", "Auto-equips in the gas", "good");
+        return;
+      }
+      case "selfRevive": {
+        p.selfRevives = 1;
+        this.announce("SELF-REVIVE", "One more chance when downed", "good");
+        return;
+      }
+      case "munitions": {
+        for (const cal of Object.keys(p.reserve) as (keyof typeof p.reserve)[]) {
+          p.reserve[cal] = Math.min(400, p.reserve[cal] + 120);
+        }
+        p.grenades = Math.min(4, p.grenades + 2);
+        p.bandages = Math.min(5, p.bandages + 2);
+        this.vm.setWeapon(p.weapon);
+        this.announce("MUNITIONS", "Ammo reserve and throwables restocked", "good");
+        return;
+      }
+      case "uav": {
+        this.uavT = 20;
+        this.uavPulses = 3;
+        this.uavPulseT = 0;
+        audio.uavSweep();
+        this.announce("UAV SWEEP", "20 s of eyes on the island", "good");
+        return;
+      }
+      case "airstrike": {
+        // The strike goes where the player is looking: 34 m ahead on the aim
+        // line, clamped to the island so a sky-facing click cannot call it onto
+        // water.
+        const dirX = -Math.sin(p.yaw);
+        const dirZ = -Math.cos(p.yaw);
+        const tx = Math.max(-540, Math.min(540, p.pos.x + dirX * 34));
+        const tz = Math.max(-540, Math.min(540, p.pos.z + dirZ * 34));
+        this.airstrike = { x: tx, z: tz, t: 0, warn: 8, bombs: 0 };
+        audio.airstrikeWhistle();
+        this.announce("AIRSTRIKE INBOUND", "8 s — clear the area", "warn");
+        return;
+      }
+      case "loadoutDrop": {
+        // The crate lands 18 m ahead, so the drop is somewhere the player has to
+        // walk to rather than a bag that appears in their hands.
+        const dirX = -Math.sin(p.yaw);
+        const dirZ = -Math.cos(p.yaw);
+        const x = Math.max(-520, Math.min(520, p.pos.x + dirX * 18));
+        const z = Math.max(-520, Math.min(520, p.pos.z + dirZ * 18));
+        const crate = this.loot.spawnSupplyCrate(x, z, 70);
+        this.loadoutCrates.add(crate);
+        audio.dropPlane();
+        this.announce("LOADOUT DROP", "Crate inbound — your Armoury kit", "good");
+        return;
+      }
+      case "buyback": {
+        const mate = this.bots.bots.find((b) => b.friendly && !b.alive);
+        if (!mate) return;
+        mate.alive = true;
+        mate.downed = false;
+        mate.hp = 60;
+        mate.armor = 0;
+        mate.bleedout = 0;
+        mate.state = "follow";
+        mate.pos.set(this.player.pos.x + 2, this.player.pos.y, this.player.pos.z + 2);
+        mate.parts.rig.group.visible = true;
+        this.announce("SQUADMATE RETURNED", `${mate.name} is back on their feet`, "good");
+        audio.contractDone();
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /**
+   * Distance to the nearest live hostile.
+   *
+   * MOST WANTED inverts the meaning: the threat is *you*, so the meter reads the
+   * nearest hostile that is hunting — same number, and the HUD labels it
+   * differently because `wanted` is a separate flag.
+   */
+  private nearestHostileDistance(wanted: boolean): number {
+    const p = this.player;
+    let best = Infinity;
+    for (const b of this.bots.bots) {
+      if (!b.alive || b.friendly) continue;
+      const d = b.pos.distanceTo(p.pos);
+      if (d < best) best = d;
+    }
+    // Unused parameter kept for clarity at the call site: the meter is identical
+    // in both cases, only its label changes.
+    void wanted;
+    return best;
+  }
+
+  /** Crates bought from the terminal: they hold the player's own kit. */
+  private readonly loadoutCrates = new WeakSet<object>();
+
+  /** Advances the UAV sweep, the airstrike run and the cash-delta timer. */
+  /**
+   * The self-revive key.
+   *
+   * Bound to the interact key so a downed player has exactly one thing to press:
+   * with a kit, it starts the 12 s channel; without one it does nothing (the
+   * squadmate revive is the other half of the same key, handled in `tryPickup`).
+   */
+  private handleSelfReviveInput(): void {
+    const p = this.player;
+    if (!p.downed || p.dead) return;
+    if (!this.input.justPressed.has(this.binds.interact)) return;
+    if (p.selfReviving) {
+      p.stopSelfRevive();
+      return;
+    }
+    if (p.startSelfRevive()) {
+      audio.uiClick();
+      this.announce("SELF-REVIVE", `${Math.ceil(p.selfReviveSecondsLeft())} s — do not get hit`, "warn");
+    }
+  }
+
+  private updateEconomy(dt: number): void {
+    // ---- cash pickups ----
+    if (this.phase === "combat" && !this.player.downed && !this.player.dead) {
+      this.cashProps?.update(dt);
+      const got = this.cashProps?.collect(this.player.pos.x, this.player.pos.y + 0.8, this.player.pos.z, 2.2);
+      if (got && got.count > 0) {
+        for (const tier of got.tiers) {
+          this.addCash(tier === 3 ? "pickup3" : tier === 2 ? "pickup2" : "pickup1");
+        }
+        audio.ledgerTick(got.tiers.length);
+      }
+    }
+    this.stations?.update(dt, this.phase === "combat");
+    if (this.cashDeltaT > 0) {
+      this.cashDeltaT = Math.max(0, this.cashDeltaT - dt);
+      if (this.cashDeltaT === 0) this.cashDelta = 0;
+    }
+
+    // ---- UAV sweep: three pulses that each refresh the reveal ----
+    if (this.uavT > 0) {
+      this.uavT = Math.max(0, this.uavT - dt);
+      this.uavPulseT += dt;
+      if (this.uavPulseT >= 20 / 3) {
+        this.uavPulseT = 0;
+        if (this.uavPulses > 0) {
+          this.uavPulses -= 1;
+          audio.uavPulse();
+        }
+      }
+      if (this.uavT === 0) this.uavPulses = 0;
+    }
+
+    // ---- airstrike: warn, then six bombs down the aim line ----
+    const strike = this.airstrike;
+    if (strike) {
+      strike.t += dt;
+      if (strike.t >= strike.warn) {
+        const elapsed = strike.t - strike.warn;
+        const due = Math.min(6, Math.floor(elapsed / 0.9) + 1);
+        while (strike.bombs < due) {
+          const i = strike.bombs;
+          strike.bombs += 1;
+          // Six impacts 10 m apart along the strike axis.
+          const off = (i - 2.5) * 10;
+          const bx = Math.max(-560, Math.min(560, strike.x + off));
+          const bz = Math.max(-560, Math.min(560, strike.z));
+          this.bombImpact(bx, bz);
+        }
+        if (strike.bombs >= 6) this.airstrike = null;
+      }
+    }
+  }
+
+  /**
+   * One airstrike bomb.
+   *
+   * Concrete beats steel: a bot (or the player) under more than three metres of
+   * overhead cover takes nothing. The check is the world's own ground query —
+   * `groundHeight` from 4 m up returns the roof if there is one — which is the
+   * same geometry bullets collide with, so "cover" means what it looks like.
+   */
+  private bombImpact(x: number, z: number): void {
+    const y = this.world.groundHeight(x, z, 60, 0.6);
+    const at = this.tmpV.set(x, y, z);
+    this.fx.explosion(at, 9);
+    audio.explosion(at);
+    const covered = (px: number, pz: number, py: number): boolean => {
+      const roof = this.world.groundHeight(px, pz, py + 4.2, 0.4);
+      return roof > py + 2.6;
+    };
+    for (const b of this.bots.bots) {
+      if (!b.alive || b.downed) continue;
+      if (b.pos.distanceTo(at) > 9) continue;
+      if (covered(b.pos.x, b.pos.z, b.pos.y)) continue;
+      const dmg = blastDamage("frag", b.pos.distanceTo(at));
+      if (dmg <= 0) continue;
+      const res = b.takeDamage(dmg);
+      if (res.died) this.onBotKilled(b, { player: true }, false);
+    }
+    const p = this.player;
+    if (!p.dead && p.pos.distanceTo(at) <= 9 && !covered(p.pos.x, p.pos.z, p.pos.y)) {
+      // Self-damage is halved: calling a strike on your own head should hurt, but
+      // a badly aimed one should not end the match.
+      const dmg = blastDamage("frag", p.pos.distanceTo(at)) * 0.5;
+      if (dmg > 0) {
+        const res = p.applyDamage(dmg);
+        this.camShake = Math.min(this.camShake + 0.5, 0.9);
+        audio.hurt();
+        if (res.died) this.killPlayer({ killer: "AIRSTRIKE", weapon: null, headshot: false });
+      }
+    }
+  }
+
+  // ============================================================
+  // GAS MASK AND THE FINAL CIRCLE (task 5F)
+  // ============================================================
+
+  /**
+   * Runs the mask and the gas grade for one frame.
+   *
+   * The mask's own rules live in `gasmask.ts`; this only translates their result
+   * into three things the world can feel: the breathing loop, the damage scale and
+   * the red-shift. Putting the mask on and taking it off are announced once each,
+   * which is why `putOn`/`putOff` come back from the pure step.
+   */
+  private updateGasMask(dt: number): void {
+    const p = this.player;
+    const phase = this.zone.phase + 1;
+    const inGas = !this.zone.isOutside(p.pos.x, p.pos.z) === false;
+    const step = p.updateMask(dt, inGas, phase);
+    this.gasScale = step.damageScale;
+
+    if (step.putOn) {
+      if (!this.maskLoop) this.maskLoop = audio.startMaskBreath();
+      audio.gasHiss();
+      this.announce("MASK ON", `Filter ${Math.round(p.mask.durability)}%`, "info");
+    }
+    if (step.putOff || step.broke) {
+      this.maskLoop?.stop();
+      this.maskLoop = null;
+      if (step.broke) {
+        audio.gasHiss();
+        this.announce("FILTER SPENT", "The mask is dry — get out of the gas", "warn");
+      }
+    }
+
+    // Exposure drives the grade: full red in the gas without a filter, a softer
+    // shift with one on, nothing at all inside the circle.
+    const target = inGas ? (p.maskOn ? 0.55 : 1) : 0;
+    this.gasExposure = damp(this.gasExposure, target, 4, dt);
+    this.pipeline.setGasGrade(this.gasExposure);
+  }
+
+  /**
+   * The final-circle tension bed.
+   *
+   * From three players left — and always in the last two circles — a heartbeat
+   * plays at a cadence that tightens as the lobby thins. `footstep` in the player
+   * hooks ducks the ambience, which is the other half of the same idea: late in the
+   * match you hear the things that are close to you.
+   */
+  private updateFinalCircle(dt: number): void {
+    const alive = this.aliveCount();
+    const finalPhase = this.zone.phase >= this.zone.phaseCount - 2;
+    const tense = alive <= 3 || finalPhase;
+    if (!tense || this.phase !== "combat") {
+      this.heartbeatT = 0;
+      return;
+    }
+    const pressure = Math.max(
+      alive <= 1 ? 1 : 1 - (alive - 1) / 6,
+      finalPhase ? 0.5 + 0.5 * (this.zone.phase / this.zone.phaseCount) : 0,
+    );
+    const interval = 1.05 - 0.42 * Math.min(1, pressure);
+    this.heartbeatT -= dt;
+    if (this.heartbeatT <= 0) {
+      this.heartbeatT = interval;
+      audio.heartbeat(Math.min(1, pressure));
+    }
+  }
+
+  /** Living players (bots plus the local player). */
+  private aliveCount(): number {
+    let n = this.player.dead ? 0 : 1;
+    for (const b of this.bots.bots) if (b.alive) n += 1;
+    return n;
+  }
+
+  // ============================================================
   // INTERACTION
   // ============================================================
   private tryPickup() {
     if (this.phase !== "combat" || this.player.downed) return;
+    const site = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
+    if (site) {
+      this.openStation();
+      return;
+    }
     // supply crate first
     const crate = this.loot.findCrate(this.player.pos, 3.2);
     if (crate) {
+      // A loadout crate carries the player's own Armoury kit (task 5E).
+      if (this.loadoutCrates.has(crate) && this.loadout) {
+        this.loadoutCrates.delete(crate);
+        this.loot.lootCrateContents(crate);
+        const kit = this.deployKit(this.loadout, this.playerLevel);
+        this.player.weapons = kit.weapons;
+        this.player.slot = 0;
+        this.player.reserve = { ...this.player.reserve, ...kit.reserve };
+        this.player.plates = Math.min(5, this.player.plates + 2);
+        this.vm.setWeapon(this.player.weapon);
+        audio.contractDone();
+        this.announce("LOADOUT SECURED", "Your Armoury kit is in your hands", "good");
+        return;
+      }
       const contents = this.loot.lootCrateContents(crate);
       const msg = this.player.giveLoot({ kind: "weapon", weapon: contents.weapon });
       this.player.plates = Math.min(this.player.plates + 2, 5);
       this.player.medkits = Math.min(this.player.medkits + 1, 3);
       this.vm.setWeapon(this.player.weapon);
       audio.pickup();
+      this.addCash("crate");
+      audio.ledgerTick(3);
       this.contractProgress("supply");
       this.showLootMsg(`${msg ?? "SUPPLY"} +2 PLATES +MEDKIT`);
       return;
@@ -2541,15 +3102,36 @@ export class Game {
   private updateMatch(dt: number) {
     // ---------- infil (plane) ----------
     if (this.phase === "infil") {
-      this.planeT += dt;
-      const speed = 58;
-      const total = this.planeFrom.distanceTo(this.planeTo);
-      const k = (this.planeT * speed) / total;
-      this.plane.position.lerpVectors(this.planeFrom, this.planeTo, Math.min(k, 1));
+      const ins = this.insertion;
+      if (!ins) {
+        // Defensive: a phase can only be `infil` with an insertion, but a hot
+        // reload could strand one. Never leave the player stuck in the sky.
+        this.jumpFromPlane();
+        return;
+      }
+      const sample = advanceInsertion(ins, dt);
+      this.planeT = ins.t;
+      this.aircraft?.update(dt, 1);
+      this.plane.position.set(sample.x, sample.y, sample.z);
       this.player.pos.copy(this.plane.position);
-      this.canJump = k > 0.12 && k < 0.95;
-      if (pressed(this.input.justPressed, this.binds, "jump") && this.canJump) this.jumpFromPlane();
-      if (k >= 0.95 && this.phase === "infil") this.jumpFromPlane();
+      const win = jumpWindow(ins.path, ins.t);
+      this.canJump = win.open;
+      if (win.open && !this.insertionHornPlayed) {
+        this.insertionHornPlayed = true;
+        audio.insertionHorn();
+        const target = this.dropPointX !== null && this.dropPointZ !== null
+          ? " — DROP POINT MARKED"
+          : "";
+        this.announce("JUMP WINDOW OPEN", `${bindingHint(this.binds, "jump")} TO JUMP${target}`, "good");
+      }
+      const wantsJump = pressed(this.input.justPressed, this.binds, "jump") && this.canJump;
+      const wantsSkip =
+        pressed(this.input.justPressed, this.binds, "skipCinematic") && canSkip(ins.t);
+      // `autoSkipInsertion` is an opt-in: it jumps at the window, not at t=0, so
+      // the player still sees the aircraft and still chooses a drop point.
+      const autoSkip = this.settings.autoSkipInsertion && win.open;
+      if (wantsSkip) ins.skipped = true;
+      if (wantsJump || wantsSkip || autoSkip || atPathEnd(ins)) this.jumpFromPlane();
       this.updateBots(dt);
       return;
     }
@@ -2651,9 +3233,13 @@ export class Game {
     }
 
     this.updateThrowables(dt);
+    this.handleSelfReviveInput();
+    this.updateEconomy(dt);
     this.updateBots(dt);
     this.updateGrenades(dt);
     this.updateZone(dt);
+    this.updateGasMask(dt);
+    this.updateFinalCircle(dt);
     this.updateSupply(dt);
     this.updateSkirmish(dt);
     this.updateContractsPassive(dt);
@@ -2686,12 +3272,17 @@ export class Game {
       const dirZ = -Math.cos(p.yaw);
       p.pos.x += (dirX * glide + dirX * fwd * 6 + Math.cos(p.yaw) * strafe * 5) * dt;
       p.pos.z += (dirZ * glide + dirZ * fwd * 6 - Math.sin(p.yaw) * strafe * 5) * dt;
+      // Speed-linked wind: the only cue that says "you are falling fast" without
+      // looking at the HUD.
+      this.dropWindLoop?.setLevel?.(Math.min(1, Math.abs(p.vel.y) / 60));
       if (pressed(this.input.justPressed, this.binds, "jump") || p.pos.y < 120) {
         p.chute = "chute";
         audio.chuteOpen();
         this.emit({ type: "announce", title: "CANOPY DEPLOYED", tone: "info" });
       }
     } else {
+      // Under canopy the rush relaxes to a whisper.
+      this.dropWindLoop?.setLevel?.(0.12);
       p.vel.y = damp(p.vel.y, -6.8, 3, dt);
       const dirX = -Math.sin(p.yaw);
       const dirZ = -Math.cos(p.yaw);
@@ -2702,12 +3293,18 @@ export class Game {
     p.pos.y += p.vel.y * dt;
     const ground = terrainHeight(p.pos.x, p.pos.z);
     if (p.pos.y <= ground + 0.1) {
+      // Impact speed has to be read *before* the velocity is zeroed.
+      const impact = Math.abs(p.vel.y);
       p.pos.y = ground;
       p.chute = "off";
       p.vel.set(0, 0, 0);
       p.grounded = true;
       this.fx.dustKick(p.pos);
       audio.footstep("grass", 1.4);
+      // Hand the descent's arrival to the 5B landing model: the drop is the first
+      // landing of the match and should feel like the rest of them.
+      this.player.landFromDrop(impact, this.playerHooks);
+      if (this.dropWindLoop) { this.dropWindLoop.stop(); this.dropWindLoop = null; }
       this.setPhase("combat");
       this.zone.wall.visible = true;
       this.announce("WEAPONS FREE", "Loot up — the zone is collapsing", "warn");
@@ -2722,12 +3319,27 @@ export class Game {
   }
 
   private jumpFromPlane() {
+    if (this.insertion) this.insertion.jumped = true;
     this.player.chute = "freefall";
     this.player.vel.set(0, -8, 0);
     this.player.pos.copy(this.plane.position);
+    // Head for the chosen drop point: the exit velocity is aimed rather than
+    // dropped straight down, which is what makes the map marker meaningful.
+    if (this.dropPointX !== null && this.dropPointZ !== null) {
+      const dx = this.dropPointX - this.player.pos.x;
+      const dz = this.dropPointZ - this.player.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 1) {
+        this.player.yaw = Math.atan2(-dx, -dz);
+        this.player.vel.x = (dx / d) * 12;
+        this.player.vel.z = (dz / d) * 12;
+      }
+    }
     this.setPhase("drop");
     audio.jumpPlane();
     if (this.planeLoop) { this.planeLoop.stop(); this.planeLoop = null; }
+    if (this.cabinLoop) { this.cabinLoop.stop(); this.cabinLoop = null; }
+    this.dropWindLoop = audio.startWindRush();
     // teammates jump too
     for (const b of this.bots.bots) {
       if (b.friendly) {
@@ -2761,7 +3373,8 @@ export class Game {
         }
       }
       if (!this.player.dead && this.phase === "combat" && this.zone.isOutside(this.player.pos.x, this.player.pos.z)) {
-        const zoneDmg = this.zone.dps() * 0.5;
+        // A working filter cuts gas damage to 15 %; that is the mask's whole job.
+        const zoneDmg = this.zone.dps() * 0.5 * this.gasScale;
         this.recordDamage("THE ZONE", zoneDmg);
         const res = this.player.applyDamage(zoneDmg);
         if (res.died) {
@@ -2789,6 +3402,12 @@ export class Game {
     }
     if (ev.closed) {
       this.announce("NEW SAFE ZONE", "Check your map", "info");
+      // The two late buy stations open when the third circle closes (task 5E).
+      if (this.zone.phase >= 3 && this.stations) {
+        this.stations.dispose();
+        this.stations = new StationProps(activeSites(this.zone.phase));
+        this.scene.add(this.stations.group);
+      }
       // supply drop chance
       if (this.rng() < 0.75 && this.phase === "combat") {
         const ang = this.rng() * Math.PI * 2;
@@ -2796,6 +3415,7 @@ export class Game {
         const x = this.zone.center.x + Math.cos(ang) * rr;
         const z = this.zone.center.y + Math.sin(ang) * rr;
         this.loot.spawnSupplyCrate(x, z, 170);
+        audio.dropPlane();
         this.announce("SUPPLY DROP INBOUND", "Marked with red smoke", "good");
         this.callout("supply", `${this.bearingTo(x, z)} · RED SMOKE`);
         audio.distantShot(new THREE.Vector3(x, 200, z));
@@ -2804,8 +3424,11 @@ export class Game {
   }
 
   private updateSupply(dt: number) {
+    // Every landed crate breathes smoke; the tall red pillar is emitted at a
+    // slower cadence so the column reads as a column instead of a cloud.
     for (const c of this.loot.activeCrates()) {
       if (Math.random() < dt * 6) this.fx.supplySmoke(c.pos);
+      if (Math.random() < dt * 1.6) this.fx.supplySmoke(c.pos, true);
     }
   }
 
@@ -2836,7 +3459,11 @@ export class Game {
    * throttled to once a second so a 60 fps tick does not flood React.
    */
   private updateContractsPassive(dt: number) {
-    const step = tickContracts(this.contracts, dt);
+    // MOST WANTED only runs while the player is alive and actually marked; the
+    // timer freezes during the insertion and after death rather than resetting.
+    const wanted = this.contracts.some((c) => c.id === "mostWanted" && !c.done);
+    this.wanted = wanted && this.phase === "combat" && !this.player.dead;
+    const step = tickContracts(this.contracts, this.phase === "combat" ? dt : 0, { wanted: this.wanted });
     this.contracts = step.contracts;
     for (const c of step.completed) this.rewardContract(c);
 
@@ -2876,6 +3503,74 @@ export class Game {
     this.spectateTarget = alive.length > 0 ? alive[0] : null;
   }
 
+  /**
+   * Everything the insertion HUD needs, or `null` outside the insertion.
+   *
+   * The read-out is derived, never stored: one clock in `insertion.ts` feeds the
+   * plane, the camera and this object, so they cannot disagree.
+   */
+  private insertionReadout(): InsertionReadout | null {
+    const ins = this.insertion;
+    if (!ins || (this.phase !== "infil" && this.phase !== "drop")) return null;
+    const win = jumpWindow(ins.path, ins.t);
+    const alt = this.phase === "infil" ? altimeter(ins.path, ins.t) : Math.max(0, this.player.pos.y);
+    const spd = this.phase === "infil" ? airspeed(ins.path, ins.t) : Math.abs(this.player.vel.y);
+    let targetDist: number | null = null;
+    if (this.dropPointX !== null && this.dropPointZ !== null) {
+      targetDist = Math.round(
+        Math.hypot(this.dropPointX - this.player.pos.x, this.dropPointZ - this.player.pos.z),
+      );
+    }
+    return {
+      alt: Math.round(alt * 10) / 10,
+      spd: Math.round(spd * 10) / 10,
+      hdg: normaliseDeg(headingOf(ins.path) + (this.phase === "drop" ? (this.player.yaw * 180) / Math.PI : 0)),
+      view: insertionView(ins.t),
+      canJump: win.open,
+      closing: win.closing,
+      windowProgress: win.progress,
+      secondsLeft: Math.round(win.secondsLeft * 10) / 10,
+      targetDist,
+      targetEta: dropEta(alt),
+    };
+  }
+
+  /**
+   * Marks a drop point on the tactical map (task 5D).
+   *
+   * Clamped to the island: a click in the sea would aim the jump at water the
+   * game treats as an instant death plane.
+   */
+  setDropPoint(x: number, z: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    const r = Math.hypot(x, z);
+    const maxR = 520;
+    const k = r > maxR ? maxR / r : 1;
+    this.dropPointX = Math.round(x * k);
+    this.dropPointZ = Math.round(z * k);
+    if (this.insertion) {
+      this.insertion.targetX = this.dropPointX;
+      this.insertion.targetZ = this.dropPointZ;
+    }
+    if (this.phase === "infil" || this.phase === "drop") {
+      const d = Math.round(
+        Math.hypot(this.dropPointX - this.player.pos.x, this.dropPointZ - this.player.pos.z),
+      );
+      this.announce("DROP POINT SET", `${d} m — ${dropEta(Math.max(0, this.player.pos.y)).toFixed(1)}s TO GROUND`, "info");
+      audio.uiClick();
+    }
+  }
+
+  /** Clears the pre-jump marker. */
+  clearDropPoint(): void {
+    this.dropPointX = null;
+    this.dropPointZ = null;
+    if (this.insertion) {
+      this.insertion.targetX = null;
+      this.insertion.targetZ = null;
+    }
+  }
+
   // ============================================================
   // CAMERA
   // ============================================================
@@ -2895,11 +3590,28 @@ export class Game {
     }
 
     if (this.phase === "infil") {
-      // camera at the rear ramp, looking forward over the plane
-      const back = this.camA.set(0, 3.6, -15).applyQuaternion(this.plane.quaternion);
-      this.camera.position.copy(this.plane.position).add(back);
-      this.camera.quaternion.copy(this.plane.quaternion);
-      this.camera.fov = 72;
+      // Three shots, cut by `insertion.ts`: the cabin interior, the ramp, and a
+      // wing view that shows the island scrolling past. The island is the point.
+      const view = insertionView(this.insertion?.t ?? 0);
+      const fwd = this.camB.copy(this.planeDir).setY(0).normalize();
+      if (view === "cabin") {
+        const local = this.camA.set(0, 1.05, -10.5).applyQuaternion(this.plane.quaternion);
+        this.camera.position.copy(this.plane.position).add(local);
+        this.camera.quaternion.copy(this.plane.quaternion);
+        this.camera.fov = damp(this.camera.fov, 76, 3, dt);
+      } else if (view === "ramp") {
+        const local = this.camA.set(0, 3.4, -24).applyQuaternion(this.plane.quaternion);
+        this.camera.position.copy(this.plane.position).add(local);
+        const look = this.camC.copy(this.plane.position).addScaledVector(fwd, 42).setY(this.plane.position.y - 6);
+        this.camera.lookAt(look);
+        this.camera.fov = damp(this.camera.fov, 70, 3, dt);
+      } else {
+        const local = this.camA.set(-16.5, 2.6, -1.5).applyQuaternion(this.plane.quaternion);
+        this.camera.position.copy(this.plane.position).add(local);
+        const look = this.camC.copy(this.plane.position).addScaledVector(fwd, 26);
+        this.camera.lookAt(look);
+        this.camera.fov = damp(this.camera.fov, 64, 3, dt);
+      }
       this.camera.updateProjectionMatrix();
       this.vm.root.visible = false;
       audio.setListener(this.camera.position, 0);
@@ -2955,6 +3667,14 @@ export class Game {
 
     // first person (combat / drop / downed)
     const eye = p.eyePos;
+    // Freefall widens the lens with speed (task 5D); everything else uses the
+    // player's FOV. The warp is capped at +9° in `insertion.ts`.
+    if (this.phase === "drop" && p.chute === "freefall") {
+      const fall = Math.abs(p.vel.y);
+      const warp = freefallFov(this.settings.fov, fall);
+      this.camera.fov = damp(this.camera.fov, warp, 3, dt);
+      this.camera.updateProjectionMatrix();
+    }
     this.camera.position.copy(eye);
     if (p.chute === "chute") this.camera.position.y += 0.4;
     const dip = p.getLandDip();
@@ -3032,7 +3752,11 @@ export class Game {
       ? this.bots.bots.find((b) => b.friendly && b.alive && b.downed && b.pos.distanceTo(p.pos) < 2.6)
       : null;
     let interacting: string | null = null;
-    if (crate) interacting = "E — OPEN SUPPLY DROP";
+    const station = this.phase === "combat" && !this.stationOpen
+      ? nearestSite(p.pos.x, p.pos.z, STATION_RADIUS, activeSites(this.zone.phase))
+      : null;
+    if (station) interacting = "E — BUY STATION";
+    else if (crate) interacting = "E — OPEN SUPPLY DROP";
     else if (it) interacting = `E — TAKE ${it.label}`;
     if (this.drivenVehicle) interacting = "F — EXIT VEHICLE";
     else if (downedMate) interacting = this.reviveTarget ? `REVIVING… ${Math.round((this.reviveT / 3.5) * 100)}%` : "F — REVIVE SQUADMATE";
@@ -3090,7 +3814,22 @@ export class Game {
       beingRevived: this.bots.bots.some((b) => b.friendly && b.alive && b.state === "revive" && b.reviveTarget === "player"),
       spectating: this.phase === "spectate" ? this.spectateTarget?.name ?? null : null,
       spectate: this.spectateInfo(),
-      contracts: this.contracts,
+      // Threat is computed here, not stored: it is a pure function of the live
+      // distance to the nearest hostile, so it cannot go stale.
+      contracts: this.contracts.map((c) =>
+        hasThreatMeter(c.id as ContractId) && !c.done
+          ? { ...c, threat: threatLevel(this.nearestHostileDistance(c.id === "mostWanted")) }
+          : c,
+      ),
+      mask: maskBar(p.mask),
+      selfRevive: p.selfReviveProgress,
+      selfReviveSeconds: p.selfReviving ? p.selfReviveSecondsLeft() : 0,
+      finalCircle: aliveBots + (p.dead ? 0 : 1) <= 3 || this.zone.phase >= this.zone.phaseCount - 2,
+      cash: this.ledger.cash,
+      cashDelta: this.cashDelta,
+      uav: this.uavT,
+      airstrikeWarn: this.airstrike ? Math.max(0, this.airstrike.warn - this.airstrike.t) : 0,
+      wanted: this.wanted,
       teammates: this.bots.bots
         .filter((b) => b.friendly)
         .map((b) => ({ name: b.name, hp: Math.round(b.hp), alive: b.alive, downed: b.downed })),
@@ -3121,6 +3860,10 @@ export class Game {
       cookMax: readout.cookMax,
       smoke: this.smokeAtAim(),
       flash: this.flashT,
+      insertion: this.insertionReadout(),
+      dropPoint: this.dropPointX !== null && this.dropPointZ !== null
+        ? { x: this.dropPointX, z: this.dropPointZ }
+        : null,
       lookMode: this.controls.mode,
       net: this.netActive
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }
@@ -3178,6 +3921,74 @@ export class Game {
     const [nx, ny] = toPx(this.zone.toCenter.x, this.zone.toCenter.y);
     ctx.arc(nx, ny, (this.zone.toRadius / 1200) * w, 0, Math.PI * 2);
     ctx.stroke();
+    // pre-jump drop point (task 5D): drawn above the zone rings so it is never
+    // hidden by them, and marked for the same reason 5H pings will be.
+    if (this.dropPointX !== null && this.dropPointZ !== null) {
+      const [dx, dy] = toPx(this.dropPointX, this.dropPointZ);
+      ctx.strokeStyle = "#ffe14a";
+      ctx.lineWidth = big ? 2.5 : 1.5;
+      ctx.beginPath();
+      ctx.arc(dx, dy, big ? 9 : 5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(dx - 13, dy);
+      ctx.lineTo(dx + 13, dy);
+      ctx.moveTo(dx, dy - 13);
+      ctx.lineTo(dx, dy + 13);
+      ctx.stroke();
+    }
+    // buy stations (task 5E): amber diamonds, brighter while one is in reach
+    const nearStation = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
+    for (const site of activeSites(this.zone.phase)) {
+      const [sx, sy] = toPx(site.x, site.z);
+      const active = nearStation?.id === site.id;
+      const r = active ? (big ? 7 : 4.5) : big ? 5 : 3.5;
+      ctx.fillStyle = active ? "#ffd166" : "#b98a2e";
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - r);
+      ctx.lineTo(sx + r, sy);
+      ctx.lineTo(sx, sy + r);
+      ctx.lineTo(sx - r, sy);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // cash bundles on the ground, as gold flecks
+    if (this.cashProps) {
+      ctx.fillStyle = "rgba(255,220,130,0.85)";
+      for (const b of this.cashProps.bundles) {
+        if (b.taken) continue;
+        const [bx, by] = toPx(b.x, b.z);
+        const s = b.tier === 3 ? 3 : b.tier === 2 ? 2.2 : 1.6;
+        ctx.fillRect(bx - s / 2, by - s / 2, s, s);
+      }
+    }
+    // UAV sweep: hostiles inside the reveal radius, for the duration of the pulse
+    if (this.uavT > 0 && this.uavPulses > 0) {
+      ctx.strokeStyle = "rgba(90,200,255,0.55)";
+      ctx.lineWidth = 1;
+      const [ux, uy] = toPx(this.player.pos.x, this.player.pos.z);
+      ctx.beginPath();
+      ctx.arc(ux, uy, (90 / 1200) * w, 0, Math.PI * 2);
+      ctx.stroke();
+      for (const b of this.bots.bots) {
+        if (!b.alive || b.friendly) continue;
+        if (b.pos.distanceTo(this.player.pos) > 90) continue;
+        const [bx, by] = toPx(b.pos.x, b.pos.z);
+        ctx.fillStyle = "#ff4d4d";
+        ctx.beginPath();
+        ctx.arc(bx, by, big ? 4 : 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // airstrike warning footprint
+    if (this.airstrike) {
+      const [ax, ay] = toPx(this.airstrike.x, this.airstrike.z);
+      ctx.strokeStyle = "rgba(255,90,90,0.9)";
+      ctx.lineWidth = big ? 2 : 1.2;
+      ctx.beginPath();
+      ctx.arc(ax, ay, (30 / 1200) * w, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     // supply crates
     for (const c of this.loot.crates) {
       if (c.state !== "landed") continue;

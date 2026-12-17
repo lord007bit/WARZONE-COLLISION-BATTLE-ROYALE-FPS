@@ -9,6 +9,8 @@ import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS, CalloutLi
 import { Game } from "@/game/game";
 import { fmtTime } from "@/game/utils";
 import { formatContractTime } from "@/game/contracts";
+import { formatCash } from "@/lib/economy";
+import { InsertionHud } from "./InsertionHud";
 import type { HudPalette } from "@/lib/accessibility";
 import { bindingHint, type Keybinds } from "@/lib/keybinds";
 import { OpticOverlay } from "./OpticOverlay";
@@ -48,10 +50,13 @@ const CARDINALS: { deg: number; label: string }[] = [
  * `units / target` for count-based ones.
  */
 function contractProgressLabel(c: ContractState): string {
+  // Chain contracts report the stage in the label, so "2/2" is never ambiguous
+  // about which of the three scavenger beats it belongs to.
+  const stage = c.stages && c.stages > 1 ? ` · ${c.stage ?? 1}/${c.stages}` : "";
   if (c.unit === "time") {
-    return `${formatContractTime(c.progress)} / ${formatContractTime(c.target)}`;
+    return `${formatContractTime(c.progress)} / ${formatContractTime(c.target)}${stage}`;
   }
-  return `${Math.round(c.progress)}/${c.target}`;
+  return `${Math.round(c.progress)}/${c.target}${stage}`;
 }
 
 /**
@@ -213,6 +218,18 @@ export default function Hud(props: Props) {
         sprintLock={hud.sprintLock}
       />
 
+      {/* Phase 5D: the insertion strip, prompt and cabin frame. */}
+      {hud.insertion && (
+        <InsertionHud
+          insertion={hud.insertion}
+          dropPoint={hud.dropPoint}
+          jumpHint={bindingHint(binds, "jump")}
+          skipHint={bindingHint(binds, "skipCinematic")}
+          palette={palette}
+          inDrop={hud.phase === "drop"}
+        />
+      )}
+
       {/* ============ TOP LEFT: minimap + zone ============ */}
       <div className="absolute left-4 top-4">
         <div className="panel clip-corner p-1.5">
@@ -231,6 +248,14 @@ export default function Hud(props: Props) {
             </div>
           )}
         </div>
+        {/* Final circle (task 5F): "X LEFT" is shouted, not whispered. */}
+        {hud.finalCircle && hud.aliveCount > 0 && (
+          <div className="mt-2 text-center final-left">
+            <span className="font-display text-2xl tracking-[0.22em] text-[var(--danger)] text-stroke">
+              {hud.aliveCount} LEFT
+            </span>
+          </div>
+        )}
         <div className="panel clip-corner mt-2 px-3 py-2 flex items-center gap-4 text-xs">
           <span className="flex items-center gap-1.5">
             <Users size={13} className="text-[var(--info)]" />
@@ -242,6 +267,27 @@ export default function Hud(props: Props) {
           </span>
           <span className="text-white/40 text-[10px] tracking-wider">{hud.teamCount} TEAMS</span>
         </div>
+        {/* Gas mask (task 5F): only shown once the player owns one. */}
+        {hud.mask.visible && (
+          <div className="panel clip-corner mt-2 px-3 py-1.5 w-[168px]">
+            <div className="flex items-center justify-between text-[9px] tracking-[0.2em]">
+              <span className={hud.mask.active ? "text-[var(--info)]" : "text-white/45"}>
+                {hud.mask.active ? "MASK SEALED" : "GAS MASK"}
+              </span>
+              <span className="tabular-nums text-white/55">{Math.round(hud.mask.fraction * 100)}%</span>
+            </div>
+            <div className="h-[3px] bg-white/10 mt-1">
+              <div
+                className="h-full transition-[width] duration-200"
+                style={{
+                  width: `${Math.round(hud.mask.fraction * 100)}%`,
+                  background:
+                    hud.mask.tone === "ok" ? "var(--info)" : hud.mask.tone === "low" ? "var(--hazard)" : "var(--danger)",
+                }}
+              />
+            </div>
+          </div>
+        )}
         {hud.net && (
           <div className="panel clip-corner mt-2 px-3 py-1.5 flex items-center gap-2 text-[10px] tracking-wider">
             <Wifi
@@ -317,6 +363,31 @@ export default function Hud(props: Props) {
             )}
           </div>
         ))}
+        {/* ===== CASH (task 5E): balance plus the animated delta ===== */}
+        {(hud.phase === "combat" || hud.phase === "infil" || hud.phase === "drop" || hud.phase === "victory" || hud.phase === "defeat") && (
+          <div className="panel px-2.5 py-1 mt-2 flex items-center gap-2 self-end">
+            <span className="text-[9px] tracking-[0.25em] text-white/40">CASH</span>
+            <span className="font-display text-base tabular-nums text-[var(--hazard)]">{formatCash(hud.cash)}</span>
+            {hud.cashDelta > 0 && (
+              <span key={hud.cashDelta} className="cash-delta text-[11px] font-bold text-[var(--good)] tabular-nums">
+                +{formatCash(hud.cashDelta)}
+              </span>
+            )}
+            {hud.uav > 0 && (
+              <span className="text-[8px] tracking-widest px-1 border border-[#5ac8ff]/50 text-[#5ac8ff]">
+                UAV {Math.ceil(hud.uav)}s
+              </span>
+            )}
+            {hud.airstrikeWarn > 0 && (
+              <span className="text-[8px] tracking-widest px-1 border border-[#ff5a4d]/60 text-[#ff8a7a]">
+                STRIKE {Math.ceil(hud.airstrikeWarn)}s
+              </span>
+            )}
+            {hud.wanted && (
+              <span className="text-[8px] tracking-widest px-1 bg-[var(--hazard)] text-black font-bold">WANTED</span>
+            )}
+          </div>
+        )}
         {contracts.length > 0 && (
           <div className="panel clip-corner w-full p-2.5 mt-2">
             <div className="text-[9px] tracking-[0.25em] text-white/40 font-semibold mb-1.5 flex items-center gap-1">
@@ -331,6 +402,19 @@ export default function Hud(props: Props) {
                 <div className="h-[3px] bg-white/10 mt-1">
                   <div className={`h-full ${c.done ? "bg-[var(--good)]" : "bg-[var(--hazard)]"}`} style={{ width: `${(c.progress / c.target) * 100}%` }} />
                 </div>
+                {/* Threat meter (task 5E): nearer hostile = longer red bar. */}
+                {typeof c.threat === "number" && c.threat > 0.02 && !c.done && (
+                  <div className="flex items-center gap-1 mt-1">
+                    <span className="text-[8px] tracking-[0.2em] text-white/35">THREAT</span>
+                    <div className="h-[2px] flex-1 bg-white/8">
+                      <div
+                        className="h-full transition-[width] duration-300"
+                        style={{ width: `${Math.round(c.threat * 100)}%`, background: "#ff5a4d" }}
+                      />
+                    </div>
+                    <span className="text-[8px] tabular-nums text-[#ff8a7a]">{Math.round(c.threat * 100)}%</span>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -439,8 +523,32 @@ export default function Hud(props: Props) {
               {hud.beingRevived ? "SQUADMATE REVIVING — HOLD ON" : `Squadmate inbound — bleedout in ${Math.ceil(hud.bleedout)}s`}
             </div>
             <div className="h-1.5 bg-white/15 mt-2 mx-auto w-64">
-              <div className="h-full bg-[var(--danger)]" style={{ width: `${(hud.bleedout / 30) * 100}%` }} />
+              <div className="h-full bg-[var(--danger)]" style={{ width: `${(hud.bleedout / 45) * 100}%` }} />
             </div>
+            {/* Self-revive channel (task 5F): a ring and a countdown, no text soup. */}
+            {hud.selfRevive > 0 && (
+              <div className="mt-3 flex flex-col items-center">
+                <div className="relative w-16 h-16">
+                  <svg viewBox="0 0 36 36" className="w-16 h-16 -rotate-90">
+                    <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.14)" strokeWidth="3" />
+                    <circle
+                      cx="18"
+                      cy="18"
+                      r="15.5"
+                      fill="none"
+                      stroke="var(--good)"
+                      strokeWidth="3"
+                      strokeLinecap="round"
+                      strokeDasharray={`${Math.max(0.5, hud.selfRevive) * 97.4} 97.4`}
+                    />
+                  </svg>
+                  <span className="absolute inset-0 flex items-center justify-center text-[11px] tabular-nums text-white/90">
+                    {hud.selfReviveSeconds.toFixed(1)}s
+                  </span>
+                </div>
+                <div className="text-[10px] tracking-[0.25em] text-[var(--good)] mt-1">SELF-REVIVE</div>
+              </div>
+            )}
           </div>
         )}
         {hud.spectate && (

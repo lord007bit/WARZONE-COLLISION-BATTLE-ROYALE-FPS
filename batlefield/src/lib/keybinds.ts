@@ -50,6 +50,8 @@ export const KEY_ACTIONS = [
   "holdBreath",
   /** Cycle the carried throwable (frag → smoke → flash → incendiary). */
   "grenadeCycle",
+  /** Skip the insertion cinematic and go straight to the jump (task 5D). */
+  "skipCinematic",
 ] as const;
 
 export type KeyAction = (typeof KEY_ACTIONS)[number];
@@ -83,6 +85,7 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   inspect: "KeyY",
   holdBreath: "ShiftLeft",
   grenadeCycle: "KeyV",
+  skipCinematic: "Backspace",
 };
 
 /** Human labels for the settings rows. */
@@ -110,6 +113,7 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   inspect: "INSPECT WEAPON",
   holdBreath: "HOLD BREATH",
   grenadeCycle: "CYCLE THROWABLE",
+  skipCinematic: "SKIP CINEMATIC",
 };
 
 /** Display grouping in the settings modal. */
@@ -117,7 +121,7 @@ export const KEY_GROUPS: readonly { title: string; actions: readonly KeyAction[]
   { title: "MOVEMENT", actions: ["forward", "back", "left", "right", "sprint", "crouch", "jump"] },
   { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "grenadeCycle", "interact", "use", "holdBreath"] },
   { title: "GEAR", actions: ["armorPlate", "heal", "medkit", "slot1", "slot2", "slot3"] },
-  { title: "INTERFACE", actions: ["map", "inventory", "inspect"] },
+  { title: "INTERFACE", actions: ["map", "inventory", "inspect", "skipCinematic"] },
 ];
 
 /** Codes the UI and the browser own; rebinding them would break the modal. */

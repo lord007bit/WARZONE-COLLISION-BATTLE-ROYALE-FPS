@@ -491,6 +491,8 @@ sustained 24-node pool with recycling.
 
 ### Phase 5D — Cinematic insertion: the C-130, cabin, jump window, wind
 
+**Status: shipped in Wave II** (`5187b89`) — see §13.7 for the as-built record and the deviations.
+
 **Goal.** Replace "a box flies past" with the most cinematic 40 seconds of the match.
 
 **Player-visible outcome.** Match starts inside a C-130 cabin: jump lights, crew silhouette,
@@ -530,6 +532,8 @@ one key; the transition to freefall has no camera pop (≤ 2° angular step). Ga
 ---
 
 ### Phase 5E — Economy, buy stations & contracts 2.0
+
+**Status: shipped in Wave II** (`44a4f0d`) — see §13.7 for the as-built record and the deviations.
 
 **Goal.** Give mid-game a purpose: money, choices, and objectives worth crossing the island for.
 
@@ -580,6 +584,8 @@ buyback restores a real teammate at the station with 60 HP and no weapons lost. 
 ---
 
 ### Phase 5F — Final circle engineering: moving zones, gas mask, self-revive, tension
+
+**Status: shipped in Wave II** (`5b0a2a6`) — see §13.7 for the as-built record and the deviations.
 
 **Goal.** Endgames end in firefights, not gas deaths.
 
@@ -1258,3 +1264,60 @@ gate (§13.4) to 100 % before its commit. Final numbers: `tsc` 0 · `eslint` 0/0
 **Deferred to later waves, as planned:** bots throwing grenades of their own and full smoke-aware
 tactical behaviour (5I); barrel chains and world reaction (5G); the audio mix that scores the new
 cues (5K). The playtest after 5C is the gate for all of Wave II–V.
+
+### 13.7 Wave II as built (record)
+
+Wave II is complete: **5D `5187b89`**, **5E `44a4f0d`**, **5F `5b0a2a6`**. Each phase ran the full gate
+(§13.4) to 100 % before its own commit. Final numbers: `tsc` 0 · `eslint` 0/0 · **478/478 checks,
+42 suites** · soak **242,684/242,684** over 5 lifecycles, every Wave I and Wave II system counted in
+the soak's "systems exercised" manifest · `next build` exit 0 · PostgreSQL (PGlite) settings
+round-trip **35/35** (`npm run db:roundtrip`).
+
+**What the phases added, in the order a player meets it**
+
+| Phase | Player-visible |
+|---|---|
+| 5D | A C-130 insertion over the island: real flight line (every POI within 900 m of the axis), cabin → ramp → wing camera cuts, live ALT/SPD/HDG strip, jump-window bar and horn, drop-point click on both maps with distance/ETA, wind rush, speed-linked FOV warp, landing handoff into 5B's landing weight, one-key skip (`autoSkipInsertion` off by default) |
+| 5E | Cash ledger with animated HUD delta; six fixed + two late buy stations with map markers and a terminal selling all eight items (plates, mask, self-revive, munitions, UAV 20 s/3 pulses/90 m, precision airstrike 8 s warning + six bombs, loadout drop from the active Armory kit, squadmate buyback); six contract types with stages and a live threat meter; loud supply drops with a flyover and a tall red smoke pillar |
+| 5F | Six-phase zone with drifting late circles (current + next drawn on the minimap and tactical map), a gas-wall shader, a 100-durability gas mask that equips itself in gas and muffles the world, a 12 s interruptible self-revive channel, and the final-circle bed: heartbeat from three alive, footstep ducking, red-shifted gas grade, prominent `X LEFT` |
+
+**As-built deviations from the phase specs** (all deliberate; the code carries the reasoning):
+
+* **The zone clock is 5:45, not ~19 minutes.** The six phases keep the plan's *per-phase* numbers exactly
+  (60/40, 45/30, 35/25, 28/20, 20/16, 14/12 = 345 s). The "~19 min" line in §5F counted a whole match
+  including warm-up, looting and the endgame shoot-out; the circle clock itself is what the phase table
+  defines, so §5F's parenthetical is superseded by this record.
+* **Drift is banded *and* clamped.** Late circles roll 30–120 m, but the offset is also clamped to the room
+  inside the parent circle (`radius_parent − radius_child`). Without the clamp the last circles — 79 m and
+  then a point — would have to poke outside the circle they replace, which gases players the map calls safe.
+  The seed still decides the distance and direction, so a replay is identical.
+* **`wallMat` changed type.** The flat additive `MeshBasicMaterial` cylinder is now a `ShaderMaterial`
+  (vertical bands + flowing sheets + phase-driven density), so `Zone.wallMat` is no longer a basic material.
+  `zone.test.ts` was rebased on the six-phase ladder and on the shader contract.
+* **The mask runs dry permanently.** At 0 durability the filter comes off and `owned` goes false: the mask is
+  spent, not repaired, and a replacement must be bought or found. Durability only drains while *filtering*
+  (phase 5+ and inside the gas), so an early-circle mask is not silently taxed.
+* **Self-revive completion uses a 1e-6 tolerance.** 60 frames of 1/60 s sum to 11.999999999999973, and the
+  difference between that and 12 s is "the channel finished" versus "press F again". Interruption adds a
+  flat 1.6 s to the *next* attempt (it does not stack) and does not consume the kit.
+* **Airstrike cover is the world's own ground query.** A target under ≥ 2.6 m of overhead geometry takes
+  nothing; the check reuses `World.groundHeight` from 4.2 m up, the same geometry bullets collide with. Six
+  bombs land 10 m apart along the aim axis over ~4.5 s after the 8 s warning, 140 damage at the centre.
+* **UAV is a map reveal, not a world-space radar.** Three pulses over 20 s reveal hostiles inside 90 m on
+  both maps (and as a real-time ring on the minimap while a pulse is live). §5H's pings extend the same layer.
+* **MOST WANTED marks the player at match start.** The plan's "become the target" trigger belongs to the
+  objective layer in 5H; for now the contract arms at the drop, runs a 120 s timer that freezes (never resets)
+  when the player is not the mark, and raises the bots' acquisition weight while it is live.
+* **Loadout drop is a crate, not a bag.** It lands 18 m ahead as a supply crate (70 m fall) carrying the
+  player's own Armory kit; opening it re-equips that kit and adds two plates.
+* **Heartbeat is a cadence, not a loop.** `audio.heartbeat(intensity)` is scheduled from the engine at a
+  cadence that tightens with the shrinking lobby (1.05 s → 0.63 s), so it stops the moment the match is not
+  tense — no loop to leak, and no ear fatigue.
+* **`Player` exposes accessors, not new public fields.** `hasMask`/`maskDurability`/`selfRevives` are getters
+  over `MaskState`/`SelfReviveState`, so the mask can apply its movement and sway costs inside `update`
+  without the engine holding a second copy of the truth.
+* **A second devDependency ships with this wave.** `@electric-sql/pglite` (plus `npm run db:roundtrip`) exists
+  only to prove settings persistence against real PostgreSQL; the app still runs with no database.
+
+**Deferred to later waves, as planned:** world-space objective pings and contract HUD extensions (5H),
+armoury/career UI (5L), and the full cue-scoring mix (5K). The playtest after 5F is the gate for Wave III.

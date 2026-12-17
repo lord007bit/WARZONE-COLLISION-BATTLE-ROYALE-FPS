@@ -119,6 +119,9 @@ export function sanitizeSettings(input: unknown): SettingsData {
     out.colorblind = palette as ColorblindMode;
   }
   if (typeof input.subtitles === "boolean") out.subtitles = input.subtitles;
+  // Phase 5D: opt-in skip of the insertion cinematic. Absent in older profiles,
+  // which is exactly the default (`false`).
+  if (typeof input.autoSkipInsertion === "boolean") out.autoSkipInsertion = input.autoSkipInsertion;
   // Always complete: a corrupt or missing map yields the shipped defaults, so
   // the player can always move.
   out.keybinds = sanitizeKeybinds(input.keybinds);
@@ -196,6 +199,12 @@ export function parseSettingsPatch(input: unknown): SettingsParseResult {
       continue;
     }
 
+    if (key === "autoSkipInsertion") {
+      if (typeof raw !== "boolean") return { ok: false, error: "settings.autoSkipInsertion must be a boolean" };
+      patch.autoSkipInsertion = raw;
+      continue;
+    }
+
     if (key === "keybinds") {
       const parsed = parseKeybinds(raw);
       if (!parsed.ok) return { ok: false, error: parsed.error };
@@ -227,6 +236,10 @@ export function settingsEqual(a: SettingsData, b: SettingsData): boolean {
     a.adsMode === b.adsMode &&
     a.colorblind === b.colorblind &&
     a.subtitles === b.subtitles &&
+    a.autoSkipInsertion === b.autoSkipInsertion &&
+    a.cameraShake === b.cameraShake &&
+    a.reticleScale === b.reticleScale &&
+    a.recoilScale === b.recoilScale &&
     keybindsEqual(a.keybinds, b.keybinds)
   );
 }

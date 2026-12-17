@@ -18,7 +18,9 @@ const poi = { name: "VERDANSK HEIGHTS", x: 300, z: -350 };
 
 test("every contract definition is implemented (no stubs)", () => {
   const ids = CONTRACT_DEFS.map((d) => d.id).sort();
-  assert.deepEqual(ids, ["bounty", "recon", "scavenger", "supply", "survivor"]);
+  // Phase 5E added MOST WANTED: six types now, and the catalogue is asserted as a
+  // whole so a seventh cannot appear without this test being updated on purpose.
+  assert.deepEqual(ids, ["bounty", "mostWanted", "recon", "scavenger", "supply", "survivor"]);
   assert.ok(
     CONTRACT_DEFS.some((d) => d.unit === "time"),
     "at least one timed contract must exist",
@@ -54,7 +56,7 @@ test("rolling produces distinct contracts bound to the given POI", () => {
 });
 
 test("count contracts complete exactly on target and never overshoot", () => {
-  let contracts = rollContracts(() => 0, poi, 5); // deterministic: all definitions
+  let contracts = rollContracts(() => 0, poi, 6); // deterministic: all definitions
   contracts = contracts.map((c) =>
     c.id === "bounty" ? { ...c, progress: 0, done: false } : c,
   );
@@ -75,7 +77,7 @@ test("count contracts complete exactly on target and never overshoot", () => {
 });
 
 test("the timed contract advances with match time and completes at 3:00", () => {
-  const contracts = rollContracts(() => 0, poi, 5);
+  const contracts = rollContracts(() => 0, poi, 6);
   const survivor = contracts.find((c) => c.id === "survivor");
   assert.ok(survivor, "survivor must be rolled");
   assert.equal(survivor.unit, "time");
@@ -84,13 +86,15 @@ test("the timed contract advances with match time and completes at 3:00", () => 
   let step = tickContracts(contracts, 179.9);
   const afterOneFrame = step.contracts.find((c) => c.id === "survivor");
   assert.equal(afterOneFrame?.done, false, "not complete before 3:00");
-  assert.equal(step.completed.length, 0);
+  // 5E added MOST WANTED, which also runs on a clock (2:00) — so the assertion is
+  // about the survivor contract, not about "nothing completed at all".
+  assert.equal(step.completed.some((c) => c.id === "survivor"), false);
 
   step = tickContracts(step.contracts, 0.1);
   const finished = step.contracts.find((c) => c.id === "survivor");
   assert.equal(finished?.done, true, "complete at 3:00");
   assert.equal(finished?.progress, 180);
-  assert.equal(step.completed.length, 1);
+  assert.equal(step.completed.filter((c) => c.id === "survivor").length, 1);
 
   // Count contracts are not affected by ticking.
   const bountyBefore = step.contracts.find((c) => c.id === "bounty")?.progress;

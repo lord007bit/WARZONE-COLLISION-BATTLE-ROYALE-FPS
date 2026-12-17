@@ -858,6 +858,276 @@ export class AudioEngine {
     this.sendToReverb(out, 0.8);
   }
 
+  // ---- Phase 5D: the insertion ----
+
+  /** The jump horn: two low tones over the prop wash, once, when the window opens. */
+  insertionHorn(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.6, 0, 5000, this.ambience ?? undefined);
+    this.tone(196, 0.5, 0.32, out, "sine");
+    this.later(() => this.tone(146, 0.7, 0.3, out, "sine"), 240);
+  }
+
+  /** Distant formation rumble: the other two aircraft, heard through the hull. */
+  formationRumble(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.35, -0.2, 420, this.ambience ?? undefined);
+    this.noise(3.2, 220, "lowpass", 0.42, 3.0, out);
+    this.tone(41, 2.4, 0.22, out, "triangle", 38);
+  }
+
+  /**
+   * Cabin drone: the interior of a transport at cruise.
+   *
+   * Deliberately two layers — a low structural rumble and a filtered prop wash
+   * with a fast tremolo — because a single sine inside a cabin reads as a
+   * synthesiser, not an aircraft. `setLevel` follows airspeed so the montage can
+   * settle as the plane straightens out.
+   */
+  startCabinDrone(): LoopHandle | null {
+    if (!this.ctx) return null;
+    const c = this.ctx;
+    const rumble = c.createOscillator();
+    rumble.type = "sawtooth";
+    rumble.frequency.value = 44;
+    const rumble2 = c.createOscillator();
+    rumble2.type = "triangle";
+    rumble2.frequency.value = 92;
+    const lp = c.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 260;
+    const wash = c.createBufferSource();
+    if (this.noiseBuf) {
+      wash.buffer = this.noiseBuf;
+      wash.loop = true;
+    }
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 420;
+    bp.Q.value = 0.7;
+    const trem = c.createOscillator();
+    trem.frequency.value = 17;
+    const tremGain = c.createGain();
+    tremGain.gain.value = 0.35;
+    const washGain = c.createGain();
+    washGain.gain.value = 0.5;
+    trem.connect(tremGain);
+    tremGain.connect(washGain.gain);
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    g.gain.linearRampToValueAtTime(0.085, c.currentTime + 1.6);
+    rumble.connect(lp);
+    rumble2.connect(lp);
+    lp.connect(g);
+    wash.connect(bp);
+    bp.connect(washGain);
+    washGain.connect(g);
+    g.connect(this.ambience!);
+    rumble.start();
+    rumble2.start();
+    trem.start();
+    if (this.noiseBuf) wash.start();
+    return this.registerLoop(c, g, this.noiseBuf ? [rumble, rumble2, trem, wash] : [rumble, rumble2, trem], {
+      setParam: (key, value) => {
+        if (key === "rpm") {
+          const rpm = clamp(Number.isFinite(value) ? value : 0, 0, 1);
+          lp.frequency.setTargetAtTime(260 + rpm * 260, c.currentTime, 0.2);
+        }
+      },
+      setLevel: (level) => this.rampLevel(c, g, 0.09 * (0.4 + 0.6 * clamp(level, 0, 1)), 0.4),
+    });
+  }
+
+  /**
+   * Wind rush during freefall.
+   *
+   * The bandpass centre follows speed, so the fall "opens up" as the player
+   * accelerates and closes again under canopy. `setLevel` is speed-linked for the
+   * same reason: this is the only cue that tells a falling player how fast they
+   * are going without looking at the HUD.
+   */
+  startWindRush(): LoopHandle | null {
+    if (!this.ctx || !this.noiseBuf) return null;
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 900;
+    bp.Q.value = 0.6;
+    const hp = c.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 220;
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    g.gain.linearRampToValueAtTime(0.11, c.currentTime + 0.6);
+    src.connect(bp);
+    bp.connect(hp);
+    hp.connect(g);
+    g.connect(this.ambience!);
+    src.start();
+    return this.registerLoop(c, g, [src], {
+      setParam: (key, value) => {
+        if (key !== "speed") return;
+        const v = clamp(Number.isFinite(value) ? value : 0, 0, 1);
+        bp.frequency.setTargetAtTime(600 + v * 1900, c.currentTime, 0.15);
+        g.gain.setTargetAtTime(Math.max(0.002, 0.03 + v * 0.14), c.currentTime, 0.2);
+      },
+      setLevel: (level) => {
+        const v = clamp(level, 0, 1);
+        bp.frequency.setTargetAtTime(600 + v * 1900, c.currentTime, 0.25);
+        this.rampLevel(c, g, 0.03 + v * 0.14, 0.25);
+      },
+    });
+  }
+
+  // ---- Phase 5E: economy ----
+
+  /** Cash pickup: a short, bright coin tick, per bundle collected. */
+  ledgerTick(count = 1): void {
+    if (!this.ctx) return;
+    const n = Math.max(1, Math.min(3, Math.floor(count)));
+    const out = this.chain(0.4, 0, 12000, this.ui ?? undefined);
+    for (let i = 0; i < n; i += 1) {
+      this.later(() => this.tone(1320 + i * 180, 0.06, 0.22, out, "triangle"), i * 55);
+    }
+  }
+
+  /** The terminal waking up: a relay click and a rising boot tone. */
+  terminalBoot(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 9000, this.ui ?? undefined);
+    this.noise(0.05, 3200, "highpass", 0.4, 0.05, out);
+    this.tone(220, 0.5, 0.2, out, "sine", 440);
+  }
+
+  /** Purchase confirmed: two clean notes, never a fanfare. */
+  purchaseConfirm(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 12000, this.ui ?? undefined);
+    this.tone(660, 0.09, 0.26, out, "sine");
+    this.later(() => this.tone(990, 0.14, 0.24, out, "sine"), 90);
+  }
+
+  /** UAV sweep: a sonar ping with a tail. */
+  uavSweep(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 14000, this.ui ?? undefined);
+    this.tone(880, 0.5, 0.2, out, "sine", 760);
+    this.later(() => this.tone(880, 0.4, 0.12, out, "sine", 700), 420);
+  }
+
+  /** One UAV pulse. */
+  uavPulse(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.35, 0, 12000, this.ui ?? undefined);
+    this.tone(1240, 0.18, 0.16, out, "sine", 1100);
+  }
+
+  /** Airstrike whistle: the falling-bomb tone that ends in the impacts. */
+  airstrikeWhistle(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.6, 0, 12000, this.ui ?? undefined);
+    this.tone(1650, 1.6, 0.2, out, "sine", 420);
+    this.noise(1.6, 2400, "bandpass", 0.25, 1.4, out, { q: 1.2, sweepTo: 500 });
+  }
+
+  /** Supply / loadout drop aircraft passing overhead. */
+  dropPlane(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0.1, 600, this.ambience ?? undefined);
+    this.noise(2.6, 320, "lowpass", 0.4, 2.4, out, { sweepTo: 180 });
+    this.tone(62, 2.0, 0.22, out, "sawtooth", 52);
+  }
+
+  /** The gas mask breathing loop (task 5F). Registered so teardown is provable. */
+  startMaskBreath(): LoopHandle | null {
+    if (!this.ctx || !this.noiseBuf) return null;
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 520;
+    bp.Q.value = 1.4;
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    g.gain.linearRampToValueAtTime(0.05, c.currentTime + 0.8);
+    // A slow tremolo stands in for the in/out breath without a sample.
+    const lfo = c.createOscillator();
+    lfo.type = "sine";
+    lfo.frequency.value = 0.42;
+    const lg = c.createGain();
+    lg.gain.value = 0.035;
+    lfo.connect(lg);
+    lg.connect(g.gain);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.sfx!);
+    src.start();
+    lfo.start();
+    return this.registerLoop(c, g, [src, lfo], {
+      setLevel: (level) => this.rampLevel(c, g, 0.055 * (0.3 + 0.7 * clamp(level, 0, 1)), 0.4),
+    });
+  }
+
+  /**
+   * Ducks the ambience bed so a footstep reads (task 5F).
+   *
+   * Cheap and reversible: the ambience gain is pulled down by `amount` for a beat
+   * and eased back. The point is emphasis, not volume — the world should drop
+   * slightly under your own boots.
+   */
+  duckAmbience(amount = 0.35): void {
+    if (!this.ctx || !this.ambience) return;
+    const c = this.ctx;
+    const k = Number.isFinite(amount) ? clamp(amount, 0, 1) : 0;
+    const now = c.currentTime;
+    const level = this.volumes.ambience * (1 - 0.5 * k);
+    const g = this.ambience.gain;
+    try {
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(Math.max(0.0001, g.value), now);
+      g.linearRampToValueAtTime(Math.max(0.0001, level), now + 0.05);
+      g.linearRampToValueAtTime(Math.max(0.0001, this.volumes.ambience), now + 0.42);
+    } catch {
+      // A closed context throws on scheduling; sound is optional, never fatal.
+    }
+  }
+
+  /** Gas hiss / the mask's muffled warning when the filter is running dry. */
+  gasHiss(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.35, 0, 3000, this.ambience ?? undefined);
+    this.noise(1.2, 900, "bandpass", 0.35, 1.0, out, { q: 0.9, sweepTo: 600 });
+  }
+
+  /** Final-circle heartbeat, one beat. `intensity` scales loudness. */
+  heartbeat(intensity = 0.6): void {
+    if (!this.ctx) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 0, 0, 1);
+    const out = this.chain(0.25 + k * 0.4, 0, 260, this.music ?? undefined);
+    this.tone(48, 0.16, 0.5 + k * 0.3, out, "sine", 40);
+    this.later(() => this.tone(44, 0.2, 0.35 + k * 0.25, out, "sine", 36), 210);
+  }
+
+  /**
+   * Muffled bus for the gas mask.
+   *
+   * Returns the filter so the caller (or the test) can see it applied; the mask
+   * routes everything *except* the breath loop through it, which is what makes
+   * the world sound like it is two rooms away.
+   */
+  maskFilter(): BiquadNodeLike | null {
+    if (!this.ctx) return null;
+    const f = this.ctx.createBiquadFilter();
+    f.type = "lowpass";
+    f.frequency.value = 900;
+    return f;
+  }
+
   chuteOpen(): void {
     if (!this.ctx) return;
     const out = this.chain(0.6, 0, 5000);

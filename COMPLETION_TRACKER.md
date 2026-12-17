@@ -8,6 +8,50 @@ Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battl
 
 **Phase 4 (migrating to the quarantined v2 engine) has not been started.** Everything in this file describes the live v1 tree plus the Phase 0–3 remediation on top of it.
 
+**Current state (2026-12-17): Waves I and II of `ELEVATION_PLAN.md` are shipped** — 5A/5B/5C on the
+feel pass, then 5D/5E/5F on the insertion, economy and endgame. The per-phase records live in
+`ELEVATION_PLAN.md` §13.6 (Wave I) and §13.7 (Wave II); this file keeps the feature matrix honest
+about what those waves changed. Wave III (5G+) has deliberately **not** been started: the playtest
+after 5F is the gate, per the plan's cadence rule.
+
+---
+
+## 0.5 Wave II — Elevation phases 5D–5F (applied 2026-12-17)
+
+Scope executed: **5D → 5E → 5F**, continuously, one clean commit per phase, full gate at every
+boundary. No Wave III work was started.
+
+| Phase | Commit | Player-visible result |
+|---|---|---|
+| 5D — Cinematic insertion | `5187b89` | C-130 insertion with cabin/ramp/wing cameras, live ALT/SPD/HDG, jump window + horn, drop-point click on both maps with distance/ETA, wind rush and FOV warp, landing handoff into the 5B landing weight, one-key skip (`autoSkipInsertion` off by default) |
+| 5E — Economy, buy stations & contracts 2.0 | `44a4f0d` | Cash ledger with animated delta, 6 fixed + 2 late stations with terminals selling 8 items, UAV 20 s/3 pulses/90 m, precision airstrike (8 s warning, 6 bombs, concrete cover), loadout drop, squadmate buyback, six contract types with stages and a threat meter, dramatic supply drops |
+| 5F — Final-circle engineering | `5b0a2a6` | Six-phase zone with seeded drift, gas-wall shader, 100-durability auto-equipping gas mask (muffled audio, HUD bar), 12 s interruptible self-revive, heartbeat bed, footstep ducking, red-shift gas grade, prominent `X LEFT` |
+
+### Verification at the 5F boundary (exact commands, run in `batlefield/`)
+
+| Command | Result |
+|---|---|
+| `npx tsc --noEmit` | **exit 0, zero output** |
+| `npx eslint .` | **exit 0, zero output** (0 errors / 0 warnings) |
+| `npm test` | **478/478 checks across 42 suites** — includes the new `insertion`, `economy`, `stations`, `contracts2`, `zone-final` and `gasmask` suites |
+| `npm run test:soak` | **242,684/242,684 across 5 lifecycles**, with a "systems exercised" manifest (insertion ticks, station props, purchases, contract chains, zone phases, mask steps, self-revive channels, recoil/slide/mantle/grenades/smoke) proving both waves ran |
+| `npm run db:roundtrip` | **35/35** on real PostgreSQL (PGlite): Wave I `reticleScale`/`cameraShake`/`recoilScale` and Wave II `autoSkipInsertion` persist, 8 malformed payloads rejected (the 400 path), pre-3.5/unknown-key/NULL rows hydrate |
+| `env -u DATABASE_URL npx next build` | **exit 0** — same 7 routes as Phase 3 |
+
+### Feature-matrix entries this wave changed
+
+| Brief item | Before Wave II | After Wave II |
+|---|---|---|
+| Match opening | plane fly-by | scripted C-130 insertion with a real flight line and a jump decision |
+| Economy | none (contracts paid XP) | cash ledger, 8 priced items, 10 stations, buyback |
+| Contracts | 2 types | 6 types, stage chains, live threat meter |
+| Endgame | static gas, 7 phases | 6 phases with drift, gas mask, self-revive, heartbeat/tension mix |
+| Lobby/menu | partial | **unchanged this wave** (5L owns it) |
+| Customisation / armory UI | missing | **unchanged this wave** (5L/5M own it) |
+
+Everything else in the matrix below is unchanged by Wave II; where a row still says ⛔ or 🟡 it is
+because a *later* wave owns it, not because this wave skipped something in scope.
+
 ---
 
 ## 0. Phase 0 remediation — COMPLETE (2026-12-17)

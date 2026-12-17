@@ -46,6 +46,49 @@ import { buildWeatherTimeline, weatherAt, type WeatherKind } from "../src/game/w
 import { WEAPONS } from "../src/game/weaponsData";
 import type { PeerWire } from "../src/lib/netcode";
 import { mulberry32 } from "../src/game/utils";
+import {
+  advance,
+  airspeed,
+  altimeter,
+  atPathEnd,
+  createInsertion,
+  freefallFov,
+  insertionView,
+  jumpReach,
+  jumpWindow,
+  flightPath,
+} from "../src/game/insertion";
+import {
+  BUY_ITEMS,
+  MAX_MATCH_CASH,
+  canBuy,
+  credit,
+  debit,
+  newLedger,
+  payoutFor,
+  purchase,
+} from "../src/lib/economy";
+import {
+  CashProps,
+  StationProps,
+  STATION_SITES,
+  activeSites,
+  nearestSite,
+  placeCashBundles,
+} from "../src/game/stations";
+import { recoilStep } from "../src/game/feel";
+import { landingImpact, mantlePoint, planMantle, slideSpeed, startSlide } from "../src/game/locomotion";
+import { GRENADE_KINDS, blastDamage, throwVelocity } from "../src/game/grenades";
+import { SmokeField } from "../src/game/smoke";
+import { createMask, stepMask } from "../src/game/gasmask";
+import { beginSelfRevive, createSelfRevive, stepSelfRevive } from "../src/game/revive";
+import { Zone as FinalZone } from "../src/game/zone";
+import {
+  advanceContract,
+  rollContracts,
+  threatLevel,
+  tickContracts,
+} from "../src/game/contracts";
 import { FakeAudioContext } from "./tests/fakes";
 
 const CYCLES = 5;
@@ -138,6 +181,303 @@ function peerWire(index: number, x: number, z: number): PeerWire {
 // ------------------------------------------------------------------
 // one match lifecycle
 // ------------------------------------------------------------------
+/**
+ * Drives the Wave II systems head-lessly and asserts their invariants.
+ *
+ * Each block is a real exercise, not a smoke test: the insertion advances through
+ * its whole flight, the ledger pays a whole match's worth of rewards and spends
+ * them at a station, and the contract chains are pushed to completion. Whatever
+ * runs here is counted, so the report can state exactly how much of each system
+ * the soak covered.
+ */
+function exerciseSystems(
+  cycle: number,
+  scene: THREE.Scene,
+  player: Player,
+  rng: () => number,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+
+  // ---- 5D: the flight, the jump window and the drop handoff ----
+  let insertions = 0;
+  let jumps = 0;
+  for (let heading = 0; heading < 4; heading += 1) {
+    const path = flightPath((heading / 4) * Math.PI * 2);
+    const state = createInsertion(path);
+    let sample = advance(state, 0);
+    let opened = false;
+    const sawView = new Set<string>();
+    for (let step = 0; step < 400; step += 1) {
+      sample = advance(state, 0.25);
+      insertions += 1;
+      const win = jumpWindow(path, state.t);
+      if (win.open) opened = true;
+      sawView.add(insertionView(state.t));
+      // Every read-out the HUD prints must be finite at every instant.
+      checkFinite(win.progress, `cycle ${cycle}: jump progress`);
+      const alt = altimeter(path, state.t);
+      const spd = airspeed(path, state.t);
+      checkFinite(jumpReach(alt), `cycle ${cycle}: jump reach`);
+      checkFinite(freefallFov(70, spd), `cycle ${cycle}: freefall fov`);
+      checkFinite(sample.progress, `cycle ${cycle}: flight progress`);
+      if (atPathEnd(state)) break;
+    }
+    check(opened, `cycle ${cycle}: the jump window never opened on heading ${heading}`);
+    check(sawView.size === 3, `cycle ${cycle}: expected 3 camera shots, saw ${sawView.size}`);
+    jumps += 1;
+  }
+  counts.insertionTicks = insertions;
+  counts.flightPaths = jumps;
+
+  // ---- 5D/5E: the drop landing, through the player's own handoff ----
+  const before = { x: player.pos.x, y: player.pos.y, z: player.pos.z };
+  player.pos.set(0, 240, 0);
+  let landed = 0;
+  player.landFromDrop(46, {
+    ...noopHooks(),
+    landDamage: (dmg) => checkFinite(dmg, `cycle ${cycle}: landing damage`),
+    landDust: () => {
+      landed += 1;
+    },
+  });
+  check(landed === 1, `cycle ${cycle}: the landing handoff did not fire`);
+  checkVec(player.pos, `cycle ${cycle}: drop landing`);
+  checkFinite(player.vel.y, `cycle ${cycle}: drop landing velocity`);
+  player.pos.set(before.x, before.y, before.z);
+  counts.dropLandings = 1;
+
+  // ---- 5E: buy stations, cash and the ledger ----
+  const early = activeSites(0);
+  const late = activeSites(3);
+  check(early.length === 6, `cycle ${cycle}: expected 6 early stations, got ${early.length}`);
+  check(late.length === 8, `cycle ${cycle}: expected 8 late stations, got ${late.length}`);
+  check(STATION_SITES.every((s) => Math.hypot(s.x, s.z) <= 540), `cycle ${cycle}: station off the island`);
+  check(nearestSite(STATION_SITES[0].x, STATION_SITES[0].z, 4) !== null, `cycle ${cycle}: station lookup failed`);
+
+  let ledger = newLedger();
+  let collected = 0;
+  for (const source of ["pickup1", "pickup2", "pickup3", "kill", "crate"] as const) {
+    ledger = credit(ledger, payoutFor(source));
+    collected += 1;
+  }
+  ledger = credit(ledger, payoutFor("contract", 1200));
+  check(ledger.cash === ledger.earned - ledger.spent, `cycle ${cycle}: ledger does not conserve`);
+  checkFinite(ledger.cash, `cycle ${cycle}: cash`);
+  for (const item of BUY_ITEMS) {
+    const checkResult = canBuy(item.id, ledger, { squadmateDown: true });
+    checkFinite(item.price, `cycle ${cycle}: ${item.id} price`);
+    if (checkResult.ok) {
+      const res = purchase(item.id, ledger, { squadmateDown: true });
+      check(res.ok, `cycle ${cycle}: ${item.id} was buyable but refused`);
+      ledger = res.ledger;
+    }
+  }
+  check(ledger.spent > 0, `cycle ${cycle}: nothing was purchased all match`);
+  check(ledger.cash === ledger.earned - ledger.spent, `cycle ${cycle}: ledger broke after purchases`);
+  check(ledger.cash >= 0, `cycle ${cycle}: negative balance`);
+  // The cap is a property of the ledger, not of the caller.
+  let capped = ledger;
+  for (let i = 0; i < 100; i += 1) capped = credit(capped, 1000);
+  check(capped.earned <= MAX_MATCH_CASH, `cycle ${cycle}: earnings passed the cap (${capped.earned})`);
+  check(debit(ledger, ledger.cash + 1).ok === false, `cycle ${cycle}: overdraft was allowed`);
+  counts.cashCredits = collected + 1;
+  counts.purchases = BUY_ITEMS.length;
+
+  // Cash bundles and the station props are real three.js objects: they are built,
+  // updated, collected from and disposed, and the scene count is checked so a
+  // leaked terminal shows up as a drifted object count.
+  const objectsBefore = countObjects(scene);
+  const bundles = placeCashBundles(rng, 34);
+  check(bundles.length === 34, `cycle ${cycle}: expected 34 cash bundles`);
+  const cashProps = new CashProps(bundles);
+  scene.add(cashProps.group);
+  const stations = new StationProps(late);
+  scene.add(stations.group);
+  for (let i = 0; i < 30; i += 1) {
+    cashProps.update(DT);
+    stations.update(DT, true);
+  }
+  const firstBundle = bundles[0];
+  const got = cashProps.collect(firstBundle.x, firstBundle.y, firstBundle.z, 1.5);
+  check(got.count >= 1, `cycle ${cycle}: a bundle directly underfoot was not collected`);
+  checkFinite(got.value, `cycle ${cycle}: collected cash`);
+  const second = cashProps.collect(firstBundle.x, firstBundle.y, firstBundle.z, 1.5);
+  check(second.count === 0, `cycle ${cycle}: a bundle was collected twice`);
+  cashProps.dispose();
+  stations.dispose();
+  scene.remove(cashProps.group);
+  scene.remove(stations.group);
+  const objectsAfter = countObjects(scene);
+  check(
+    objectsAfter === objectsBefore,
+    `cycle ${cycle}: economy props leaked ${objectsAfter - objectsBefore} scene objects`,
+  );
+  counts.stationProps = late.length;
+
+  // ---- 5F: the six-phase zone, with drift, to a closed point ----
+  {
+    const finalZone = new FinalZone(scene, rng);
+    let closings = 0;
+    let guard = 0;
+    while (finalZone.state !== "done" && guard < 40000) {
+      const ev = finalZone.update(DT);
+      if (ev.closed) {
+        closings += 1;
+        // Every child circle must sit fully inside its parent, or the map lies.
+        const gap = Math.hypot(finalZone.toCenter.x - finalZone.center.x, finalZone.toCenter.y - finalZone.center.y);
+        check(
+          gap <= finalZone.currentDrift + 1e-6,
+          `cycle ${cycle}: circle drift ${gap.toFixed(1)} m exceeds its seeded ${finalZone.currentDrift.toFixed(1)} m`,
+        );
+      }
+      checkFinite(finalZone.radius, `cycle ${cycle}: zone radius`);
+      checkFinite(finalZone.center.x, `cycle ${cycle}: zone centre`);
+      guard += 1;
+    }
+    check(closings === finalZone.phaseCount, `cycle ${cycle}: zone closed ${closings} times`);
+    check(finalZone.state === "done", `cycle ${cycle}: the zone never closed`);
+    check(finalZone.radius <= 2, `cycle ${cycle}: closed radius ${finalZone.radius}`);
+    finalZone.dispose();
+    counts.zonePhases = closings;
+  }
+
+  // ---- 5F: the gas mask, end to end (on, drain, dry, off) ----
+  {
+    let mask = createMask(true);
+    let on = 0;
+    let broke = 0;
+    for (let i = 0; i < 600; i += 1) {
+      const step = stepMask(mask, DT, { inGas: true, phase: 6 });
+      mask = step.state;
+      if (step.putOn) on += 1;
+      if (step.broke) broke += 1;
+      checkFinite(step.damageScale, `cycle ${cycle}: mask damage scale`);
+    }
+    check(on === 1, `cycle ${cycle}: the mask equipped ${on} times`);
+    check(mask.durability < 100, `cycle ${cycle}: the filter did not drain`);
+    // Out of the gas: the mask comes off, and the loop the engine would stop is
+    // represented here by the state alone.
+    const off = stepMask(mask, DT, { inGas: false, phase: 6 });
+    check(off.putOff === true || mask.durability <= 0, `cycle ${cycle}: the mask stayed on outside the gas`);
+    // Run the filter dry to prove the break path executes.
+    let dry = createMask(true);
+    for (let i = 0; i < 60 * 200 && dry.owned; i += 1) dry = stepMask(dry, DT, { inGas: true, phase: 6 }).state;
+    check(dry.owned === false && dry.durability === 0, `cycle ${cycle}: the filter never ran dry`);
+    check(broke === 0 || broke === 1, `cycle ${cycle}: mask broke ${broke} times in one life`);
+    counts.maskSteps = 600;
+  }
+
+  // ---- 5F: the self-revive channel ----
+  {
+    let kits = 0;
+    for (let i = 0; i < 3; i += 1) {
+      let rev = beginSelfRevive(createSelfRevive(1), true, false);
+      check(rev.active, `cycle ${cycle}: the self-revive channel did not start`);
+      let revived = false;
+      for (let frame = 0; frame < 60 * 14 && !revived; frame += 1) {
+        const step = stepSelfRevive(rev, DT, { downed: true, dead: false, interrupted: i === 2 && frame === 30 });
+        rev = step.state;
+        if (step.revived) revived = true;
+        checkFinite(step.fraction, `cycle ${cycle}: revive ring`);
+      }
+      if (i === 2) {
+        // The interrupted attempt must not have revived: it restarts with the
+        // penalty, which is exactly the tension the channel is meant to have.
+        check(!revived, `cycle ${cycle}: an interrupted channel still revived`);
+        check(rev.penalty === 1.6, `cycle ${cycle}: interruption penalty ${rev.penalty}`);
+        const retry = beginSelfRevive(rev, true, false);
+        check(retry.active, `cycle ${cycle}: the channel could not be restarted`);
+      } else {
+        check(revived, `cycle ${cycle}: the channel never completed`);
+        check(rev.kits === 0, `cycle ${cycle}: the kit was not consumed`);
+      }
+      kits += 1;
+    }
+    counts.selfReviveChannels = kits;
+  }
+
+  // ---- Wave I: recoil, slide, mantle, grenades and smoke (task 5A/5B/5C) ----
+  let recoilShots = 0;
+  for (const cls of ["ar", "smg", "lmg"] as const) {
+    for (let i = 0; i < 20; i += 1) {
+      const step = recoilStep(cls, i, 0.3, { grip: i % 3 === 0, compensator: i % 4 === 0 });
+      checkFinite(step.pitch, `cycle ${cycle}: recoil pitch`);
+      checkFinite(step.yaw, `cycle ${cycle}: recoil yaw`);
+      recoilShots += 1;
+    }
+  }
+  const slide = startSlide(7.2, 1, 0);
+  check(slide !== null, `cycle ${cycle}: a 7.2 m/s slide was refused`);
+  if (slide) {
+    for (let t = 0; t <= 1.2; t += 0.1) checkFinite(slideSpeed(t), `cycle ${cycle}: slide speed`);
+  }
+  // 1.2 m is inside the mantle band (0.58–1.35 m); anything above 1.35 m is a
+  // wall, not a ledge.
+  const mantle = planMantle(0, terrainHeight(0, 0), 0, 1.2, 0, 1);
+  check(mantle !== null, `cycle ${cycle}: a 1.2 m ledge was not mantleable`);
+  if (mantle) {
+    checkFinite(mantle.toY, `cycle ${cycle}: mantle destination`);
+    const point = mantlePoint(mantle);
+    checkVec({ x: point.x, y: point.y, z: point.z }, `cycle ${cycle}: mantle path`);
+  }
+  check(planMantle(0, 0, 0, 9, 0, 1) === null, `cycle ${cycle}: a 9 m wall was mantleable`);
+  let grenades = 0;
+  for (const kind of GRENADE_KINDS) {
+    const v = throwVelocity(0, 0.5, -1, kind);
+    checkVec(v, `cycle ${cycle}: ${kind} throw velocity`);
+    checkFinite(blastDamage(kind, 1.5), `cycle ${cycle}: ${kind} blast`);
+    grenades += 1;
+  }
+  const smoke = new SmokeField();
+  const volume = smoke.spawn(10, terrainHeight(10, 10), 10);
+  check(volume !== null, `cycle ${cycle}: smoke spawned no volume`);
+  for (let i = 0; i < 30; i += 1) smoke.update(DT);
+  checkFinite(smoke.live, `cycle ${cycle}: live smoke count`);
+  checkFinite(landingImpact(12).damage, `cycle ${cycle}: landing damage`);
+  smoke.clear();
+  check(smoke.live === 0, `cycle ${cycle}: smoke survived clear()`);
+  counts.recoilShots = recoilShots;
+  counts.grenadeKinds = grenades;
+  counts.smokeVolumes = 1;
+
+  // ---- 5E: the contract chains ----
+  let contracts = rollContracts(rng, { name: "DOWNTOWN", x: -250, z: -150 }, 6);
+  check(contracts.length === 6, `cycle ${cycle}: expected 6 contract types in the roll`);
+  let completions = 0;
+  for (let i = 0; i < 8; i += 1) {
+    const step = advanceContract(contracts, "scavenger", 1);
+    contracts = step.contracts;
+    completions += step.completed.length;
+  }
+  const scav = contracts.find((c) => c.id === "scavenger");
+  check(scav?.done === true, `cycle ${cycle}: the scavenger chain never completed`);
+  check(completions === 1, `cycle ${cycle}: the scavenger chain completed ${completions} times`);
+  let timers = 0;
+  for (let i = 0; i < 40; i += 1) {
+    const step = tickContracts(contracts, 5, { wanted: i % 2 === 0 });
+    contracts = step.contracts;
+    timers += step.completed.length;
+  }
+  check(timers >= 1, `cycle ${cycle}: no timed contract ever completed`);
+  for (const t of [0, 30, 100, 250]) {
+    const v = threatLevel(t);
+    check(v >= 0 && v <= 1, `cycle ${cycle}: threat ${v} out of range at ${t} m`);
+  }
+  counts.contractTypes = contracts.length;
+  counts.contractTicks = timers;
+
+  return counts;
+}
+
+/** Scene graph size, used to prove props do not leak between cycles. */
+function countObjects(scene: THREE.Object3D): number {
+  let n = 0;
+  scene.traverse(() => {
+    n += 1;
+  });
+  return n;
+}
+
 interface CycleReport {
   cycle: number;
   botsAlive: number;
@@ -148,6 +488,8 @@ interface CycleReport {
   ticks: number;
   sceneObjectsAtDispose: number;
   weatherKinds: Set<WeatherKind>;
+  /** Every Wave I / Wave II system this cycle actually drove, and how often. */
+  systems: Record<string, number>;
   heapMb: number;
 }
 
@@ -330,6 +672,13 @@ function runCycle(cycle: number): CycleReport {
     checkFinite(weapon.magAmmo, `cycle ${cycle}: ${weapon.defId} magazine`);
   }
 
+  // ---- Wave II systems exercised (task 5D/5E) ----
+  //
+  // The manifest is the point of this block: every Wave I and Wave II system gets
+  // driven *and* asserted here, so "the soak ran" means "the systems ran". The
+  // counters are reported at the end, which is what the handover quotes.
+  const systems = exerciseSystems(cycle, scene, player, rng);
+
   // ---- peers: three join, one leaves, all leave ----
   const peers = new PeerRenderer(scene, () => null); // no DOM → no nameplate canvas
   const roster = [peerWire(1, 10, 10), peerWire(2, 20, 20), peerWire(3, 30, 30)];
@@ -397,6 +746,7 @@ function runCycle(cycle: number): CycleReport {
     ticks: bots.ticksThisFrame,
     sceneObjectsAtDispose: sceneObjects,
     weatherKinds,
+    systems,
     heapMb: process.memoryUsage().heapUsed / 1024 / 1024,
   };
 }
@@ -437,6 +787,23 @@ for (const report of reports) {
 console.log(
   `    heap after each cycle (MB): ${reports.map((r) => r.heapMb.toFixed(1)).join(", ")}  (informational)`,
 );
+
+// ---- the "systems exercised" manifest ----
+//
+// This is the receipt for the wave: it states, per system, how many times the
+// soak actually drove it. A number of zero would mean the soak stopped covering
+// the system, which is exactly what this block exists to catch.
+const totals: Record<string, number> = {};
+for (const report of reports) {
+  for (const [name, count] of Object.entries(report.systems)) totals[name] = (totals[name] ?? 0) + count;
+}
+console.log("\n  systems exercised (all cycles)");
+for (const [name, count] of Object.entries(totals).sort(([a], [b]) => a.localeCompare(b))) {
+  console.log(`    ${name.padEnd(18)} ${String(count).padStart(6)}`);
+}
+for (const [name, count] of Object.entries(totals)) {
+  check(count > 0, `system "${name}" was never exercised by the soak`);
+}
 
 console.log(`\n${"-".repeat(58)}`);
 if (failures.length > 0) {

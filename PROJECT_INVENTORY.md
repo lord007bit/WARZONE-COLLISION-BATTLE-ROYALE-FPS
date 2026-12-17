@@ -11,6 +11,32 @@ Line counts measured with `wc -l`; reachability measured with an import-graph sc
 
 ---
 
+## 0.5 Wave II additions (5D–5F, 2026-12-17)
+
+New modules and scripts, so the inventory of the live tree stays complete. Line counts as of the 5F
+commit; all are reachable from `page.tsx` except `db-roundtrip.ts`, which is a verification script.
+
+| Path | Purpose | Phase |
+|---|---|---|
+| `batlefield/src/game/insertion.ts` | Flight line, jump window, altimeter/airspeed/heading, camera shots, drop maths, FOV warp | 5D |
+| `batlefield/src/game/aircraft.ts` | C-130 mesh (merged per material, instanced props, escorts) + dispose | 5D |
+| `batlefield/src/components/InsertionHud.tsx` | ALT/SPD/HDG strip, jump-window bar, jump/skip prompt, cabin vignette | 5D |
+| `batlefield/src/lib/economy.ts` | Cash ledger, eight-item price list, `purchase()`, payouts, `formatCash` | 5E |
+| `batlefield/src/game/stations.ts` | Station sites, nearest-site rules, cash bundles, terminal and bundle props | 5E |
+| `batlefield/src/components/BuyStationOverlay.tsx` | The terminal overlay (balance, rows, refusal reasons) | 5E |
+| `batlefield/src/game/gasmask.ts` | Mask durability/auto-equip/damage filter, move+sway costs, HUD bar, gas grade | 5F |
+| `batlefield/src/game/revive.ts` | Self-revive channel (12 s, interruption penalty, one kit) | 5F |
+| `batlefield/scripts/db-roundtrip.ts` | Real PostgreSQL (PGlite) settings round-trip: persistence, 400 path, legacy hydration | Wave II gate |
+| `batlefield/scripts/tests/suites/{insertion,economy,stations,contracts2,zone-final,gasmask}.test.ts` | Six new head-less suites (86 checks: 12+17+12+17+10+18) | 5D–5F |
+
+Modified in Wave II: `game.ts`, `player.ts`, `zone.ts`, `contracts.ts`, `loot.ts` (supply/drop reuse),
+`particles.ts` (tall supply pillar), `pipeline.ts` (gas grade), `sky.ts` (cloud deck), `audio.ts` (insertion,
+economy and mask/heartbeat cues), `types.ts`, `settings.ts`, `keybinds.ts`, `Hud.tsx`, `MapOverlay.tsx`,
+`GameApp.tsx`, `SettingsModal.tsx`, `globals.css`, `scripts/soak.ts`, `scripts/tests/run.ts`,
+`package.json` (+`db:roundtrip`, dev-only `@electric-sql/pglite`).
+
+---
+
 ## 1. Root
 
 | Path | Lines | Purpose | Status |

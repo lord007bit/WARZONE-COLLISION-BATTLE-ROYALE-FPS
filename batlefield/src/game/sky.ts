@@ -71,6 +71,53 @@ void main() {
 }
 `;
 
+/**
+ * A soft, tiling cloud texture built without a canvas (task 5D).
+ *
+ * A `DataTexture` keeps `SkyEnv` constructible in a head-less test and avoids a
+ * 1-frame hitch on the first altitude frame. The pattern is two octaves of
+ * integer-hash value noise, which tiles exactly because the hash wraps on 8.
+ */
+function cloudTexture(size = 64): THREE.DataTexture {
+  const data = new Uint8Array(size * size * 4);
+  const hash = (x: number, y: number): number => {
+    const h = (x * 374761393 + y * 668265263) & 0x7fffffff;
+    return ((h ^ (h >> 13)) & 0xff) / 255;
+  };
+  const smooth = (v: number) => v * v * (3 - 2 * v);
+  const noise = (x: number, y: number): number => {
+    const xi = Math.floor(x);
+    const yi = Math.floor(y);
+    const xf = smooth(x - xi);
+    const yf = smooth(y - yi);
+    const w = 8;
+    const a = hash(((xi % w) + w) % w, ((yi % w) + w) % w);
+    const b = hash((((xi + 1) % w) + w) % w, ((yi % w) + w) % w);
+    const c = hash(((xi % w) + w) % w, (((yi + 1) % w) + w) % w);
+    const d = hash((((xi + 1) % w) + w) % w, (((yi + 1) % w) + w) % w);
+    return (a + (b - a) * xf) * (1 - yf) + (c + (d - c) * xf) * yf;
+  };
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const u = (x / size) * 8;
+      const v = (y / size) * 8;
+      const n = noise(u, v) * 0.6 + noise(u * 2, v * 2) * 0.4;
+      const alpha = Math.max(0, Math.min(1, (n - 0.45) * 2.4));
+      const i = (y * size + x) * 4;
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = Math.round(alpha * 255);
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(14, 14);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class SkyEnv {
   scene: THREE.Scene;
   dome: THREE.Mesh;
@@ -85,6 +132,11 @@ export class SkyEnv {
   time = 0;
   dayProgress = 0; // 0..1 over match, sun slowly sets
   lightning = 0;
+
+  /** Cloud deck, seen from the insertion altitude (shared with 5G). */
+  cloudDeck: THREE.Group = new THREE.Group();
+  private cloudTex: THREE.DataTexture;
+  private cloudMat: THREE.MeshBasicMaterial;
 
   constructor(scene: THREE.Scene, quality: string) {
     this.scene = scene;
@@ -106,6 +158,31 @@ export class SkyEnv {
     this.dome = new THREE.Mesh(new THREE.SphereGeometry(1800, 24, 16), this.mat);
     this.dome.frustumCulled = false;
     scene.add(this.dome);
+
+    // ---- cloud deck (task 5D) ----
+    // Two flat planes, one above the flight path and one below it, so the
+    // aircraft can be *in* weather rather than always above it. Two draws total,
+    // and they fade out entirely below 60 m altitude, which is where combat runs.
+    this.cloudTex = cloudTexture();
+    this.cloudMat = new THREE.MeshBasicMaterial({
+      map: this.cloudTex,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      fog: false,
+    });
+    const geo = new THREE.PlaneGeometry(2600, 2600);
+    for (const y of [188, 320]) {
+      const deck = new THREE.Mesh(geo, this.cloudMat.clone());
+      deck.rotation.x = -Math.PI / 2;
+      deck.position.y = y;
+      deck.frustumCulled = false;
+      deck.renderOrder = -1;
+      this.cloudDeck.add(deck);
+    }
+    this.cloudDeck.visible = false;
+    scene.add(this.cloudDeck);
 
     // The rig is one key light + a hemispheric fill + a *calibrated* HDRI bounce
     // (see `weather.ts`). There is deliberately no ambient light: a constant
@@ -227,9 +304,38 @@ export class SkyEnv {
     if (this.lightning > 0) this.lightning = Math.max(0, this.lightning - dt * 4);
     this.updateSun(focus);
     this.dome.position.set(focus.x, 0, focus.z);
+
+    // Cloud deck: visible only from altitude, drifting slowly, fading in over a
+    // 60–150 m band so a parachute pass through it is a moment, not a wall.
+    const alt = focus.y;
+    const fade = alt < 60 ? 0 : Math.min(1, (alt - 60) / 90);
+    this.cloudDeck.visible = fade > 0.01;
+    if (this.cloudDeck.visible) {
+      this.cloudDeck.position.set(focus.x, 0, focus.z);
+      this.cloudTex.offset.x = (this.cloudTex.offset.x + dt * 0.004) % 1;
+      this.cloudTex.offset.y = (this.cloudTex.offset.y + dt * 0.0025) % 1;
+      for (const deck of this.cloudDeck.children) {
+        const mesh = deck as THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+        mesh.position.y = deck.position.y; // keep the two altitudes
+        mesh.material.opacity = fade * (this.params.cloud * 1.5 + 0.15);
+      }
+    }
   }
 
   flash() {
     this.lightning = 1;
+  }
+
+  /** Releases the cloud deck's geometry, materials and texture (task 5D). */
+  dispose() {
+    for (const deck of this.cloudDeck.children) {
+      const mesh = deck as THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+      mesh.geometry.dispose();
+      mesh.material.dispose();
+    }
+    this.cloudDeck.clear();
+    this.cloudTex.dispose();
+    this.cloudMat.dispose();
+    this.cloudDeck.removeFromParent();
   }
 }
