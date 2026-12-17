@@ -1,33 +1,56 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+
 import { Game } from "@/game/game";
+import { describeProbe, probeWebGL2 } from "@/game/capabilities";
 import {
-  GamePhase, HudState, KillEntry, MatchEndStats, SettingsData, DEFAULT_SETTINGS,
-  UIEvent, SquadMode, ContractState,
+  ContractState,
+  DEFAULT_SETTINGS,
+  GamePhase,
+  HudState,
+  KillEntry,
+  MatchEndStats,
+  SettingsData,
+  SquadMode,
+  UIEvent,
 } from "@/game/types";
 import { uuid } from "@/game/utils";
+import {
+  rollUpCareer,
+  sanitizeCareer,
+  toMatchOutcome,
+  xpForLevel,
+  type CareerProfile,
+  type MatchOutcome,
+} from "@/lib/progression";
+import {
+  buildMatchSubmission,
+  type MatchPostResponse,
+} from "@/lib/matches";
+import type { ProfileGetResponse, ProfilePostResponse, ProfileWire } from "@/lib/profile";
+import {
+  enqueueMatch,
+  readQueue,
+  removeMatches,
+  type QueuedMatch,
+} from "@/lib/matchQueue";
+import { sanitizeSettings, settingsEqual } from "@/lib/settings";
 import Lobby from "./Lobby";
 import Hud from "./Hud";
 import MapOverlay from "./MapOverlay";
 import EndScreen from "./EndScreen";
 import SettingsModal from "./SettingsModal";
+import FatalScreen from "./FatalScreen";
+import ErrorBoundary from "./ErrorBoundary";
 import { audio } from "@/game/audio";
 
-export interface ProfileState {
+/** Career totals plus the identity fields the lobby renders. */
+export type ProfileState = CareerProfile & {
   id: string;
   callsign: string;
-  level: number;
-  xp: number;
   xpForLevel: number;
-  kills: number;
-  deaths: number;
-  wins: number;
-  topFives: number;
-  matchesPlayed: number;
-  damageDealt: number;
-  bestPlacement: number | null;
-}
+};
 
 export interface HistoryItem {
   id: string;
@@ -38,21 +61,99 @@ export interface HistoryItem {
   createdAt: string;
 }
 
-const xpForLevel = (lvl: number) => 800 + (lvl - 1) * 350;
-
-function loadSettings(): SettingsData {
-  try {
-    const raw = localStorage.getItem("wc_settings");
-    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
-  } catch { /* noop */ }
-  return { ...DEFAULT_SETTINGS };
+interface FatalState {
+  title: string;
+  detail: string;
 }
 
-export default function GameApp() {
+/** localStorage keys, in one place so a rename cannot desynchronise them. */
+const STORAGE = {
+  profileId: "wc_pid",
+  callsign: "wc_callsign",
+  settings: "wc_settings",
+  /** Millisecond timestamp of the last settings write the server accepted. */
+  settingsSyncedAt: "wc_settings_synced_at",
+} as const;
+
+const HISTORY_LIMIT = 8;
+const JSON_HEADERS = { "Content-Type": "application/json" } as const;
+
+/** `useSyncExternalStore` never re-subscribes: client-ness is immutable. */
+const subscribeToNothing = () => () => undefined;
+const onClient = () => true;
+const onServer = () => false;
+
+/** localStorage can throw (private mode, disabled storage); never let it. */
+function safeStorage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function parseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function loadInitialSettings(): SettingsData {
+  const storage = safeStorage();
+  const raw = storage?.getItem(STORAGE.settings) ?? null;
+  return sanitizeSettings(raw === null ? null : parseJson(raw));
+}
+
+function profileFromWire(wire: ProfileWire): ProfileState {
+  const career = sanitizeCareer(wire);
+  return {
+    ...career,
+    id: wire.id,
+    callsign: wire.callsign,
+    xpForLevel: xpForLevel(career.level),
+  };
+}
+
+function historyItem(mode: string, outcome: MatchOutcome): HistoryItem {
+  return {
+    id: uuid(),
+    mode,
+    placement: outcome.placement,
+    kills: outcome.kills,
+    won: outcome.won,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function GameShell() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
+  const flashId = useRef(1);
+  /** Latest profile, readable from callbacks that must not re-subscribe. */
+  const profileRef = useRef<ProfileState | null>(null);
+  /** Guards against two queue flushes racing each other. */
+  const flushing = useRef(false);
+  /** Set by the engine's first UI event: the lobby waits for the real engine. */
+  const readyRef = useRef(false);
+
   const [ready, setReady] = useState(false);
+
+  // The WebGL 2 probe needs a DOM, so it is derived on the client only. Doing
+  // it here (instead of in an effect) keeps the failure a pure render output:
+  // the server renders the placeholder and the client renders either the game
+  // or the explanation, with no cascading state update during mount.
+  const isClient = useSyncExternalStore(subscribeToNothing, onClient, onServer);
+  const probe = useMemo(() => (isClient ? probeWebGL2() : null), [isClient]);
+  const probeFatal = useMemo<FatalState | null>(() => {
+    if (!probe || probe.ok) return null;
+    const info = describeProbe(probe.detail);
+    return { title: info.title, detail: info.detail };
+  }, [probe]);
+  const fatal = probeFatal;
   const [phase, setPhase] = useState<GamePhase>("menu");
+  const [paused, setPaused] = useState(false);
   const [hud, setHud] = useState<HudState | null>(null);
   const [killfeed, setKillfeed] = useState<KillEntry[]>([]);
   const [announce, setAnnounce] = useState<{ title: string; sub?: string; tone: string; key: number } | null>(null);
@@ -61,68 +162,208 @@ export default function GameApp() {
   const [killConfirm, setKillConfirm] = useState<{ victim: string; headshot: boolean; key: number } | null>(null);
   const [endStats, setEndStats] = useState<MatchEndStats | null>(null);
   const [contracts, setContracts] = useState<ContractState[]>([]);
-  const [settings, setSettings] = useState<SettingsData>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<SettingsData>(() => loadInitialSettings());
+  /**
+   * Settings as the engine must see them at boot. `applySettings` is the only
+   * writer, so the ref and the React state can never disagree.
+   */
+  const settingsRef = useRef<SettingsData>(settings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
-  const [locked, setLocked] = useState(false);
   const [profile, setProfile] = useState<ProfileState | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [lastMode, setLastMode] = useState<SquadMode>("solo");
-  const flashId = useRef(1);
 
-  // ---------- profile ----------
   useEffect(() => {
-    let id = localStorage.getItem("wc_pid");
-    if (!id) {
-      id = uuid();
-      localStorage.setItem("wc_pid", id);
-    }
-    const callsign = localStorage.getItem("wc_callsign") || `OP-${Math.floor(Math.random() * 899 + 100)}`;
-    const fallback: ProfileState = {
-      id, callsign, level: 1, xp: 0, xpForLevel: xpForLevel(1),
-      kills: 0, deaths: 0, wins: 0, topFives: 0, matchesPlayed: 0, damageDealt: 0, bestPlacement: null,
-    };
-    fetch(`/api/profile?id=${id}`)
-      .then((r) => r.json())
-      .then(async (data) => {
-        if (data.profile) {
-          const p = data.profile;
-          setProfile({
-            id: p.id, callsign: p.callsign, level: p.level, xp: p.xp,
-            xpForLevel: xpForLevel(p.level), kills: p.kills, deaths: p.deaths,
-            wins: p.wins, topFives: p.topFives, matchesPlayed: p.matchesPlayed,
-            damageDealt: p.damageDealt, bestPlacement: p.bestPlacement,
-          });
-          setHistory(data.history || []);
-        } else {
-          await fetch("/api/profile", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id, callsign, settings: loadSettings() }),
-          });
-          setProfile(fallback);
-        }
-      })
-      .catch(() => setProfile(fallback));
+    profileRef.current = profile;
+  }, [profile]);
+
+  // ---------------------------------------------------------------- settings
+  /** Applies settings locally (state + cache + engine). Never talks to the API. */
+  const applySettings = useCallback((next: SettingsData) => {
+    const clean = sanitizeSettings(next);
+    settingsRef.current = clean;
+    setSettings(clean);
+    gameRef.current?.setSettings(clean);
+    safeStorage()?.setItem(STORAGE.settings, JSON.stringify(clean));
   }, []);
 
-  const saveCallsign = useCallback((cs: string) => {
-    setProfile((p) => {
-      if (!p) return p;
-      const next = { ...p, callsign: cs };
-      localStorage.setItem("wc_callsign", cs);
-      fetch("/api/profile", {
+  /**
+   * Writes settings to the profile. Stamps the sync time only when the server
+   * actually stored them — an offline answer must not look like a sync, or the
+   * next load would prefer a stale local copy over the server's.
+   */
+  const pushSettings = useCallback(async (next: SettingsData) => {
+    const id = profileRef.current?.id;
+    if (!id) return;
+    try {
+      const res = await fetch("/api/profile", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: p.id, callsign: cs }),
-      }).catch(() => undefined);
-      return next;
-    });
-    if (gameRef.current) gameRef.current.callsign = cs;
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ id, settings: next }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as ProfilePostResponse;
+      if (data.offline) return;
+      safeStorage()?.setItem(STORAGE.settingsSyncedAt, String(Date.now()));
+    } catch {
+      // Offline: the local cache remains the source of truth until reconnect.
+    }
   }, []);
 
-  // ---------- game events ----------
+  /** Settings edited by the player in the modal. */
+  const updateSettings = useCallback(
+    (next: SettingsData) => {
+      applySettings(next);
+      void pushSettings(sanitizeSettings(next));
+    },
+    [applySettings, pushSettings],
+  );
+
+  /**
+   * Reconciles three copies of the settings: the local cache, the server
+   * profile and the defaults.
+   *
+   * Precedence (deterministic):
+   *  1. no local cache              → server (or defaults, and the server is seeded);
+   *  2. local cache older than the server's last write → server wins;
+   *  3. local cache newer           → local wins and is pushed back.
+   */
+  const hydrateSettings = useCallback(
+    (serverSettings: Record<string, unknown> | null, updatedAt: string) => {
+      const storage = safeStorage();
+      const localRaw = storage?.getItem(STORAGE.settings) ?? null;
+      const local = localRaw === null ? null : sanitizeSettings(parseJson(localRaw));
+      const syncedAt = Number(storage?.getItem(STORAGE.settingsSyncedAt) ?? 0);
+      const server = serverSettings === null ? null : sanitizeSettings(serverSettings);
+      const serverTime = Date.parse(updatedAt);
+
+      const serverIsNewer =
+        server !== null &&
+        (local === null || (Number.isFinite(serverTime) && syncedAt < serverTime));
+
+      const next = serverIsNewer && server !== null
+        ? server
+        : local ?? server ?? DEFAULT_SETTINGS;
+
+      applySettings(next);
+      if (server === null || !settingsEqual(next, server)) void pushSettings(next);
+    },
+    [applySettings, pushSettings],
+  );
+
+  // ---------------------------------------------------------------- local progression
+  /** Applies a finished match to the local career (offline path). */
+  const applyOutcomeLocally = useCallback((outcome: MatchOutcome, mode: SquadMode) => {
+    setProfile((prev) => {
+      if (!prev) return prev;
+      const rollup = rollUpCareer(prev, outcome);
+      return { ...prev, ...rollup.career, xpForLevel: xpForLevel(rollup.career.level) };
+    });
+    setHistory((prev) => [historyItem(mode, outcome), ...prev].slice(0, HISTORY_LIMIT));
+  }, []);
+
+  // ---------------------------------------------------------------- match sync
+  /**
+   * Replays queued matches. Stops at the first answer that is not a real
+   * success so nothing is lost when the API is still offline; drops entries the
+   * API rejects as invalid (they would fail forever).
+   */
+  const flushQueue = useCallback(async () => {
+    if (flushing.current) return;
+    const storage = safeStorage();
+    if (!storage) return;
+    const queue: QueuedMatch[] = readQueue(storage);
+    if (queue.length === 0) return;
+
+    flushing.current = true;
+    const delivered: string[] = [];
+    try {
+      for (const entry of queue) {
+        try {
+          const res = await fetch("/api/matches", {
+            method: "POST",
+            headers: JSON_HEADERS,
+            body: JSON.stringify(entry.payload),
+          });
+          if (res.status === 400) {
+            delivered.push(entry.clientMatchId); // permanently invalid
+            continue;
+          }
+          if (!res.ok) break;
+          const data = (await res.json()) as MatchPostResponse;
+          if (data.ok !== true) break; // `offline: true` — try again later
+          if (data.profile) setProfile(profileFromWire(data.profile));
+          delivered.push(entry.clientMatchId);
+        } catch {
+          break; // network failure — keep the rest of the queue intact
+        }
+      }
+    } finally {
+      if (delivered.length > 0) removeMatches(storage, delivered);
+      flushing.current = false;
+    }
+  }, []);
+
+  /**
+   * Sends one finished match.
+   *
+   * Success  → the server's profile is authoritative.
+   * Offline  → the match is rolled up locally and queued for replay.
+   * Rejected → rolled up locally but not queued (a 400 would fail forever).
+   */
+  const submitMatch = useCallback(
+    async (stats: MatchEndStats) => {
+      const current = profileRef.current;
+      const game = gameRef.current;
+      if (!current || !game) return;
+
+      const mode = game.mode;
+      const outcome = toMatchOutcome(stats);
+      const submission = buildMatchSubmission(current.id, mode, stats, uuid());
+
+      const settleLocally = (queue: boolean) => {
+        applyOutcomeLocally(outcome, mode);
+        if (!queue) return;
+        const storage = safeStorage();
+        if (storage) enqueueMatch(storage, submission);
+      };
+
+      try {
+        const res = await fetch("/api/matches", {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify(submission),
+        });
+        if (res.status === 400) {
+          settleLocally(false);
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as MatchPostResponse;
+          if (data.ok === true && data.profile) {
+            setProfile(profileFromWire(data.profile));
+            setHistory((prev) => [historyItem(mode, outcome), ...prev].slice(0, HISTORY_LIMIT));
+            void flushQueue();
+            return;
+          }
+        }
+        settleLocally(true);
+      } catch {
+        settleLocally(true);
+      }
+    },
+    [applyOutcomeLocally, flushQueue],
+  );
+
+  // ---------------------------------------------------------------- game events
   const handleEvent = useCallback((ev: UIEvent) => {
+    // The first event proves the engine is live; the lobby is held back until
+    // then so it never renders against a canvas that does not exist yet.
+    if (!readyRef.current) {
+      readyRef.current = true;
+      setReady(true);
+    }
     switch (ev.type) {
       case "hud":
         setHud(ev.hud);
@@ -134,7 +375,11 @@ export default function GameApp() {
           setEndStats(null);
           setContracts([]);
           setMapOpen(false);
+          setPaused(false);
         }
+        break;
+      case "pause":
+        setPaused(ev.paused);
         break;
       case "killfeed": {
         setKillfeed((kf) => [...kf.slice(-4), ev.entry]);
@@ -167,109 +412,148 @@ export default function GameApp() {
       case "contract":
         setContracts([...ev.contracts]);
         break;
-      case "matchEnd": {
+      case "matchEnd":
         setEndStats(ev.stats);
         break;
-      }
     }
   }, []);
 
-  // ---------- init game ----------
+  // ---------------------------------------------------------------- profile + settings bootstrap
   useEffect(() => {
-    if (!canvasRef.current) return;
-    const s = loadSettings();
-    setSettings(s);
-    const game = new Game(canvasRef.current, handleEvent, s);
+    const storage = safeStorage();
+    let id = storage?.getItem(STORAGE.profileId) ?? null;
+    if (!id) {
+      id = uuid();
+      storage?.setItem(STORAGE.profileId, id);
+    }
+    const callsign = storage?.getItem(STORAGE.callsign) || `OP-${Math.floor(Math.random() * 899 + 100)}`;
+    const fallback: ProfileState = {
+      id,
+      callsign,
+      ...sanitizeCareer(null),
+      xpForLevel: xpForLevel(1),
+    };
+
+    let cancelled = false;
+
+    const bootstrap = async () => {
+      try {
+        const res = await fetch(`/api/profile?id=${encodeURIComponent(id)}`);
+        if (!res.ok) throw new Error(`profile request failed (${res.status})`);
+        const data = (await res.json()) as ProfileGetResponse;
+        if (cancelled) return;
+
+        if (data.profile) {
+          setProfile(profileFromWire(data.profile));
+          setHistory(data.history ?? []);
+          hydrateSettings(data.profile.settings, data.profile.updatedAt);
+          void flushQueue();
+          return;
+        }
+
+        // First run: create the profile with whatever settings this device has.
+        const initial = loadInitialSettings();
+        try {
+          await fetch("/api/profile", {
+            method: "POST",
+            headers: JSON_HEADERS,
+            body: JSON.stringify({ id, callsign, settings: initial }),
+          });
+        } catch {
+          // Offline: the profile is created on the next successful contact.
+        }
+        setProfile(fallback);
+        applySettings(initial);
+      } catch {
+        if (cancelled) return;
+        // API unreachable: play with the local profile and local settings.
+        setProfile(fallback);
+        applySettings(loadInitialSettings());
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [applySettings, flushQueue, hydrateSettings]);
+
+  // Replay the queue as soon as the browser reports connectivity.
+  useEffect(() => {
+    const onOnline = () => void flushQueue();
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [flushQueue]);
+
+  // ---------------------------------------------------------------- engine lifecycle
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !isClient) return;
+    // The derived probe already reported the failure; there is nothing to boot.
+    if (probeFatal) return;
+
+    const initial = settingsRef.current;
+
+    // A renderer that refuses to construct throws `GameInitError`; the error
+    // boundary above turns that into the explained failure screen, which is the
+    // React-sanctioned route for "this subtree cannot render".
+    const game = new Game(canvas, handleEvent, initial);
     gameRef.current = game;
-    const cs = localStorage.getItem("wc_callsign");
+    const cs = safeStorage()?.getItem(STORAGE.callsign);
     if (cs) game.callsign = cs;
     game.onMatchEnd = (stats) => {
-      const pid = localStorage.getItem("wc_pid");
-      if (!pid) return;
-      fetch("/api/matches", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          profileId: pid,
-          mode: game.mode,
-          placement: stats.placement,
-          kills: stats.kills,
-          damage: stats.damage,
-          won: stats.won,
-          durationSec: stats.durationSec,
-          xpGained: stats.totalXp,
-        }),
-      })
-        .then((r) => r.json())
-        .then((data) => {
-          if (data.profile) {
-            const p = data.profile;
-            setProfile((prev) => ({
-              id: p.id, callsign: p.callsign, level: p.level, xp: p.xp,
-              xpForLevel: xpForLevel(p.level), kills: p.kills, deaths: p.deaths,
-              wins: p.wins, topFives: p.topFives, matchesPlayed: p.matchesPlayed,
-              damageDealt: p.damageDealt, bestPlacement: p.bestPlacement,
-            }));
-            setHistory((h) => [{
-              id: String(Date.now()), mode: game.mode, placement: stats.placement,
-              kills: stats.kills, won: stats.won, createdAt: new Date().toISOString(),
-            }, ...h].slice(0, 8));
-          } else if (prevIsProfile()) {
-            // offline fallback: apply xp locally
-            setProfile((prev) => {
-              if (!prev) return prev;
-              let xp = prev.xp + stats.totalXp;
-              let level = prev.level;
-              while (xp >= xpForLevel(level)) { xp -= xpForLevel(level); level++; }
-              return {
-                ...prev, xp, level, xpForLevel: xpForLevel(level),
-                kills: prev.kills + stats.kills,
-                wins: prev.wins + (stats.won ? 1 : 0),
-                matchesPlayed: prev.matchesPlayed + 1,
-              };
-            });
-          }
-        })
-        .catch(() => undefined);
-      function prevIsProfile() { return true; }
+      void submitMatch(stats);
     };
-    game.init();
-    setReady(true);
+
+    try {
+      game.init();
+    } catch (error) {
+      // Release the half-built engine before letting the boundary take over.
+      gameRef.current = null;
+      game.dispose();
+      throw error;
+    }
+
     return () => {
       game.dispose();
       gameRef.current = null;
     };
-  }, [handleEvent]);
+  }, [handleEvent, isClient, probeFatal, submitMatch]);
 
-  // ---------- settings ----------
-  const updateSettings = useCallback((s: SettingsData) => {
-    setSettings(s);
-    localStorage.setItem("wc_settings", JSON.stringify(s));
-    gameRef.current?.setSettings(s);
-    const pid = localStorage.getItem("wc_pid");
-    if (pid)
+  // Modal overlays own the keyboard: no pause toggling or firing behind them.
+  useEffect(() => {
+    gameRef.current?.setUiBlocking(settingsOpen || mapOpen);
+  }, [settingsOpen, mapOpen]);
+
+  const saveCallsign = useCallback((cs: string) => {
+    const trimmed = cs.trim().slice(0, 16).toUpperCase();
+    if (trimmed.length < 3) return;
+    setProfile((p) => {
+      if (!p) return p;
+      safeStorage()?.setItem(STORAGE.callsign, trimmed);
       fetch("/api/profile", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: pid, settings: s }),
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ id: p.id, callsign: trimmed }),
       }).catch(() => undefined);
+      return { ...p, callsign: trimmed };
+    });
+    if (gameRef.current) gameRef.current.callsign = trimmed;
   }, []);
 
-  // ---------- pointer lock tracking ----------
-  useEffect(() => {
-    const onLock = () => setLocked(document.pointerLockElement !== null);
-    document.addEventListener("pointerlockchange", onLock);
-    return () => document.removeEventListener("pointerlockchange", onLock);
-  }, []);
-
-  // ---------- map key ----------
+  // ---------------------------------------------------------------- keyboard (UI level)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === "KeyM") setMapOpen((m) => !m);
+      if (e.code === "KeyM" && !settingsOpen) setMapOpen((m) => !m);
+      if (e.code === "Escape") {
+        // The engine pauses during a match; the UI closes its own overlays.
+        setSettingsOpen(false);
+        setMapOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [settingsOpen]);
 
   const deploy = useCallback((mode: SquadMode) => {
     audio.ensure();
@@ -277,10 +561,8 @@ export default function GameApp() {
     setLastMode(mode);
     setEndStats(null);
     setKillfeed([]);
-    const g = gameRef.current;
-    if (!g) return;
-    g.startMatch(mode);
-    canvasRef.current?.requestPointerLock?.();
+    // `startMatch` asks for pointer lock from inside this click gesture.
+    gameRef.current?.startMatch(mode);
   }, []);
 
   const backToLobby = useCallback(() => {
@@ -289,11 +571,16 @@ export default function GameApp() {
   }, []);
 
   const resume = useCallback(() => {
-    canvasRef.current?.requestPointerLock?.();
+    audio.uiClick();
+    gameRef.current?.resume();
   }, []);
 
   const inMatch = phase === "combat" || phase === "drop" || phase === "infil" || phase === "spectate";
-  const showPause = !locked && (phase === "combat" || phase === "drop") && !endStats;
+  const showPause = paused && inMatch && !endStats && !settingsOpen && !mapOpen;
+
+  if (fatal) {
+    return <FatalScreen title={fatal.title} detail={fatal.detail} />;
+  }
 
   return (
     <div className="relative h-full w-full scanlines vignette">
@@ -331,7 +618,7 @@ export default function GameApp() {
         <MapOverlay gameRef={gameRef} onClose={() => setMapOpen(false)} hud={hud} />
       )}
 
-      {/* PAUSE */}
+      {/* PAUSE — reachable from every playable phase, including infil/spectate */}
       {showPause && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 fade-in">
           <div className="panel clip-corner p-10 w-[380px] text-center">
@@ -360,5 +647,20 @@ export default function GameApp() {
         <SettingsModal settings={settings} onChange={updateSettings} onClose={() => setSettingsOpen(false)} />
       )}
     </div>
+  );
+}
+
+/**
+ * Product entry point.
+ *
+ * The error boundary is outermost so an exception anywhere in the tree (engine
+ * init, HUD render, a bad payload) still produces an explained screen rather
+ * than React unmounting to a black canvas.
+ */
+export default function GameApp() {
+  return (
+    <ErrorBoundary>
+      <GameShell />
+    </ErrorBoundary>
   );
 }

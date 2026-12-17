@@ -120,6 +120,11 @@ export interface ContractState {
   target: number;
   done: boolean;
   rewardClaimed: boolean;
+  /**
+   * How `progress` is measured: a unit count (default) or seconds of match
+   * time. The HUD formats `time` as `m:ss` instead of `12/180`.
+   */
+  unit?: "count" | "time";
 }
 
 export interface HudState {
@@ -168,6 +173,7 @@ export interface HudState {
   headshotMark: boolean;
   adsZoom: number; // 0 none
   suppressed: boolean;
+  lookMode: LookMode;
 }
 
 export interface MatchEndStats {
@@ -176,10 +182,29 @@ export interface MatchEndStats {
   kills: number;
   damage: number;
   won: boolean;
+  /** True only when the player actually died this match (never on a win). */
+  died: boolean;
+  /** Eliminations scored with a headshot. */
+  headshots: number;
+  /** Contracts completed during the match. */
+  contracts: number;
+  /** Squadmates the player revived. */
+  revives: number;
+  /** Hit rate in whole percent (0–100). */
+  accuracy: number;
   durationSec: number;
   xpBreakdown: { label: string; xp: number }[];
   totalXp: number;
 }
+
+/**
+ * How the player is looking around.
+ *  - `pointer` — native pointer lock is engaged (the normal desktop path).
+ *  - `drag`    — pointer lock was denied or is unsupported (sandboxed iframe,
+ *                permission prompt refused, browser without the API), so the
+ *                game falls back to drag-to-look with a captured pointer.
+ */
+export type LookMode = "pointer" | "drag";
 
 export interface SettingsData {
   sensitivity: number;   // 0.1 - 3
@@ -232,6 +257,7 @@ export interface MatchHistoryRow {
 export type UIEvent =
   | { type: "hud"; hud: HudState }
   | { type: "phase"; phase: GamePhase }
+  | { type: "pause"; paused: boolean }
   | { type: "killfeed"; entry: KillEntry }
   | { type: "damageFlash"; ev: DamageEvent }
   | { type: "matchEnd"; stats: MatchEndStats }

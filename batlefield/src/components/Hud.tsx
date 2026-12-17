@@ -7,6 +7,7 @@ import {
 import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS } from "@/game/types";
 import { Game } from "@/game/game";
 import { fmtTime } from "@/game/utils";
+import { formatContractTime } from "@/game/contracts";
 
 interface Props {
   hud: HudState;
@@ -26,6 +27,17 @@ const CARDINALS: { deg: number; label: string }[] = [
   { deg: 135, label: "SE" }, { deg: 180, label: "S" }, { deg: 225, label: "SW" },
   { deg: 270, label: "W" }, { deg: 315, label: "NW" },
 ];
+
+/**
+ * Contract progress in the right unit: `m:ss / m:ss` for timed contracts,
+ * `units / target` for count-based ones.
+ */
+function contractProgressLabel(c: ContractState): string {
+  if (c.unit === "time") {
+    return `${formatContractTime(c.progress)} / ${formatContractTime(c.target)}`;
+  }
+  return `${Math.round(c.progress)}/${c.target}`;
+}
 
 function wrapDeg(d: number) {
   let x = d % 360;
@@ -154,7 +166,7 @@ export default function Hud(props: Props) {
               <div key={c.id} className="mb-1.5 last:mb-0">
                 <div className="flex justify-between text-[11px]">
                   <span className={c.done ? "text-[var(--good)] line-through" : "text-white/85 font-semibold"}>{c.name}</span>
-                  <span className="text-white/45">{c.progress}/{c.target}</span>
+                  <span className="text-white/45">{contractProgressLabel(c)}</span>
                 </div>
                 <div className="h-[3px] bg-white/10 mt-1">
                   <div className={`h-full ${c.done ? "bg-[var(--good)]" : "bg-[var(--hazard)]"}`} style={{ width: `${(c.progress / c.target) * 100}%` }} />
@@ -236,6 +248,11 @@ export default function Hud(props: Props) {
             </div>
           </div>
         )}
+        {hud.lookMode === "drag" && (hud.phase === "combat" || hud.phase === "drop") && (
+          <div className="text-[10px] tracking-[0.22em] text-white/40 mt-2">
+            FALLBACK LOOK — DRAG TO AIM · LMB FIRE · RMB AIM
+          </div>
+        )}
         {hud.downed && (
           <div className="mt-2">
             <div className="font-display text-xl tracking-[0.2em] text-[var(--danger)] pulse-warn">YOU ARE DOWN</div>
@@ -248,9 +265,35 @@ export default function Hud(props: Props) {
           </div>
         )}
         {hud.spectating && (
-          <div className="panel inline-block px-5 py-2.5 mt-2">
+          <div className="panel inline-block px-4 py-2.5 mt-2 pointer-events-auto">
             <div className="text-[10px] tracking-[0.3em] text-white/50">SPECTATING</div>
             <div className="font-display text-lg tracking-wider text-white/90">{hud.spectating}</div>
+            <div className="flex items-center justify-center gap-1.5 mt-2">
+              <button
+                onClick={() => gameRef.current?.cycleSpectate(-1)}
+                className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold"
+                aria-label="Spectate previous squadmate"
+              >
+                ◀ PREV
+              </button>
+              <button
+                onClick={() => gameRef.current?.cycleSpectate(1)}
+                className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold"
+                aria-label="Spectate next squadmate"
+              >
+                NEXT ▶
+              </button>
+              <button
+                onClick={() => gameRef.current?.exitSpectate()}
+                className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold text-red-400 hover:text-red-300"
+                aria-label="Leave spectating"
+              >
+                LEAVE
+              </button>
+            </div>
+            <div className="text-[9px] tracking-[0.2em] text-white/35 mt-1.5">
+              Q / E OR ARROWS · ESC FOR MENU
+            </div>
           </div>
         )}
       </div>
