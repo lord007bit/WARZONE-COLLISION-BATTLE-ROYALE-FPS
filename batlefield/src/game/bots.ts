@@ -1,6 +1,7 @@
 // ============================================================
 // BOTS — AI combatants: loot, rotate, engage, flee, revive
 // ============================================================
+import { PLATE_FLINCH } from "./feedback";
 import * as THREE from "three";
 import { terrainHeight } from "./world";
 import { WeaponInstance } from "./types";
@@ -43,7 +44,9 @@ export const BOT_LOD = {
 export type Difficulty = 0 | 1 | 2; // recruit | regular | veteran
 export type BotState =
   | "drop" | "loot" | "rotate" | "engage" | "flee" | "heal"
-  | "revive" | "follow" | "downed" | "dead";
+  | "revive" | "follow" | "downed" | "dead"
+  /** Flashbanged: cannot see, does not shoot, recovers on its own (task 5C). */
+  | "blind";
 
 export interface TargetInfo {
   pos: THREE.Vector3;
@@ -124,6 +127,10 @@ export class Bot {
   bleedout = 0;
   weapon: WeaponInstance;
   state: BotState = "drop";
+  /** Seconds of flash blindness left; while > 0 the bot has no target. */
+  blinded = 0;
+  /** Stagger after a plate break; while > 0 the bot cannot pull the trigger. */
+  flinch = 0;
   stateT = 0;
   destination = new THREE.Vector3();
   lootTarget: LootEntity | null = null;
@@ -168,7 +175,17 @@ export class Bot {
   everDowned = false;
   deathProcessed = false;
 
+  /**
+   * The match RNG, retained for the bot's whole life.
+   *
+   * It used to be used only for the opening kit and then dropped, so every
+   * decision after spawn (reaction time, strafe, aim error, repositioning) read
+   * `Math.random()` — which made a "deterministic" soak run only accidentally so.
+   */
+  private readonly rand: () => number;
+
   constructor(name: string, team: number, difficulty: Difficulty, friendly: boolean, rng: () => number) {
+    this.rand = rng;
     this.name = name;
     this.team = team;
     this.difficulty = difficulty;
@@ -225,6 +242,10 @@ export class Bot {
       if (this.armor <= 0) { this.armor = 0; broke = true; }
     }
     this.hp -= remaining;
+    // A broken plate is the loudest thing that happens to a soldier short of
+    // dying: the shards ring, the shoulder drops, and for a beat they cannot
+    // shoot back. Without the stagger, armour would just be a bigger health bar.
+    if (broke && this.hp > 0) this.flinch = PLATE_FLINCH;
     if (this.hp <= 0) return { died: true, armorBroke: broke };
     return { died: false, armorBroke: broke };
   }
@@ -249,6 +270,19 @@ export class Bot {
         this.state = "dead";
       }
       return;
+    }
+
+    // ---------- plate-break stagger (task 5C) ----------
+    if (this.flinch > 0) this.flinch = Math.max(0, this.flinch - dt);
+
+    // ---------- flash blindness (task 5C) ----------
+    // A blinded bot keeps running but cannot acquire, aim or shoot: the smoke
+    // and flash systems are only worth using if they actually take the AI out
+    // of the fight for a moment.
+    if (this.blinded > 0) {
+      this.blinded = Math.max(0, this.blinded - dt);
+      this.target = null;
+      if (this.blinded === 0 && this.state === "blind") this.state = "rotate";
     }
 
     // ---------- parachute descent ----------
@@ -282,7 +316,7 @@ export class Bot {
     this.thinkT -= dt;
     if (this.thinkT <= 0) {
       const pd = this.pos.distanceTo(sensors.playerPos());
-      this.thinkT = pd < 160 ? 0.16 + Math.random() * 0.1 : pd < 320 ? 0.4 + Math.random() * 0.2 : 0.85 + Math.random() * 0.4;
+      this.thinkT = pd < 160 ? 0.16 + this.rand() * 0.1 : pd < 320 ? 0.4 + this.rand() * 0.2 : 0.85 + this.rand() * 0.4;
       this.think(world, sensors, squadmates, time);
     }
 
@@ -319,6 +353,11 @@ export class Bot {
         else this.state = "rotate";
         break;
       }
+      case "blind": {
+        // Staggered, weapon down, standing still. `update` restores the state
+        // when the blind expires.
+        break;
+      }
       case "engage": {
         if (this.target) {
           const t = this.target;
@@ -326,8 +365,8 @@ export class Bot {
           // strafe
           this.strafeT -= dt;
           if (this.strafeT <= 0) {
-            this.strafeDir = Math.random() < 0.5 ? -1 : 1;
-            this.strafeT = 0.5 + Math.random() * 0.9;
+            this.strafeDir = this.rand() < 0.5 ? -1 : 1;
+            this.strafeT = 0.5 + this.rand() * 0.9;
           }
           moveSpeed = t.dist > 40 ? 4.8 : 2.6;
           const away = t.dist < 12 ? -1 : t.dist > 60 && this.def.cls !== "sniper" ? 1 : 0;
@@ -435,7 +474,7 @@ export class Bot {
         this.pos.z = clamp(this.pos.z, -600, 600);
         if (this.state !== "engage") this.targetYaw = Math.atan2(mx, mz) + Math.PI;
         // stride is driven inside the rig from `speed`
-        if (Math.random() < dt * moveSpeed * 0.4) hooks.footstep(this.pos);
+        if (this.rand() < dt * moveSpeed * 0.4) hooks.footstep(this.pos);
       }
       this.pos.y = world.groundHeight(this.pos.x, this.pos.z, this.pos.y + 0.7, 0.7);
     } else {
@@ -446,6 +485,12 @@ export class Bot {
   }
 
   private think(world: BotWorld, sensors: BotSensors, squadmates: Bot[], time: number) {
+    // 0. blinded: no acquisition, no plan. The flash has to actually take the bot
+    // out of the fight, and `think` is where every decision (including target
+    // acquisition) is made — without this early return the blind would be
+    // cleared by the next think tick and would do nothing at all.
+    if (this.blinded > 0) return;
+
     // 1. target acquisition
     const t = sensors.acquire(this);
     if (t) {
@@ -453,9 +498,9 @@ export class Bot {
       this.target = t;
       this.lastSeenPos.copy(t.pos);
       this.lastSeenT = time;
-      if (isNew) this.reactT = this.skill.reaction * (0.7 + Math.random() * 0.6);
+      if (isNew) this.reactT = this.skill.reaction * (0.7 + this.rand() * 0.6);
       // flee logic
-      if (this.hp < 34 && Math.random() < 0.5 && this.state !== "flee" && this.state !== "heal") {
+      if (this.hp < 34 && this.rand() < 0.5 && this.state !== "flee" && this.state !== "heal") {
         this.state = "flee";
         this.stateT = 0;
         const away = this.scratchA.subVectors(this.pos, t.pos).normalize();
@@ -502,7 +547,7 @@ export class Bot {
     } else {
       // enemy squads revive each other
       const downedMate = squadmates.find((b) => b.downed && b.alive && b.pos.distanceTo(this.pos) < 60);
-      if (downedMate && this.state !== "revive" && this.state !== "engage" && Math.random() < 0.6) {
+      if (downedMate && this.state !== "revive" && this.state !== "engage" && this.rand() < 0.6) {
         this.reviveTarget = downedMate;
         this.reviveT = 0;
         this.state = "revive";
@@ -517,8 +562,8 @@ export class Bot {
       if (d > zone.r - 12 && this.state !== "engage" && this.state !== "revive") {
         this.state = "rotate";
         // pick point inside zone
-        const ang = Math.random() * Math.PI * 2;
-        const rr = Math.random() * zone.r * 0.6;
+        const ang = this.rand() * Math.PI * 2;
+        const rr = this.rand() * zone.r * 0.6;
         this.destination.set(zone.x + Math.cos(ang) * rr, 0, zone.z + Math.sin(ang) * rr);
         return;
       }
@@ -551,8 +596,8 @@ export class Bot {
     const cx = zone.active ? zone.x : 0;
     const cz = zone.active ? zone.z : 0;
     const cr = zone.active ? zone.r : 500;
-    const ang = Math.random() * Math.PI * 2;
-    const rr = Math.sqrt(Math.random()) * cr * 0.85;
+    const ang = this.rand() * Math.PI * 2;
+    const rr = Math.sqrt(this.rand()) * cr * 0.85;
     this.destination.set(cx + Math.cos(ang) * rr, 0, cz + Math.sin(ang) * rr);
   }
 
@@ -586,6 +631,9 @@ export class Bot {
 
   private combatFire(dt: number, hooks: BotHooks) {
     if (!this.target) return;
+    // Staggered by a plate break: hold the shot. The aim still tracks, so the
+    // player wins tempo rather than free damage.
+    if (this.flinch > 0) return;
     if (this.reactT > 0) { this.reactT -= dt; return; }
     if (this.reloadT > 0) {
       this.reloadT -= dt;
@@ -600,7 +648,7 @@ export class Bot {
     if (this.fireT <= 0) {
       if (this.burstLeft <= 0) {
         this.burstLeft = Math.min(this.skill.burst, this.def.auto ? 12 : 1);
-        this.fireT = 0.35 + Math.random() * 0.5;
+        this.fireT = 0.35 + this.rand() * 0.5;
         return;
       }
       this.burstLeft--;
@@ -618,9 +666,9 @@ export class Bot {
       const dist = tgt.dist;
       aimPoint.addScaledVector(tgt.vel, dist / 300 * 0.5);
       const err = this.skill.aimErr * (1 + dist / 120) * (tgt.vel.lengthSq() > 4 ? 1.5 : 1);
-      aimPoint.x += (Math.random() - 0.5) * err * dist;
-      aimPoint.y += (Math.random() - 0.5) * err * dist * 0.6;
-      aimPoint.z += (Math.random() - 0.5) * err * dist;
+      aimPoint.x += (this.rand() - 0.5) * err * dist;
+      aimPoint.y += (this.rand() - 0.5) * err * dist * 0.6;
+      aimPoint.z += (this.rand() - 0.5) * err * dist;
       const dir = aimPoint.sub(origin).normalize();
       hooks.resolveShot(this, dir);
     }

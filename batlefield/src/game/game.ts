@@ -23,6 +23,29 @@ import { disposeSoldierLibrary } from "./soldierRig";
 import { VehicleManager, Vehicle } from "./vehicles";
 import { Zone } from "./zone";
 import { Player, InputState, PlayerHooks } from "./player";
+import { PerfMonitor } from "./perf";
+import { distanceToRay, type ViewFrame } from "@/lib/project";
+import { chainOnKill, chainTick, isNearMiss, nearMissPan } from "./feedback";
+import {
+  FLASH,
+  FIRE,
+  GRENADES,
+  blastDamage,
+  cookState,
+  fireDamage,
+  flashBlind,
+  isGrenadeKind,
+  nextGrenade,
+  solveThrowArc,
+  throwVelocity,
+  type GrenadeKind,
+  throwReadout,
+} from "./grenades";
+import { SmokeField } from "./smoke";
+import { GrenadeArc, ARC_COLORS } from "./grenadeArc";
+import { adsFov, opticFor, opticMagnification, type OpticSpec } from "@/lib/optics";
+import { CAMERA_SHAKE_GAIN } from "./feel";
+import { REDUCED_MOTION_SHAKE } from "@/lib/accessibility";
 import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
@@ -65,11 +88,26 @@ import type {
 type Emit = (ev: UIEvent) => void;
 
 interface Grenade {
+  kind: GrenadeKind;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
+  /** Seconds until detonation; the fuse already has any cooking removed. */
   timer: number;
   mesh: THREE.Mesh;
   byPlayer: boolean;
+  /** True once the fuse is spent (or it hit a body) and the effect is applied. */
+  spent: boolean;
+}
+
+/** A burning patch left by an incendiary. */
+interface FireZone {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  remaining: number;
+  /** Damage accumulator, so a zone ticks on a fixed cadence. */
+  tick: number;
 }
 
 /**
@@ -158,6 +196,19 @@ export class Game {
   lastFrame = 0;
   raf = 0;
   hudAcc = 0;
+  /** Frame budget meter behind the F1 overlay (task 5A). */
+  readonly perf = new PerfMonitor();
+  /** True while the F1 overlay is on screen. Not persisted: it is a dev tool. */
+  perfVisible = false;
+  /** Called by the F1 overlay toggle so React can re-render its HUD layer. */
+  onPerfToggle: ((visible: boolean) => void) | null = null;
+  /** What the optic overlay should draw this frame (published to the HUD). */
+  opticFx: { spec: OpticSpec; ads: number; scale: number } | null = null;
+  /** Scratch Euler for aiming a throw without allocating (task 5C). */
+  private readonly tmpEuler = new THREE.Euler(0, 0, 0, "YXZ");
+  /** Damped look velocity, for the reticle's parallax drift (task 5A). */
+  private opticPX = 0;
+  private opticPY = 0;
   killId = 1;
 
   // match state
@@ -167,6 +218,23 @@ export class Game {
   planeT = 0;
   canJump = false;
   grenades: Grenade[] = [];
+  /** Live smoke volumes. The occlusion the player sees is the one the AI obeys. */
+  readonly smoke = new SmokeField();
+  /** Predicted throw arc + landing ring (task 5C). */
+  grenadeArc: GrenadeArc | null = null;
+  /** Selected throwable and the cook timer while the key is held. */
+  grenadeKind: GrenadeKind = "frag";
+  cookT = 0;
+  private cooking = false;
+  /** Burning ground from incendiaries. */
+  private fireZones: FireZone[] = [];
+  /** Seconds of flash blindness the player is under, for the HUD. */
+  flashT = 0;
+  /** Smoke-puff cadence, so the field does not refill the particle pool. */
+  private smokePuffAcc = 0;
+  /** Kills inside the multi-kill window, and its remaining time. */
+  private killStreak = 0;
+  private killStreakT = 0;
   contracts: ContractState[] = [];
   supplyTimer = 0;
   camShake = 0;
@@ -304,6 +372,7 @@ export class Game {
       this.weatherNow.bgIntensity,
     );
     this.pipeline.setExposure(this.weatherNow.exposure);
+    this.grenadeArc = new GrenadeArc(this.scene);
     this.attachInput();
     this.resize();
     window.addEventListener("resize", this.resize);
@@ -325,6 +394,8 @@ export class Game {
     this.netEventSink = null;
     audio.stopAllLoops();
     audio.cancelPending();
+    this.grenadeArc?.dispose();
+    this.grenadeArc = null;
     this.fx.dispose();
     this.world.dispose();
     this.pipeline.dispose();
@@ -380,6 +451,38 @@ export class Game {
     this.binds = s.keybinds;
     this.player.binds = s.keybinds;
     this.player.adsMode = s.adsMode;
+    // Phase 5A feel settings. Camera shake is clamped by the OS-level
+    // reduced-motion preference: the slider can only make it gentler than that.
+    this.player.cameraShake = this.shakeScale(s);
+    this.player.recoilScale = s.recoilScale;
+  }
+
+  /**
+   * Effective camera-shake multiplier.
+   *
+   * `prefers-reduced-motion` is a medical-ish signal, so it is a ceiling, not a
+   * suggestion: a player who asks the OS for less motion never gets more than
+   * {@link REDUCED_MOTION_SHAKE}, whatever the slider says. Read lazily and
+   * guarded, because `matchMedia` does not exist in the head-less tests.
+   */
+  /** Arm/disarm the frame-budget overlay (F1). */
+  setPerfVisible(visible: boolean): void {
+    if (visible === this.perfVisible) return;
+    this.perfVisible = visible;
+    this.perf.reset();
+    this.onPerfToggle?.(visible);
+  }
+
+  private shakeScale(s: SettingsData = this.settings): number {
+    const base = Math.max(0, Math.min(1.5, s.cameraShake));
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return base;
+    try {
+      return window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? Math.min(base, REDUCED_MOTION_SHAKE)
+        : base;
+    } catch {
+      return base;
+    }
   }
 
   // ============================================================
@@ -391,6 +494,13 @@ export class Game {
     this.input.justPressed.add(e.code);
     // Swallow the browser defaults for the keys the game actually owns.
     if (this.ownsKey(e.code)) e.preventDefault();
+    // F1 is the frame-budget overlay. It works even while a modal owns the
+    // keyboard, because measuring the frame you are stuck on is the point.
+    if (e.code === "F1") {
+      e.preventDefault();
+      this.setPerfVisible(!this.perfVisible);
+      return;
+    }
     if (this.uiBlocking) return;
 
     // Escape pauses from every playable phase (infil, drop, combat, spectate),
@@ -658,6 +768,15 @@ export class Game {
     this.xpAtDeploy = Math.max(0, Math.round(options.xp ?? 0));
     this.player.reset(this.deployKit(this.loadout, this.playerLevel));
     this.grenades = [];
+    this.smoke.clear();
+    this.fireZones = [];
+    this.grenadeKind = "frag";
+    this.cookT = 0;
+    this.cooking = false;
+    this.flashT = 0;
+    this.killStreak = 0;
+    this.killStreakT = 0;
+    this.grenadeArc?.hide();
     this.recentDamage = [];
     this.inventoryOpen = false;
     this.totalTeams = teamCountForMode(mode);
@@ -1068,6 +1187,19 @@ export class Game {
     },
     interactPressed: () => this.tryPickup(),
     toggleFire: () => this.tryUse(),
+    // Phase 5B: a heavy landing throws dust, a slide scrapes, a mantle grabs.
+    landDust: (x, y, z, strength) => {
+      this.fx.dustKick(this.tmpV.set(x, y + 0.05, z));
+      this.camShake = Math.min(1, this.camShake + strength * 0.18);
+    },
+    slideSound: () => audio.footstep("hard", 1.25),
+    mantleSound: () => audio.footstep("hard", 0.85),
+    // Four beats over 2.6 s: the magazine tap, the charging-handle check, the
+    // optic wipe and the safety click.
+    inspectBeat: (beat) => {
+      if (beat === 0) audio.equip();
+      else audio.reload(beat === 1 ? 0 : beat === 2 ? 1 : 2);
+    },
   };
 
   private botHooks: BotHooks = {
@@ -1101,9 +1233,11 @@ export class Game {
     for (let p = 0; p < pellets; p++) {
       const d = dir.clone();
       if (pellets > 1) {
-        d.x += (Math.random() - 0.5) * 0.09;
-        d.y += (Math.random() - 0.5) * 0.09;
-        d.z += (Math.random() - 0.5) * 0.09;
+        // Seeded: a bot's aim error is part of the simulated match, not the
+        // rendering of it.
+        d.x += (this.rng() - 0.5) * 0.09;
+        d.y += (this.rng() - 0.5) * 0.09;
+        d.z += (this.rng() - 0.5) * 0.09;
         d.normalize();
       }
       this.traceBullet(origin, d, w, shooter);
@@ -1225,6 +1359,20 @@ export class Game {
 
     if (bestT === Infinity) return;
 
+    // ---- near-miss cracks (task 5C) ----
+    // A bot's round that passes within 4 m of the player's head gets a whip of
+    // noise and a HUD tick. This is the only place it fires, once per bullet, so
+    // a shotgun cannot spam it.
+    if (shooter.bot && !this.player.dead && hitKind !== "player") {
+      const eye = this.player.eyePos;
+      const miss = distanceToRay(eye, origin, dir);
+      if (isNearMiss(miss, eye.distanceTo(origin))) {
+        const bearing = Math.atan2(origin.x - eye.x, origin.z - eye.z);
+        audio.whizBy(nearMissPan(bearing, this.player.yaw));
+        this.emit({ type: "nearMiss", angle: bearing });
+      }
+    }
+
     // damage falloff
     const dist = bestT;
     const dmgMult = rarityDmgMult(w.rarity, def) *
@@ -1278,7 +1426,7 @@ export class Game {
           b.lastSeenT = this.time;
           if (!b.target && b.state !== "drop") {
             b.target = { pos: this.player.pos.clone(), vel: this.player.vel.clone(), isPlayer: true, dist: b.pos.distanceTo(this.player.pos) };
-            if (b.state !== "engage" && Math.random() < 0.6) b.state = "engage";
+            if (b.state !== "engage" && this.rng() < 0.6) b.state = "engage";
           }
         } else if (shooter.bot) {
           b.lastSeenPos.copy(shooter.bot.pos);
@@ -1296,7 +1444,14 @@ export class Game {
           this.stats.shotsHit += 1;
           this.player.damageDealt += Math.round(dmg);
           this.emit({ type: "shotHit", headshot, killed: false });
+          this.emit({
+            type: "damageNumber",
+            amount: Math.round(dmg),
+            headshot,
+            x: hitPoint.x, y: hitPoint.y + 0.25, z: hitPoint.z,
+          });
           audio.hitmarker(headshot, false);
+          if (headshot) audio.headshotChime();
           // Publish the hit; the victim's client applies it and reports the
           // kill back if it dies, so kill credit lands in every killfeed.
           this.netEventSink?.("hit", {
@@ -1363,7 +1518,12 @@ export class Game {
     }
   }
 
-  private explosionAt(pos: THREE.Vector3, radius: number, shooter: { player?: boolean; bot?: Bot }) {
+  private explosionAt(
+    pos: THREE.Vector3,
+    radius: number,
+    shooter: { player?: boolean; bot?: Bot },
+    damageOf?: (distance: number) => number,
+  ) {
     this.fx.explosion(pos, radius);
     audio.explosion(pos);
     if (pos.distanceTo(this.player.pos) < 140) this.callout("explosion", this.bearingTo(pos.x, pos.z), 1);
@@ -1373,14 +1533,14 @@ export class Game {
     for (const b of this.bots.nearbyAlive(pos.x, pos.z, radius, this.botQueryScratch)) {
       const d = b.pos.distanceTo(pos);
       if (d < radius && this.losClear(pos, this.tmpV.set(b.pos.x, b.pos.y + 1, b.pos.z))) {
-        const dmg = lerp(160, 20, d / radius);
+        const dmg = damageOf ? damageOf(d) : lerp(160, 20, d / radius);
         const res = b.takeDamage(dmg);
         if (res.died) this.onBotKilled(b, shooter, false);
       }
     }
     // damage player
     if (d2p < radius && this.losClear(pos, this.player.eyePos)) {
-      const dmg = lerp(150, 15, d2p / radius);
+      const dmg = damageOf ? damageOf(d2p) : lerp(150, 15, d2p / radius);
       this.recordDamage(shooter.bot?.name ?? (shooter.player ? "OWN EXPLOSIVE" : "EXPLOSION"), dmg);
       const res = this.player.applyDamage(dmg);
       audio.hurt();
@@ -1411,23 +1571,197 @@ export class Game {
     }
   }
 
-  private spawnGrenade(origin: THREE.Vector3, dir: THREE.Vector3, byPlayer: boolean) {
+  /**
+   * Throws a grenade of `kind`.
+   *
+   * `fuseSpent` is how much of the fuse the cook already burned, so a cooked
+   * frag airbursts exactly where the player planned instead of rolling to a stop
+   * first. One mesh geometry per throw is deliberate: the grenade is a physics
+   * body with a fuse, not a pooled effect, and it lives for seconds.
+   */
+  private spawnGrenade(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    byPlayer: boolean,
+    kind: GrenadeKind = this.grenadeKind,
+    fuseSpent = 0,
+  ) {
+    const spec = GRENADES[kind];
+    const color = kind === "smoke" ? 0x8d959a : kind === "flash" ? 0xc9c3a4 : kind === "incendiary" ? 0x5a2a1a : 0x2c3a28;
     const mesh = new THREE.Mesh(
       new THREE.SphereGeometry(0.09, 8, 6),
-      new THREE.MeshStandardMaterial({ color: 0x2c3a28, roughness: 0.5 })
+      new THREE.MeshStandardMaterial({ color, roughness: 0.5, emissive: kind === "flash" ? 0x201a08 : 0x000000 })
     );
     mesh.position.copy(origin);
     this.scene.add(mesh);
+    const vel = throwVelocity(dir.x, dir.y, dir.z, kind);
     this.grenades.push({
+      kind,
       pos: origin.clone(),
-      vel: dir.clone().multiplyScalar(17).add(new THREE.Vector3(0, 4.5, 0)),
-      timer: 2.4,
+      vel: new THREE.Vector3(vel.x, vel.y, vel.z),
+      timer: Math.max(0.1, spec.fuse - Math.max(0, fuseSpent)),
       mesh,
       byPlayer,
+      spent: false,
     });
   }
 
+  /**
+   * Cooking, cycling and the throw itself.
+   *
+   * The player's `grenade` binding is *held* to cook and released to throw: a tap
+   * throws immediately with a full fuse, a long hold airbursts — and holding past
+   * the safe window detonates in hand, which is the risk that makes cooking a
+   * decision rather than a free upgrade.
+   */
+  private updateThrowables(dt: number) {
+    const p = this.player;
+    const canThrow =
+      this.phase === "combat" && !p.dead && !p.downed && !p.inVehicle && p.chute === "off" &&
+      !this.uiBlocking;
+    if (!canThrow) {
+      this.cookT = 0;
+      this.cooking = false;
+      this.grenadeArc?.hide();
+      return;
+    }
+
+    if (pressed(this.input.justPressed, this.binds, "grenadeCycle")) {
+      this.grenadeKind = nextGrenade(this.grenadeKind);
+      this.cookT = 0;
+      this.cooking = false;
+      audio.equip();
+      this.announce(GRENADES[this.grenadeKind].label, GRENADES[this.grenadeKind].blurb, "info");
+    }
+
+    const holding = held(this.input.keys, this.binds, "grenade") && p.grenades > 0;
+    if (holding) {
+      if (!this.cooking) {
+        this.cooking = true;
+        this.cookT = 0;
+        audio.pinPull();
+      }
+      const before = cookState(this.grenadeKind, this.cookT);
+      this.cookT += dt;
+      const after = cookState(this.grenadeKind, this.cookT);
+      // One click per quarter second, speeding up as the fuse burns down.
+      if (Math.floor(after.progress * 8) !== Math.floor(before.progress * 8)) {
+        audio.cookTick(after.urgent ? 1 : after.progress);
+      }
+      if (after.detonatesInHand || after.remaining <= 0) {
+        // Cooked too long: it goes off where the player is standing.
+        this.cooking = false;
+        this.cookT = 0;
+        p.grenades = Math.max(0, p.grenades - 1);
+        const at = p.eyePos;
+        this.grenades.push({
+          kind: this.grenadeKind,
+          pos: at.clone(),
+          vel: new THREE.Vector3(0, -1, 0),
+          timer: 0,
+          mesh: new THREE.Mesh(new THREE.SphereGeometry(0.09, 6, 5), new THREE.MeshStandardMaterial({ color: 0x2c3a28 })),
+          byPlayer: true,
+          spent: false,
+        });
+        const g = this.grenades[this.grenades.length - 1];
+        this.scene.add(g.mesh);
+        g.mesh.position.copy(at);
+      }
+    } else if (this.cooking) {
+      // Released: throw it with whatever fuse is left.
+      this.cooking = false;
+      const spent = this.cookT;
+      this.cookT = 0;
+      if (p.grenades > 0) {
+        p.grenades -= 1;
+        const dir = this.tmpV.set(0, 0, -1)
+          .applyEuler(this.tmpEuler.set(p.pitch, p.yaw, 0, "YXZ"));
+        this.spawnGrenade(p.eyePos, dir, true, this.grenadeKind, spent);
+        this.netEventSink?.("grenade", {
+          x: p.eyePos.x + dir.x * 2,
+          y: p.eyePos.y + dir.y * 2,
+          z: p.eyePos.z + dir.z * 2,
+          kind: this.grenadeKind,
+        });
+      }
+    }
+
+    // ---- predicted arc ----
+    if (this.cooking || (this.grenadeArc?.isVisible ?? false)) {
+      if (this.cooking && p.grenades > 0) {
+        const dir = this.tmpV.set(0, 0, -1).applyEuler(this.tmpEuler.set(p.pitch, p.yaw, 0, "YXZ"));
+        const vel = throwVelocity(dir.x, dir.y, dir.z, this.grenadeKind);
+        const eye = p.eyePos;
+        const groundY = this.world.groundHeight(eye.x, eye.z, eye.y, 0.5);
+        const solve = solveThrowArc(eye, vel, groundY, { steps: 60, dt: 0.05 });
+        this.grenadeArc?.update(solve.points, solve.landing, ARC_COLORS[this.grenadeKind] ?? 0xffd27a);
+      } else {
+        this.grenadeArc?.hide();
+      }
+    }
+  }
+
+  /** Counts a player kill and emits the banner when it chains (see `feedback.ts`). */
+  private registerKillStreak() {
+    const next = chainOnKill({ count: this.killStreak, timeLeft: this.killStreakT });
+    this.killStreak = next.count;
+    this.killStreakT = next.timeLeft;
+    if (this.killStreak >= 2) this.emit({ type: "multiKill", count: this.killStreak });
+  }
+
+  /**
+   * Advances every live grenade, the smoke field and the fire zones.
+   *
+   * Each type resolves through `grenades.ts`, so the damage curve the throw
+   * preview implies is the curve the detonation uses.
+   */
   private updateGrenades(dt: number) {
+    // ---- smoke lifetime ----
+    this.smoke.update(dt);
+    this.smokePuffAcc += dt;
+    if (this.smokePuffAcc >= 0.22) {
+      this.smokePuffAcc = 0;
+      for (const v of this.smoke.volumes) {
+        if (!v.alive || v.density <= 0.02) continue;
+        this.fx.smokeCloud(this.tmpV.set(v.x, v.y, v.z), v.radius, v.density);
+      }
+    }
+
+    // ---- fire zones ----
+    for (let i = this.fireZones.length - 1; i >= 0; i -= 1) {
+      const f = this.fireZones[i];
+      f.remaining -= dt;
+      f.tick += dt;
+      if (f.tick >= FIRE.tick) {
+        f.tick = 0;
+        for (const b of this.bots.bots) {
+          if (!b.alive || b.downed) continue;
+          const d = Math.hypot(b.pos.x - f.x, b.pos.z - f.z);
+          const dmg = fireDamage(d, FIRE.tick);
+          if (dmg <= 0) continue;
+          const res = b.takeDamage(dmg);
+          if (res.died) this.onBotKilled(b, { player: false }, false);
+        }
+        const d2p = Math.hypot(this.player.pos.x - f.x, this.player.pos.z - f.z);
+        const pd = fireDamage(d2p, FIRE.tick);
+        if (pd > 0 && !this.player.dead) {
+          this.recordDamage("FIRE", pd);
+          const res = this.player.applyDamage(pd);
+          if (res.died) this.onPlayerDeath({ killer: "FIRE", weapon: null, headshot: false });
+        }
+      }
+      if (f.remaining <= 0) this.fireZones.splice(i, 1);
+    }
+
+    // ---- flash + streak recovery ----
+    if (this.flashT > 0) this.flashT = Math.max(0, this.flashT - dt);
+    const chain = chainTick({ count: this.killStreak, timeLeft: this.killStreakT }, dt);
+    if (chain !== null) {
+      this.killStreak = chain.count;
+      this.killStreakT = chain.timeLeft;
+    }
+
+    // ---- grenades ----
     for (let i = this.grenades.length - 1; i >= 0; i--) {
       const g = this.grenades[i];
       g.timer -= dt;
@@ -1443,16 +1777,84 @@ export class Game {
       g.mesh.position.copy(g.pos);
       if (g.timer <= 0) {
         this.scene.remove(g.mesh);
+        g.mesh.geometry.dispose();
+        (g.mesh.material as THREE.Material).dispose();
         this.grenades.splice(i, 1);
-        this.explosionAt(g.pos.clone(), 9, g.byPlayer ? { player: true } : {});
+        this.detonateGrenade(g);
       }
     }
+  }
+
+  /** Applies one grenade's effect at its resting place. */
+  private detonateGrenade(g: Grenade) {
+    const spec = GRENADES[g.kind];
+    const at = g.pos.clone();
+    switch (g.kind) {
+      case "frag": {
+        this.fx.explosion(at, spec.radius);
+        audio.explosion(at);
+        this.explosionAt(at, spec.radius, g.byPlayer ? { player: true } : {}, (d) => blastDamage("frag", d));
+        break;
+      }
+      case "smoke": {
+        const v = this.smoke.spawn(at.x, at.y + 0.8, at.z, spec.radius);
+        audio.smokeHiss();
+        if (v) this.fx.smokeCloud(this.tmpV.set(v.x, v.y, v.z), v.radius, 1);
+        break;
+      }
+      case "flash": {
+        this.fx.flashPop(at);
+        audio.explosion(at);
+        this.applyFlash(at, g);
+        break;
+      }
+      case "incendiary": {
+        this.fireZones.push({ x: at.x, y: at.y, z: at.z, radius: FIRE.radius, remaining: spec.duration, tick: 0 });
+        this.fx.explosion(at, 3);
+        audio.explosion(at);
+        break;
+      }
+    }
+  }
+
+  /** Flashbang: blinds bots and the player by distance and facing. */
+  private applyFlash(at: THREE.Vector3, g: Grenade) {
+    const spec = GRENADES.flash;
+    for (const b of this.bots.bots) {
+      if (!b.alive || b.downed) continue;
+      const d = b.pos.distanceTo(at);
+      if (d > spec.radius) continue;
+      const toFlash = Math.atan2(at.x - b.pos.x, at.z - b.pos.z);
+      const facing = Math.atan2(Math.sin(b.yaw), Math.cos(b.yaw));
+      let delta = Math.abs(((toFlash - facing + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+      delta = Math.max(0, delta);
+      const blind = flashBlind(d, (delta * 180) / Math.PI, !this.losClear(at, b.eyePos));
+      if (blind > 0.3) {
+        b.blinded = Math.max(b.blinded, blind);
+        b.target = null;
+        b.state = "blind";
+      }
+    }
+    if (this.player.dead || this.drivenVehicle) return;
+    const d = this.player.pos.distanceTo(at);
+    if (d > spec.radius) return;
+    const eye = this.player.eyePos;
+    const toFlash = Math.atan2(at.x - eye.x, at.z - eye.z);
+    let delta = Math.abs(((toFlash - this.player.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+    delta = Math.max(0, delta);
+    const blind = flashBlind(d, (delta * 180) / Math.PI, !this.losClear(at, eye));
+    if (blind <= 0.15) return;
+    this.flashT = Math.max(this.flashT, blind);
+    this.emit({ type: "flash", seconds: blind, angle: toFlash });
+    audio.flashRing(blind);
+    if (g.byPlayer) this.announce("FLASHED", "Your own flash caught you", "warn");
   }
 
   // ============================================================
   // KILLS / DEATH
   // ============================================================
   private onBotKilled(b: Bot, killer: { player?: boolean; bot?: Bot }, headshot: boolean) {
+    if (killer.player) this.registerKillStreak();
     // squad members get downed instead of dying (once per match)
     if (!b.downed && !b.everDowned) {
       const mates = this.bots.bots.filter(
@@ -1586,6 +1988,13 @@ export class Game {
     this.player.dead = true;
     this.player.downed = false;
     this.stats.died = true;
+    // Death ends the chain: a killstreak that survives dying is a scoreboard
+    // exploit, not a skill read-out.
+    this.killStreak = 0;
+    this.killStreakT = 0;
+    this.cooking = false;
+    this.cookT = 0;
+    this.grenadeArc?.hide();
     const info = this.buildDeathInfo(cause);
     this.deathInfo = info;
     audio.stinger(false);
@@ -2027,8 +2436,27 @@ export class Game {
     const dist = dir.length();
     if (dist < 0.5) return true;
     dir.normalize();
+    // Smoke is sight cover, not bullet cover: a ray through the cloud is blocked
+    // for targeting and blast, but bullets still pass (they are traced elsewhere).
+    if (this.smoke.blocks(a, b)) return false;
     const hit = this.world.raycast(a, dir, dist);
     return hit.t === Infinity || hit.t > dist - 0.5;
+  }
+
+  /**
+   * How much smoke sits between the player's eye and where they are aiming.
+   *
+   * This is the HUD's honest answer to "can they see me": the same field, the
+   * same chord test, sampled at the aim point rather than at a bot.
+   */
+  private smokeAtAim(): number {
+    const p = this.player;
+    if (this.smoke.live === 0) return 0;
+    const eye = p.eyePos;
+    const dir = this.tmpV.set(0, 0, -1).applyEuler(this.tmpEuler.set(p.pitch, p.yaw, 0, "YXZ"));
+    const reach = 60;
+    const target = this.tmpV2.copy(eye).addScaledVector(dir, reach);
+    return this.smoke.obscuration(eye, target);
   }
 
   // ============================================================
@@ -2071,11 +2499,20 @@ export class Game {
       lookDY: this.input.lookDY,
       reloading: this.player.reloading > 0,
       sprinting: this.player.isSprinting,
+      bolt: this.player.bolt,
+      inspect: this.player.getInspectProgress(),
+      sliding: this.player.sliding,
     });
 
     this.world.update(dt);
     this.renderCamera(dt);
+    const cpuStart = performance.now();
     this.pipeline.render();
+    // F1 overlay: one cheap sample per frame, and only while it is open.
+    if (this.perfVisible) {
+      this.perf.frame(dt, (performance.now() - cpuStart) / 1000);
+      this.perf.countersFrom(this.renderer.info);
+    }
 
     // HUD at ~12Hz
     this.hudAcc += dt;
@@ -2213,6 +2650,7 @@ export class Game {
       this.killPlayer({ killer: this.deathInfo?.killer ?? "BLEED OUT", weapon: null, headshot: false });
     }
 
+    this.updateThrowables(dt);
     this.updateBots(dt);
     this.updateGrenades(dt);
     this.updateZone(dt);
@@ -2444,8 +2882,11 @@ export class Game {
   private renderCamera(dt: number) {
     const p = this.player;
     this.camShake = damp(this.camShake, 0, 6, dt);
-    const shakeX = (Math.random() - 0.5) * this.camShake * 0.05;
-    const shakeY = (Math.random() - 0.5) * this.camShake * 0.05;
+    // Shake magnitude is the event strength times the player's preference; the
+    // jitter itself comes from the match RNG so a replay shakes identically.
+    const shakeAmt = this.camShake * this.shakeScale() * CAMERA_SHAKE_GAIN;
+    const shakeX = (this.rng() - 0.5) * shakeAmt * 0.05;
+    const shakeY = (this.rng() - 0.5) * shakeAmt * 0.05;
 
     if (this.phase === "menu") {
       this.camera.fov = damp(this.camera.fov, 62, 4, dt);
@@ -2518,19 +2959,58 @@ export class Game {
     if (p.chute === "chute") this.camera.position.y += 0.4;
     const dip = p.getLandDip();
     this.camera.position.y -= dip * 0.35;
-    this.camera.rotation.set(p.pitch + p.recoilP + shakeX, p.yaw + p.recoilY + shakeY, 0, "YXZ");
+    // Punch + sway are camera-only: the shot cone uses the unswayed aim, so
+    // what the frame does can never move the crosshair off the target.
+    this.camera.rotation.set(
+      p.pitch + p.recoilP + p.punchP + p.swayPitch + shakeX,
+      p.yaw + p.recoilY + p.punchY + p.swayYaw + shakeY,
+      p.punchRoll,
+      "YXZ",
+    );
     // subtle roll while strafing
     const strafe = (held(this.input.keys, this.binds, "right") ? 1 : 0) - (held(this.input.keys, this.binds, "left") ? 1 : 0);
-    this.camera.rotation.z = damp(this.camera.rotation.z, -strafe * 0.008, 8, dt);
-    // FOV
-    const zoom = p.adsZoom();
+    // A slide rolls the camera a few degrees, which is what makes speed read.
+    const slideRoll = p.sliding ? -0.05 : 0;
+    this.camera.rotation.z = damp(this.camera.rotation.z, p.punchRoll + slideRoll - strafe * 0.008, 8, dt);
+    // FOV: the optic decides how much of the scene the sight picture owns.
     const baseFov = this.settings.fov;
-    const targetFov = p.chute === "freefall" ? baseFov + 14 : baseFov / (1 + (zoom - 1) * p.adsAmt);
+    const optic = opticFor(p.weaponClass, p.opticId);
+    const adsFovDeg = adsFov(baseFov, opticMagnification(p.opticId, p.weaponClass));
+    const hipFov = p.chute === "freefall" ? baseFov + 14 : baseFov;
+    const targetFov = lerp(hipFov, adsFovDeg, p.adsAmt * (p.chute === "freefall" ? 0 : 1));
     this.camera.fov = damp(this.camera.fov, targetFov, 10, dt);
     this.camera.updateProjectionMatrix();
+    // The sight picture's reticle scale follows the optic and the setting.
+    this.opticFx = { spec: optic, ads: p.adsAmt, scale: this.settings.reticleScale };
+    // Parallax needs a *velocity*, not a position: damp the raw look delta so a
+    // flick drags the reticle a few pixels and a hold lets it settle.
+    this.opticPX = damp(this.opticPX, clamp(this.input.lookDX * 0.08, -1, 1), 10, dt);
+    this.opticPY = damp(this.opticPY, clamp(this.input.lookDY * 0.08, -1, 1), 10, dt);
     // hide viewmodel in drop & spectate
     this.vm.root.visible = p.chute === "off" && this.phase === "combat";
     audio.setListener(this.camera.position, p.yaw);
+  }
+
+  /**
+   * The camera as a basis, for HUD projection (task 5C).
+   *
+   * Damage numbers are DOM nodes, so they need the same world→screen maths the
+   * renderer uses without reaching into `three` from React. This returns a plain
+   * snapshot the pure `lib/project.ts` helper can consume.
+   */
+  cameraFrame(): ViewFrame {
+    this.camera.updateMatrixWorld();
+    const e = this.camera.matrixWorld.elements;
+    return {
+      position: { x: this.camera.position.x, y: this.camera.position.y, z: this.camera.position.z },
+      // Column 2 of the world matrix is the camera's −Z (it looks down −Z), so
+      // the forward vector is its negation.
+      forward: { x: -e[8], y: -e[9], z: -e[10] },
+      right: { x: e[0], y: e[1], z: e[2] },
+      up: { x: e[4], y: e[5], z: e[6] },
+      fovDeg: this.camera.fov,
+      aspect: this.camera.aspect,
+    };
   }
 
   // ============================================================
@@ -2558,6 +3038,9 @@ export class Game {
     else if (downedMate) interacting = this.reviveTarget ? `REVIVING… ${Math.round((this.reviveT / 3.5) * 100)}%` : "F — REVIVE SQUADMATE";
     else if (nearV) interacting = `F — DRIVE ${nearV.kind.toUpperCase()}`;
 
+    // The ring, the fuse text and the over-cook warning are all driven by this
+    // one readout, so the HUD cannot disagree with the throwable.
+    const readout = throwReadout(this.grenadeKind, this.cooking, this.cookT);
     const hud: HudState = {
       phase: this.phase,
       hp: Math.max(0, Math.round(p.hp)),
@@ -2615,6 +3098,29 @@ export class Game {
       headshotMark: false,
       adsZoom: p.adsAmt > 0.5 ? p.adsZoom() : 0,
       suppressed: !!w?.attachments.muzzle,
+      breath: this.player.breath.amount,
+      holdingBreath: this.player.breath.holding,
+      inspect: this.player.getInspectProgress(),
+      sprintLock: this.player.getSprintLock(),
+      optic: {
+        id: this.player.opticId,
+        cls: this.player.weaponClass,
+        ads: this.player.adsAmt,
+        scale: this.settings.reticleScale,
+        px: this.opticPX,
+        py: this.opticPY,
+      },
+      stamina: this.player.stamina.amount,
+      tacSprint: this.player.stamina.engaged,
+      sliding: this.player.sliding,
+      mantling: this.player.mantling,
+      moveMode: this.player.moveMode,
+      // ---- Phase 5C throwables ----
+      grenadeKind: readout.kind,
+      cook: readout.cook,
+      cookMax: readout.cookMax,
+      smoke: this.smokeAtAim(),
+      flash: this.flashT,
       lookMode: this.controls.mode,
       net: this.netActive
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }

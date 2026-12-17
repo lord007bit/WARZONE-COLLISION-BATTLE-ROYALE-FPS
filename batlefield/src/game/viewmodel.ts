@@ -33,6 +33,20 @@ import {
 } from "./weaponModels";
 import { buildFirstPersonArms, type FirstPersonArms } from "./firstPersonArms";
 
+/**
+ * Inspect key poses, one per beat.
+ *
+ * The gun is rolled out to the shooter's left so the receiver and the optic's
+ * adjustment turrets face the camera, then returned. Offsets are metres and
+ * radians in view-model space; the animation blends between them.
+ */
+const INSPECT_POSES = [
+  { x: -0.05, y: 0.05, z: 0.03, rx: 0.16, rz: 0.5 },
+  { x: -0.02, y: 0.08, z: 0.02, rx: 0.42, rz: 0.18 },
+  { x: 0.04, y: 0.06, z: 0.02, rx: 0.3, rz: -0.42 },
+  { x: 0.01, y: 0.03, z: 0.01, rx: 0.12, rz: -0.14 },
+] as const;
+
 const HIP_POS = new THREE.Vector3(0.26, -0.235, -0.42);
 const ADS_POS = new THREE.Vector3(0, -0.0885, -0.34);
 
@@ -61,6 +75,10 @@ export class ViewModel {
   reloadDur = 1;
   equipT = 1;
   kickPitch = 0;
+  /** 0..1 slide/charging-handle throw, damped toward the player's shot cadence. */
+  bolt = 0;
+  /** Where the bolt assembly sits when it is closed, per weapon. */
+  private boltRest: { x: number; z: number } | null = null;
 
   private readonly materials: WeaponMaterials;
   private readonly metal: THREE.MeshStandardMaterial;
@@ -206,6 +224,10 @@ export class ViewModel {
     this.muzzle = hero.muzzle;
     this.magMesh = hero.mag;
     this.boltMesh = hero.bolt;
+    // The rest pose is captured once per equip: the reload and the shot both
+    // animate the same assembly, so it must return to exactly this offset.
+    this.boltRest = hero.bolt ? { x: hero.bolt.position.x, z: hero.bolt.position.z } : null;
+    this.bolt = 0;
     hero.group.add(this.muzzle);
 
     // Hands: a pistol grip is held differently from a rifle handguard, so the
@@ -335,6 +357,12 @@ export class ViewModel {
       lookDY: number;
       reloading: boolean;
       sprinting: boolean;
+      /** 0..1 slide/bolt reciprocation from `Player.bolt` (task 5A). */
+      bolt?: number;
+      /** 0..1 inspect animation progress (task 5A). */
+      inspect?: number;
+      /** True while sliding, so the weapon tucks instead of floating (task 5B). */
+      sliding?: boolean;
     },
   ) {
     const targetAds = opts.ads ? 1 : 0;
@@ -367,6 +395,14 @@ export class ViewModel {
       rotX += 0.35;
       pos.y -= 0.03;
     }
+    // Sliding: the weapon rolls across the body and drops with the eye line. The
+    // arms follow because they are parented to the gun root.
+    if (opts.sliding === true) {
+      rotX -= 0.28;
+      rotZ += 0.42;
+      pos.x += 0.035;
+      pos.y -= 0.045;
+    }
 
     this.animateArms(dt);
 
@@ -385,6 +421,31 @@ export class ViewModel {
         this.animateReload(t);
       }
     }
+    // ---- slide/bolt reciprocation (task 5A) ----
+    // The shot sets `bolt` to 1; here it dams back to 0 over the weapon's own
+    // cycle time, so the slide is in battery exactly when the next round fires.
+    if (this.boltMesh !== null && this.boltRest !== null && this.reloadT < 0) {
+      this.bolt = damp(this.bolt, clamp(opts.bolt ?? 0, 0, 1), 30, dt);
+      const k = clamp(this.bolt, 0, 1);
+      this.boltMesh.position.z = this.boltRest.z + k * 0.045;
+      this.boltMesh.position.x = this.boltRest.x + k * 0.012;
+    }
+
+    // ---- inspect (task 5A) ----
+    // Four beats over 2.6 s: roll the receiver out, tilt the muzzle up, show the
+    // far side, settle. Purely additive, so it composes with sway and recoil.
+    const inspect = clamp(opts.inspect ?? 0, 0, 1);
+    if (inspect > 0) {
+      const pose = INSPECT_POSES[inspect < 0.25 ? 0 : inspect < 0.5 ? 1 : inspect < 0.75 ? 2 : 3];
+      // Ease in and out so the gun never snaps into or out of the flourish.
+      const k = Math.sin(clamp(inspect, 0, 1) * Math.PI) * 0.85 + 0.15 * Math.sin(inspect * Math.PI * 2);
+      pos.x += pose.x * k;
+      pos.y += pose.y * k;
+      pos.z += pose.z * k;
+      rotX += pose.rx * k;
+      rotZ += pose.rz * k;
+    }
+
     // equip
     const eq = 1 - this.equipT;
     pos.y -= eq * 0.25;

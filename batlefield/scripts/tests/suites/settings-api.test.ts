@@ -212,6 +212,11 @@ test("a profile written before Phase 3 still loads with the new defaults", () =>
   assert.equal(read.colorblind, "default");
   assert.equal(read.subtitles, true);
   assert.deepEqual(read.keybinds, DEFAULT_KEYBINDS);
+  // Phase 5A feel settings arrived later still: a pre-5A row gets their defaults
+  // rather than `undefined`, which would reach the camera as NaN.
+  assert.equal(read.cameraShake, DEFAULT_SETTINGS.cameraShake);
+  assert.equal(read.reticleScale, DEFAULT_SETTINGS.reticleScale);
+  assert.equal(read.recoilScale, DEFAULT_SETTINGS.recoilScale);
 
   // And the same legacy object is still a valid *patch* from an older client.
   const patch = parseSettingsPatch(legacy);
@@ -229,4 +234,58 @@ test("every palette the API accepts produces a real HUD palette", () => {
     if (result.ok) assert.ok(HUD_PALETTES[mode as keyof typeof HUD_PALETTES].danger.length > 0);
   }
   assert.ok(QUALITY_OPTIONS.includes("high"));
+});
+
+section("Phase 5A feel settings");
+
+test("shake, reticle and recoil are validated on both paths", () => {
+  // The shipped defaults are the documented 100 %.
+  assert.equal(DEFAULT_SETTINGS.cameraShake, 1);
+  assert.equal(DEFAULT_SETTINGS.reticleScale, 1);
+  assert.equal(DEFAULT_SETTINGS.recoilScale, 1);
+
+  // Strict: the range is the contract, so 151 % is a 400, not a clamp.
+  const good = parseSettingsPatch({ cameraShake: 1.5, reticleScale: 0.6, recoilScale: 0.5 });
+  assert.equal(good.ok, true);
+  if (good.ok) {
+    assert.deepEqual(good.value, { cameraShake: 1.5, reticleScale: 0.6, recoilScale: 0.5 });
+  }
+  for (const bad of [
+    { cameraShake: 1.51 },
+    { cameraShake: -0.01 },
+    { cameraShake: Number.NaN },
+    { cameraShake: "1" },
+    { reticleScale: 0.59 },
+    { reticleScale: 1.41 },
+    { recoilScale: 1.6 },
+    { recoilScale: 0.49 },
+  ]) {
+    assert.equal(parseSettingsPatch(bad).ok, false, `${JSON.stringify(bad)} must be rejected`);
+  }
+
+  // Lenient: a corrupt row still boots, clamped into range instead of refused.
+  const repaired = sanitizeSettings({ cameraShake: 9, reticleScale: 0.1, recoilScale: Number.NaN });
+  assert.equal(repaired.cameraShake, 1.5);
+  assert.equal(repaired.reticleScale, 0.6);
+  assert.equal(repaired.recoilScale, 1, "a non-finite value falls back to the default");
+});
+
+test("the 5A keybinds survive a round trip and old maps still hydrate", () => {
+  // A profile saved before 5A has no `inspect` / `holdBreath` keys at all.
+  const legacyMap = { forward: "ArrowUp", sprint: "ShiftRight", inventory: "KeyI" };
+  const read = sanitizeSettings({ keybinds: legacyMap }).keybinds;
+  assert.equal(read.forward, "ArrowUp", "the player's own rebinds are kept");
+  assert.equal(read.sprint, "ShiftRight");
+  assert.equal(read.inspect, DEFAULT_KEYBINDS.inspect, "the new action defaults in");
+  assert.equal(read.holdBreath, DEFAULT_KEYBINDS.holdBreath);
+  assert.equal(read.inventory, "KeyI", "inventory still owns I");
+
+  // And a full patch may move them like any other action.
+  const patched = parseSettingsPatch({ keybinds: { ...DEFAULT_KEYBINDS, inspect: "KeyH", holdBreath: "ControlLeft" } });
+  assert.equal(patched.ok, true);
+  if (patched.ok) {
+    assert.equal(patched.value.keybinds?.inspect, "KeyH");
+    assert.equal(patched.value.keybinds?.holdBreath, "ControlLeft");
+  }
+  assert.equal(parseSettingsPatch({ keybinds: { inspect: "Escape" } }).ok, false, "reserved keys are still refused");
 });

@@ -30,6 +30,10 @@ import "./suites/weather.test";
 import "./suites/netcode.test";
 import "./suites/validation.test";
 import "./suites/keybinds.test";
+import "./suites/grenades.test";
+import "./suites/smoke-los.test";
+import "./suites/project.test";
+import "./suites/feedback.test";
 import "./suites/accessibility.test";
 
 // ---- simulation (`src/game/*`) ----
@@ -46,6 +50,14 @@ import "./suites/weapons-viewmodel.test";
 import "./suites/soldier-rig.test";
 import "./suites/vehicles.test";
 import "./suites/vfx-pooling.test";
+
+// ---- Phase 5A: feel, optics, the frame budget ----
+import "./suites/feel.test";
+import "./suites/optics.test";
+import "./suites/perf.test";
+
+// ---- Phase 5B: locomotion ----
+import "./suites/locomotion.test";
 
 // Optional filter: `npx tsx scripts/tests/run.ts spatial` runs one suite by name.
 const filter = process.argv[2]?.toLowerCase();

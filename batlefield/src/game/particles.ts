@@ -18,6 +18,7 @@
 //   explosions — dark core plume, ember burst, and two delayed smoke pulses,
 //              with the point light intensity clamped.
 import * as THREE from "three";
+import { PLATE_SHARDS } from "./feedback";
 
 /** Surfaces a bullet can strike, each with its own impact signature. */
 export type ImpactSurface = "metal" | "concrete" | "dirt" | "flesh" | "armor";
@@ -654,6 +655,63 @@ export class ParticleFX {
       life: [1.4, 2.6], size: [2.2, 4],
       color: [[0.85, 0.15, 0.12], [0.7, 0.1, 0.1]], grav: 0.8, drag: 1.2,
     });
+  }
+
+  /**
+   * One puff of a smoke field (Phase 5C).
+   *
+   * `strength` scales count and size with the volume's density, so a fading
+   * smoke screens visually thins out at exactly the rate it stops blocking
+   * sight. The pool is fixed, so this is allocation-free.
+   */
+  smokeCloud(pos: THREE.Vector3, radius: number, strength: number) {
+    const s = Math.max(0, Math.min(1, strength));
+    if (s <= 0.02) return;
+    const size = Math.max(2, Math.min(9, radius * (1.1 + s * 0.5)));
+    this.smoke.emit(pos.x, pos.y + 0.6, pos.z, {
+      count: Math.max(1, Math.floor(3 * this.mult * s)) + 1,
+      spread: radius * 0.5,
+      speed: 0.7,
+      up: 1.1,
+      life: [1.6, 3.0],
+      size: [size, size * 1.5],
+      color: [[0.82, 0.84, 0.86], [0.66, 0.69, 0.72]],
+      grav: -0.15,
+      drag: 0.9,
+    });
+  }
+
+  /** Armour plate breaking: a burst of hard shards and a bright spark flash. */
+  /**
+   * A broken armour plate (Phase 5C).
+   *
+   * The shard count is deliberately fixed at eight regardless of the quality
+   * multiplier: it is a read-out ("that was a plate, not health"), and a read-out
+   * that changes shape with the graphics setting is not a read-out.
+   */
+  plateShards(pos: THREE.Vector3) {
+    this.sparks.emit(pos.x, pos.y, pos.z, {
+      count: PLATE_SHARDS,
+      spread: 0.35,
+      speed: 3.4,
+      up: 2.2,
+      life: [0.25, 0.55],
+      size: [0.06, 0.12],
+      color: [1.0, 0.78, 0.35],
+      grav: 12,
+      drag: 0.6,
+    });
+    this.smoke.emit(pos.x, pos.y, pos.z, {
+      count: Math.floor(3 * this.mult) + 1, spread: 0.5, speed: 1.2, up: 0.8,
+      life: [0.5, 1.0], size: [1.0, 2.0],
+      color: [0.42, 0.45, 0.5], grav: 0.4, drag: 1.4,
+    });
+  }
+
+  /** Flashbang pop: a huge additive quad and a hard light. */
+  flashPop(pos: THREE.Vector3) {
+    this.explosion(pos, 4);
+    this.setFlashLight(this.scratchVec.set(pos.x, pos.y + 1, pos.z), 70, 0.3);
   }
 
   dustKick(pos: THREE.Vector3) {

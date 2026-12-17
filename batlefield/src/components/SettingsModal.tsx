@@ -169,6 +169,38 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
             onChange={(v) => set("fov", v)}
           />
 
+          {/* Phase 5A feel: shake, reticle size and recoil are all presentation
+              knobs. None of them changes hit registration. */}
+          <div className="grid grid-cols-3 gap-3">
+            <Slider
+              label="CAMERA SHAKE"
+              value={settings.cameraShake}
+              min={0}
+              max={1.5}
+              step={0.05}
+              format={(v) => `${Math.round(v * 100)}%`}
+              onChange={(v) => set("cameraShake", v)}
+            />
+            <Slider
+              label="RETICLE SIZE"
+              value={settings.reticleScale}
+              min={0.6}
+              max={1.4}
+              step={0.05}
+              format={(v) => `${Math.round(v * 100)}%`}
+              onChange={(v) => set("reticleScale", v)}
+            />
+            <Slider
+              label="RECOIL"
+              value={settings.recoilScale}
+              min={0.5}
+              max={1.5}
+              step={0.05}
+              format={(v) => `${Math.round(v * 100)}%`}
+              onChange={(v) => set("recoilScale", v)}
+            />
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <div className="text-xs text-white/60 tracking-wider mb-1.5">QUALITY</div>

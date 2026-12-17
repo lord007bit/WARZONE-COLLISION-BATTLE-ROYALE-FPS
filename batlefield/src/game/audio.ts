@@ -778,6 +778,75 @@ export class AudioEngine {
     this.later(() => this.tone(1046, 0.2, 0.28, out, "sine"), 240);
   }
 
+  // ---- Phase 5C: throwables, impact and feedback ----
+
+  /** Pin out of a grenade: a small metallic snap. */
+  pinPull(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.45, 0, 9000);
+    this.noise(0.05, 4200, "highpass", 0.35, 0.05, out);
+    this.tone(1500, 0.05, 0.18, out, "square", 900);
+  }
+
+  /** The cooking click. Faster each time until it becomes a steady pulse. */
+  cookTick(urgency = 0): void {
+    if (!this.ctx) return;
+    const u = Math.max(0, Math.min(1, urgency));
+    const out = this.chain(0.3 + u * 0.2, 0, 12000, this.ui ?? undefined);
+    this.tone(1100 + u * 500, 0.03, 0.22 + u * 0.12, out, "square", 700);
+  }
+
+  /** Headshot confirmation: a bright two-note chime, distinct from the hitmarker. */
+  headshotChime(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 14000, this.ui ?? undefined);
+    this.tone(1760, 0.09, 0.26, out, "sine");
+    this.later(() => this.tone(2350, 0.12, 0.22, out, "sine"), 55);
+  }
+
+  /** Multi-kill sting, rising with the count. */
+  multiKill(count: number): void {
+    if (!this.ctx) return;
+    const n = Math.max(2, Math.min(5, Math.floor(count)));
+    const out = this.chain(0.6, 0, 12000, this.ui ?? undefined);
+    const base = 520 + (n - 2) * 90;
+    for (let i = 0; i < n; i += 1) {
+      this.later(() => this.tone(base * Math.pow(1.26, i), 0.1, 0.24, out, "triangle"), i * 70);
+    }
+  }
+
+  /** A bullet cracking past the player's ear: a whip of noise with a pitch drop. */
+  whizBy(pan = 0): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, Math.max(-1, Math.min(1, pan)) * 0.7, 7000);
+    this.noise(0.09, 2600, "bandpass", 0.5, 0.09, out, { q: 2.5, sweepTo: 900 });
+  }
+
+  /** Armour plate shattering into shards. */
+  plateShatter(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.6, 0, 9000);
+    this.noise(0.12, 5200, "highpass", 0.55, 0.12, out);
+    this.tone(360, 0.14, 0.24, out, "square", 140);
+    this.later(() => this.noise(0.08, 3600, "highpass", 0.35, 0.08, out), 40);
+  }
+
+  /** Flashbang ring: the tinnitus sine that outlasts the bang. */
+  flashRing(seconds = 1.6): void {
+    if (!this.ctx) return;
+    const s = Math.max(0.2, Math.min(6, seconds));
+    const out = this.chain(0.55, 0, 16000, this.ui ?? undefined);
+    this.noise(0.25, 2000, "lowpass", 0.7, 0.2, out);
+    this.tone(3100, s, 0.08, out, "sine", 2900);
+  }
+
+  /** Smoke canister hiss. */
+  smokeHiss(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.45, 0, 6000);
+    this.noise(0.7, 1800, "bandpass", 0.4, 0.6, out, { q: 0.8, sweepTo: 700 });
+  }
+
   explosion(pos?: THREE.Vector3): void {
     if (!this.ctx) return;
     const sp = this.spatial(pos, 90, 700);

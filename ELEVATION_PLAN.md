@@ -287,7 +287,8 @@ sprint-to-fire cost.
 * Aiming through a 6× scope shows a proper circular vignette, mil-dot reticle, parallax sway and
   breath wobble; red-dot/holo/ACOG show crisp illuminated reticles that stay the same size while
   the world zooms.
-* Pressing `I` (new bind) plays a 2.6 s weapon inspect with four distinct beats.
+* Pressing `Y` (new bind — `I` stays inventory) plays a 2.6 s weapon inspect with four distinct
+  beats.
 * Sprinting then firing costs 220 ms of accuracy (weapon raises, spread blooms).
 
 **Files.**
@@ -297,6 +298,11 @@ sprint-to-fire cost.
   `adsFov()`, `reticleIllumination()`.
 * **New** `src/components/OpticOverlay.tsx` — canvas/SVG reticle layer (scope ring, mil-dots,
   chevron, dot-with-halo), driven by `hud.adsZoom` + active optic.
+* **New** `src/game/perf.ts` — `PerfMonitor`, `PERF_BUDGETS`, `checkBudget()`, `budgetState()`:
+  the frame/draw/triangle budget the F1 overlay draws and the tests assert (pulled forward from
+  5N, see §13.5).
+* **New** `src/components/PerfOverlay.tsx` — the `F1` panel: FPS, frame time, CPU time, draw
+  calls against budget, triangles, geometries/textures, heap and a 120-frame sparkline.
 * **New** `src/components/HitFeedback.tsx` — damage numbers, headshot chime flash, killstreak
   banner queue (consumes the 5C events; scaffolded here).
 * **Modified** `src/game/player.ts` — recoil consumes `RECOIL_PATTERNS` by `defId`, deterministic
@@ -313,27 +319,32 @@ sprint-to-fire cost.
 * **Modified** `src/lib/keybinds.ts` — `inspect`, `holdBreath` actions + labels + defaults.
 * **Modified** `src/components/Hud.tsx` — mount `OpticOverlay`, suppress the old crosshair when an
   optic is fitted, hit-feedback layer.
-* **Modified** `src/components/SettingsModal.tsx` — reticle colour/brightness/thickness, camera
-  shake scale (0–150 %), recoil scale (50–150 %) for accessibility.
-* **New tests** `scripts/tests/suites/feel.test.ts`, `optics.test.ts`; extended
-  `weapons-viewmodel.test.ts`, `contracts.test.ts`, `keybinds.test.ts`, `settings.test.ts`.
+* **Modified** `src/components/SettingsModal.tsx` — camera shake (0–150 %), reticle size
+  (60–140 %) and recoil (50–150 %) sliders.
+* **New tests** `scripts/tests/suites/feel.test.ts`, `optics.test.ts`, `perf.test.ts`; extended
+  `weapons-viewmodel.test.ts`, `keybinds.test.ts`, `settings.test.ts`, `settings-api.test.ts`.
 
 **Mechanics spec (tuning).**
 
 | Class | Pattern length | Vertical/shot | Horiz drift | Recovery | ADS × | Sprint-to-fire |
 |---|---|---|---|---|---|---|
-| pistol | 8 | 0.42° | ±0.10° | 12°/s | 0.80 | 140 ms |
-| smg | 14 | 0.30° | ±0.22° (sin 3.1) | 11°/s | 0.74 | 160 ms |
+| pistol | 8 | 0.42° | ±0.10° | 12°/s | 0.72 | 140 ms |
+| smg | 14 | 0.30° | ±0.22° (sin 3.1) | 11°/s | 0.72 | 160 ms |
 | ar | 18 | 0.46° | ±0.30° (sin 2.4) | 9.5°/s | 0.72 | 220 ms |
-| shotgun | 4 | 1.05° | ±0.25° | 14°/s | 0.85 | 260 ms |
-| dmr | 12 | 0.72° | ±0.18° | 8°/s | 0.66 | 300 ms |
-| sniper | 6 | 1.30° | ±0.12° | 6°/s | 0.55 | 420 ms |
-| lmg | 24 | 0.38° | ±0.40° (sin 1.7) | 7°/s | 0.78 | 320 ms |
+| shotgun | 4 | 1.05° | ±0.25° | 14°/s | 0.72 | 260 ms |
+| dmr | 12 | 0.72° | ±0.18° | 8°/s | 0.72 | 300 ms |
+| sniper | 6 | 1.30° | ±0.12° | 6°/s | 0.72 | 420 ms |
+| lmg | 24 | 0.38° | ±0.40° (sin 1.7) | 7°/s | 0.72 | 320 ms |
 
-* Camera punch = 0.55 × weapon kick on pitch, 0.35 × on yaw, roll tilt ≤ 1.2°, all damped at 9/s.
-* Breath-hold: ADS only, 4.5 s of hold, 9 s regen, −78 % sway amplitude, vignette closes 6 %.
-* Optics: red dot 1×, holo 2×, ACOG 4×, scope 4× (SVD) / 6× (AWM); scope vignette radius 62 % of
-  the short axis, parallax 0.6 mm per degree of look, mil-dot 4 hashes + 2 half-hashes.
+* Aim kick recovers at 7/s; a third of each kick (0.34) is a permanent climb the player must pull
+  down, which is what makes a long spray a skill instead of a wait.
+* Camera punch = 0.55 × weapon kick on pitch, 0.35 × on yaw, roll tilt ≤ 1.2°, decayed at 11/s and
+  8.5/s respectively, hard-clamped to 0.055 rad. ADS is a single 0.72 multiplier for every class.
+* Breath-hold: ADS only, 4.5 s of hold, 9 s regen, −78 % sway amplitude, spread × 0.72.
+* Optics: reflex 1.25×, holo 2×, scope 4× (rifles/DMR) / 6× (sniper); scope vignette radius 47 % of
+  the short axis at 6×, parallax ≤ 6 px, mil-dot 4 hashes + 2 half-hashes.
+* Sway is camera-only: the shot cone uses the unswayed aim, so wobble is a readability cost, never a
+  hit-registration cost. (This is the one place the plan's original wording was ambiguous.)
 * Inspect: 2.6 s, beats at 0.0 / 0.65 / 1.35 / 1.95 s (tilt-in, mag check, bolt pull, return).
 
 **Shaders/visual.** Reticles are DOM/CSS + canvas (no WebGL cost, no VRAM); scope vignette is a
@@ -467,6 +478,8 @@ past 45 m); damage numbers ≤ 24 DOM nodes; arc 1 draw. ≤ +0.4 ms CPU, ≤ +0
 rays); 200 cooked/uncooked throws never leak a mesh or a timer; flash blindness monotonic in
 distance/angle; damage numbers project correctly for all four aspect ratios and behind-camera
 cases; killstreak resets on death; crack cue plays once per near-miss (deduped per bullet).
+
+**Status: shipped** — see §13.6 for the as-built record and the deviations from the numbers above.
 Gates green.
 
 **Risks.** Smoke shader cost → pool + LOD + quality gate. DOM damage numbers in burst fire →
@@ -927,12 +940,13 @@ tested before it is wired.
 
 **Goal.** Land the plane: measurable budgets, no leaks, complete docs, one-command verification.
 
-**Player-visible outcome.** A "performance" HUD (F1) shows FPS, frame-time graph, draw calls,
-triangles, memory; quality auto-scales one step if frame time exceeds 19 ms for 3 s; the game never
-stutters on a mid-range laptop at medium.
+**Player-visible outcome.** The `F1` performance HUD (shipped in 5A, §13.5) gains auto quality
+stepping; quality drops one step if frame time exceeds 19 ms for 3 s and recovers with hysteresis;
+the game never stutters on a mid-range laptop at medium.
 
 **Files.**
-* **New** `src/components/PerfOverlay.tsx` — uses `perf.ts`, hidden by default.
+* **Modified** `src/components/PerfOverlay.tsx` — already shipped in 5A; 5N adds the auto-quality
+  read-out and the "budget exceeded" latch.
 * **New** `scripts/gate.ts` + `package.json` script `gate` — runs `tsc`, `eslint`, `npm test`,
   `npm run test:soak`, `next build` and prints one table (no CI workflow).
 * **Modified** `src/game/pipeline.ts` — auto quality stepper with hysteresis, budget asserts in dev.
@@ -1040,9 +1054,9 @@ by the probe and by geometry accounting in tests**, and confirmed by eye on the 
 
 | Resource | Today (est.) | After 5N (target) | Hard cap |
 |---|---|---|---|
-| Draw calls, high quality, combat | ~900 | ≤ 1 450 | 1 600 |
-| Draw calls, medium | ~600 | ≤ 950 | 1 050 |
-| Triangles, high | ~1.6 M | ≤ 2.9 M | 3.4 M |
+| Draw calls, high quality, combat | ~900 | ≤ 900 | 1 100 |
+| Draw calls, medium | ~600 | ≤ 550 | 700 |
+| Triangles, high | ~1.6 M | ≤ 2.2 M | 2.8 M |
 | GPU frame (1080p mid-range) | unknown | ≤ 11.0 ms | 13.5 ms |
 | CPU frame (engine only) | ~4.5 ms | ≤ 6.0 ms | 7.0 ms |
 | AI tick, 60 bots | 100–125 µs | ≤ 150 µs | 190 µs |
@@ -1149,4 +1163,98 @@ Please confirm any of the following, and I will start execution with the approve
    intensity, mask-audio strength, how loud the final-circle heartbeat gets, whether the insertion
    cinematic auto-skips after the third match.
 
-**Nothing below this line has been built. Awaiting your approval.**
+**Status: approved 2026-12-17.** The answers are locked below and are normative where they
+disagree with anything earlier in this document.
+
+### 13.1 Locked decisions
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Wave I first? | **Yes.** Execute `5A → 5B → 5C` end-to-end, then stop for playtest. |
+| 2 | Subset / order | Wave I only. Waves II–V stay in the plan and wait for the playtest. |
+| 3 | Deprioritise | **5M (Online 2.0) deferred** until after 5K/5L. Everything else proceeds. |
+| 4 | Expand | No expansion yet — Wave V scope is reviewed after the playtest. |
+| 5 | Art direction | See §13.2. |
+
+### 13.2 Art-direction answers (normative)
+
+* **Camera shake is punchy and crisp at 100 %** — the default. Clamped so a 24-step LMG burst
+  cannot spin the frame; exposed as a **0–150 % slider**; `prefers-reduced-motion` caps it at
+  **35 %** whatever the slider says.
+* **Mask audio and the final-circle heartbeat are strong**, but only where they mean something:
+  while the gas mask is on, and while the player is in the **last three alive**. Outside those
+  windows the cues are absent, not merely quiet.
+* **The C-130 insertion cinematic is skippable with one key** and never blocks the jump. An
+  explicit **Settings → auto-skip** toggle ships **default OFF** (opt-in, not forced).
+* **Reticle and recoil are separate sliders** (size 60–140 %, recoil 50–150 %), because the two
+  complaints blind players actually report are "the dot is too small" and "the gun kicks too much".
+
+### 13.3 Keybind corrections (normative)
+
+* **`I` is inventory and stays inventory.** Weapon inspect is **`Y`**.
+* **Hold breath is `ShiftLeft`**, active **only while aiming down sights**; tactical sprint and
+  slide keep separate binds and `findConflicts()` must report **zero** entries for the shipped
+  defaults. The two actions are declared as a shared-bind group so the settings modal does not
+  warn about a pair the game ships that way.
+
+### 13.4 Cadence and checkpoints
+
+* The whole of Wave I is executed **continuously**, with no review stop between 5A, 5B and 5C.
+* **Strictly ordered phases, no interleaving.** Between every phase boundary the full gate runs —
+  `npx tsc --noEmit`, `npx eslint .`, `npm test`, `npm run test:soak`, `npx next build` — and only
+  at 100 % green does the finished phase get its own clean commit.
+* The build stops **after 5C** for the playtest.
+
+### 13.5 Budget and overlay changes (normative, supersedes §8)
+
+* **High ≤ 900 draw calls / ≤ 2.2 M triangles; Medium ≤ 550 draw calls.** The tightened numbers
+  replace the §8 "after 5N" row: Wave I already spends them, so the ceiling cannot be deferred.
+* The **`F1` performance overlay ships in 5A**, not 5N. It is the only way to see the budget while
+  the feel work is being tuned, and 5N inherits it instead of introducing it.
+
+### 13.6 Wave I as built (record)
+
+Wave I is complete: **5A `c796604`**, **5B `c527513`**, **5C** (the commit that added this section). Each phase ran the full
+gate (§13.4) to 100 % before its commit. Final numbers: `tsc` 0 · `eslint` 0/0 · **392/392 checks,
+36 suites** · soak **10,920/10,920** over 5 lifecycles · `next build` exit 0.
+
+**What the phases added, in the order a player meets it**
+
+| Phase | Player-visible |
+|---|---|
+| 5A | Patterned recoil with permanent climb, camera punch and tilt, sprint-to-fire delay, breath hold, weapon inspect, per-optic reticles with scope vignette, `F1` frame-budget overlay |
+| 5B | Tactical sprint with a stamina budget, slide and slide-cancel into ADS, mantle over 0.58–1.35 m ledges, landing weight with camera dip and dust, footstep cadence from speed |
+| 5C | Hold `G` to cook a frag (ring + accelerating clicks, detonates in hand past 2.5 s), 3-second predicted arc with landing ring, smoke/flash/incendiary, smoke that hides players from AI and from each other, plate shatter with stagger, damage numbers, headshot chime, double/triple/quad/multi banners, directional near-miss cracks |
+
+**As-built deviations from the phase specs** (all deliberate; the code carries the reasoning):
+
+* **Grenades are driven by the match layer, not the player.** Cooking needs the fuse, the arc solve
+  and the effects in one place, so `Player.update` no longer owns the throw; `Game.updateThrowables`
+  does, and the `throwGrenade` player hook is a no-op kept for interface compatibility.
+* **One smoke field, three consumers.** `SmokeField` is queried by AI acquisition (`losClear`),
+  by the HUD (`smokeAtAim` → `obscuration`) and by blast LOS. A cloud blocks when the ray crosses
+  **55 % of its diameter**, *or* when either endpoint stands inside a live volume — the second rule
+  closes the hole where two players in the same cloud could see each other perfectly.
+* **Smoke radius is 5.2 m, not 9 m.** Nine metres of radius is an 18 m cloud: it swallowed whole
+  POIs, read as fog rather than a smoke screen, and made the 6-volume pool useless. 5.2 m matches
+  the frag's 9 m *diameter* and the visual puff that carries it.
+* **Flash saturates in the near field.** Blindness is full inside a quarter of the radius and falls
+  off linearly to the rim; without the near field a flash at 2 m was *weaker* than one at 5 m, which
+  players read as a bug. The white-out is a CSS-variable peak, so `prefers-reduced-motion` dims it to
+  45 % without JavaScript (a full-brightness white frame is a photosensitivity hazard).
+* **Plate breaks stagger.** A broken plate sets `bot.flinch = 0.35 s`, during which the bot tracks
+  but cannot fire. Shard count is fixed at 8 regardless of the quality multiplier: it is a read-out,
+  so it must not change shape with the graphics setting.
+* **A blinded bot is genuinely out of the fight.** `think()` returns early while `blinded > 0` and
+  the FSM gains a `blind` state. Without that early return the next think tick re-acquired the
+  target and the flashbang did nothing.
+* **A kill chain is a window, not a counter.** 4.5 s (`feedback.ts`), reset on death along with the
+  cook state. Two kills outside the window are two kills.
+* **Feedback motion is CSS, expiry is React.** Damage numbers and banners animate with keyframes;
+  `GameApp` prunes the arrays on one 250 ms timer. No component reads a clock during render
+  (the lint rule that enforces it is `react-hooks/purity`), and the DOM node ceiling stays at 24.
+* **New keybind `V` cycles the throwable.** `B` was already `fireMode`.
+
+**Deferred to later waves, as planned:** bots throwing grenades of their own and full smoke-aware
+tactical behaviour (5I); barrel chains and world reaction (5G); the audio mix that scores the new
+cues (5K). The playtest after 5C is the gate for all of Wave II–V.

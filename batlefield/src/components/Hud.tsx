@@ -11,6 +11,8 @@ import { fmtTime } from "@/game/utils";
 import { formatContractTime } from "@/game/contracts";
 import type { HudPalette } from "@/lib/accessibility";
 import { bindingHint, type Keybinds } from "@/lib/keybinds";
+import { OpticOverlay } from "./OpticOverlay";
+import { moveModeLabel, staminaArc } from "@/game/locomotion";
 
 /** Player-facing presentation options that are not engine state (task 3.5). */
 export interface HudAccessibility {
@@ -190,17 +192,26 @@ export default function Hud(props: Props) {
   const heading = ((-(hud.compass * 180) / Math.PI) % 360 + 360) % 360;
   const toneColor = announce?.tone === "warn" ? "text-[var(--danger)]" : announce?.tone === "good" ? "text-[var(--good)]" : "text-[var(--info)]";
   const lowHp = hud.hp <= 30 && !hud.downed;
+  // Phase 5B: the stamina arc is the only movement read-out, and it hides itself
+  // when the bar is full and the player is not in the second gear.
+  const stamina = staminaArc({ amount: hud.stamina, engaged: hud.tacSprint });
+  const modeLabel = hud.sliding ? "SLIDE" : moveModeLabel(hud.moveMode as Parameters<typeof moveModeLabel>[0]);
+  const ARC_R = 26;
+  const ARC_LEN = 2 * Math.PI * ARC_R;
 
   return (
     <div className="absolute inset-0 z-20 pointer-events-none" style={paletteVars}>
       {lowHp && <div className="lowhp" />}
       {hud.downed && <div className="downed-overlay" />}
-      {hud.adsZoom >= 3.5 && (
-        <div className="scope-overlay">
-          <div className="scope-cross-h" />
-          <div className="scope-cross-v" />
-        </div>
-      )}
+      {/* Phase 5A: the real sight picture replaces the two-line "scope". It
+          draws only while aiming, and the crosshair below yields to it. */}
+      <OpticOverlay
+        optic={hud.optic}
+        palette={palette}
+        breath={hud.breath}
+        holdingBreath={hud.holdingBreath}
+        sprintLock={hud.sprintLock}
+      />
 
       {/* ============ TOP LEFT: minimap + zone ============ */}
       <div className="absolute left-4 top-4">
@@ -342,7 +353,7 @@ export default function Hud(props: Props) {
       )}
 
       {/* ============ CENTER: crosshair + hitmarker + damage arcs ============ */}
-      {!hud.downed && hud.adsZoom < 3.5 && hud.phase === "combat" && (
+      {!hud.downed && hud.adsZoom < 3.5 && (hud.optic?.ads ?? 0) < 0.5 && hud.phase === "combat" && (
         <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
           <div className="crosshair-dot w-[3px] h-[3px] rounded-full absolute -translate-x-1/2 -translate-y-1/2 left-0 top-0" style={{ background: palette.crosshair }} />
           <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[-14px]" style={{ background: palette.crosshair }} />
@@ -475,6 +486,32 @@ export default function Hud(props: Props) {
           </div>
         </div>
       </div>
+
+      {/* ============ BOTTOM CENTER: stamina arc + movement mode ============ */}
+      {hud.phase === "combat" && !hud.downed && (
+        <div className="absolute left-1/2 bottom-[92px] -translate-x-1/2 flex flex-col items-center gap-1">
+          {modeLabel && (
+            <div className="text-[9px] tracking-[0.34em] text-white/55">{modeLabel}</div>
+          )}
+          {stamina.visible && (
+            <svg width="64" height="64" viewBox="0 0 64 64" aria-hidden style={{ opacity: stamina.alpha }}>
+              <circle cx="32" cy="32" r={ARC_R} fill="none" stroke="rgba(255,255,255,0.14)" strokeWidth="3" />
+              <circle
+                cx="32"
+                cy="32"
+                r={ARC_R}
+                fill="none"
+                stroke={stamina.tone === "low" ? "var(--danger)" : stamina.tone === "empty" ? "var(--warn, #ffae3d)" : "var(--info)"}
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeDasharray={`${(ARC_LEN * stamina.sweep).toFixed(1)} ${ARC_LEN.toFixed(1)}`}
+                transform="rotate(-90 32 32)"
+                style={{ transition: "stroke-dasharray 90ms linear" }}
+              />
+            </svg>
+          )}
+        </div>
+      )}
 
       {/* ============ BOTTOM CENTER: quickbar ============ */}
       <div className="absolute left-1/2 bottom-4 -translate-x-1/2 flex items-end gap-1.5">

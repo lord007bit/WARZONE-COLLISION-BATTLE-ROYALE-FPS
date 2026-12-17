@@ -85,6 +85,13 @@ context carrying simulation state: one `Game` instance per match, constructed on
 | `particles.ts`, `viewmodel.ts`, `sky.ts` | FX pools, first-person weapon animation, sky dome | |
 | `peers.ts`, `multiplayer.ts` | Remote-operator rendering; the polling transport | |
 | `weaponsData.ts` | 9 weapons, attachments, classes, camos, rarities | Data, not behaviour |
+| `feel.ts` | Gunplay feel constants and curves: permanent climb, punch decay, sprint-to-fire, breath, inspect (5A) | Pure |
+| `locomotion.ts` | Movement model: speeds, stamina, tac sprint, slide curve, mantle band, landing impact (5B) | Pure, head-lessly tested |
+| `perf.ts` | `PerfMonitor`: frame budget averages and the quality tiers the overlay switches on (5A) | Pure apart from the canvas it reads |
+| `grenades.ts` | The four throwables, cook rules, arc solver, blast/blind/fire curves, HUD readout (5C) | Pure: no `three`, no DOM |
+| `smoke.ts` | `SmokeField`: pooled volumes, `blocks(from,to)`, `obscuration()`, `inside()`, lifetime and fade (5C) | Pure; the single source of smoke truth for AI, bullets and HUD |
+| `grenadeArc.ts` | Predicted arc line, landing ring and impact marker, rebuilt in place (5C) | Preallocated, no per-frame allocation |
+| `feedback.ts` | Kill-chain window and labels, near-miss radius and pan, plate-shard and flinch constants (5C) | Pure; shared by `Game` and the HUD |
 | `inventory.ts`, `contracts.ts`, `placement.ts`, `capabilities.ts` | Backpack rules, contract definitions, placement points, WebGL2 probe | Pure |
 | `controls.ts` | Pointer lock with drag-to-look fallback, key→action input state | |
 
@@ -95,7 +102,8 @@ context carrying simulation state: one `Game` instance per match, constructed on
 | `progression.ts` | XP curve, levels, ranks, career rollup, `careerAfterMatch` (used by both the client and `POST /api/matches`) |
 | `settings.ts` | `DEFAULT_SETTINGS`, `parseSettingsPatch` (strict), `applySettingsPatch`, `sanitizeSettings` (lenient) |
 | `keybinds.ts` | `KEY_ACTIONS` (20), `RESERVED_CODES`, `sanitizeKeybinds`, `findConflicts`, `describeKey`, `bindingHint` |
-| `accessibility.ts` | `HUD_PALETTES` (4), `CALLOUT_LABELS`, `CALLOUT_TTL`, `CALLOUT_LIMIT` |
+| `accessibility.ts` | `HUD_PALETTES` (4), `CALLOUT_LABELS`, `CALLOUT_TTL`, `CALLOUT_LIMIT`, `REDUCED_MOTION_SHAKE` |
+| `project.ts` | World → screen projection for DOM-space HUD elements: `projectPoint`, `stackOffset`, `normalise`, `distanceToRay`, `REFERENCE_METRES` | Pure; mirrors `Game.cameraFrame()` |
 | `loadouts.ts` | Default kits, per-class attachment rules, `parseLoadouts`, `sanitizeLoadouts` |
 | `netcode.ts` | `PeerWire`, `RoomState`, parsers/serialisers for every multiplayer payload |
 | `validation.ts` | `PayloadReader` (field-level issues, one `400`), patterns and limits |
@@ -111,6 +119,12 @@ settings and loadouts state, mounts the canvas, constructs `Game`, routes `GameE
 (`Esc` in every phase). The rest are presentational: `Lobby`, `OnlineLobby`, `Armory`,
 `CareerPanel`, `SettingsModal`, `Hud`, `EndScreen`, `DeathCard`, `InventoryOverlay`,
 `MapOverlay`, plus `ErrorBoundary` / `FatalScreen` around the canvas.
+
+Three presentational components are event-driven rather than fed by `Hud`: `DamageNumbers` (pooled
+world-space numbers, projected with `lib/project.ts`), `HitFeedback` (kill-chain banners and
+near-miss ticks) and `ThrowHud` (throwable selector, cook ring, smoke and flash overlays). They are
+mounted beside `Hud` in `GameApp`, consume the same `GameEvent` stream, and own no game state
+beyond the arrays `GameApp` prunes on a 250 ms timer.
 
 ---
 

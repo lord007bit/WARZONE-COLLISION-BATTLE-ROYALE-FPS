@@ -36,7 +36,16 @@ export const WEATHER_OPTIONS = ["dynamic", "random", "clear", "rain", "dusk", "f
 /** The options the settings modal offers, in display order. */
 export const WEATHER_CHOICES = ["dynamic", "clear", "rain", "dusk", "fog"] as const;
 
-type NumericKey = "sensitivity" | "fov" | "volumeMaster" | "volumeSfx" | "volumeMusic" | "volumeAmbience";
+type NumericKey =
+  | "sensitivity"
+  | "fov"
+  | "volumeMaster"
+  | "volumeSfx"
+  | "volumeMusic"
+  | "volumeAmbience"
+  | "cameraShake"
+  | "reticleScale"
+  | "recoilScale";
 
 /** One table drives both the lenient and the strict validator. */
 const NUMERIC_SPEC: readonly { key: NumericKey; min: number; max: number }[] = [
@@ -46,6 +55,11 @@ const NUMERIC_SPEC: readonly { key: NumericKey; min: number; max: number }[] = [
   { key: "volumeSfx", min: 0, max: 1 },
   { key: "volumeMusic", min: 0, max: 1 },
   { key: "volumeAmbience", min: 0, max: 1 },
+  // Phase 5A feel settings. Ranges are the documented ones, so `parseSettingsPatch`
+  // rejects 2.0 with a 400 instead of silently clamping it.
+  { key: "cameraShake", min: 0, max: 1.5 },
+  { key: "reticleScale", min: 0.6, max: 1.4 },
+  { key: "recoilScale", min: 0.5, max: 1.5 },
 ];
 
 const NUMERIC_KEYS = new Set<string>(NUMERIC_SPEC.map((s) => s.key));

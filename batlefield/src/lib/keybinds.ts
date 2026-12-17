@@ -43,6 +43,13 @@ export const KEY_ACTIONS = [
   "slot1",
   "slot2",
   "slot3",
+  // ---- Phase 5A ----
+  /** Play the weapon inspect animation. Never `I`: inventory owns that key. */
+  "inspect",
+  /** Hold to steady the aim while ADS. Shares `Shift` with sprint by design. */
+  "holdBreath",
+  /** Cycle the carried throwable (frag → smoke → flash → incendiary). */
+  "grenadeCycle",
 ] as const;
 
 export type KeyAction = (typeof KEY_ACTIONS)[number];
@@ -73,6 +80,9 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   slot1: "Digit1",
   slot2: "Digit2",
   slot3: "Digit3",
+  inspect: "KeyY",
+  holdBreath: "ShiftLeft",
+  grenadeCycle: "KeyV",
 };
 
 /** Human labels for the settings rows. */
@@ -97,14 +107,17 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   slot1: "WEAPON SLOT 1",
   slot2: "WEAPON SLOT 2",
   slot3: "SIDEARM SLOT",
+  inspect: "INSPECT WEAPON",
+  holdBreath: "HOLD BREATH",
+  grenadeCycle: "CYCLE THROWABLE",
 };
 
 /** Display grouping in the settings modal. */
 export const KEY_GROUPS: readonly { title: string; actions: readonly KeyAction[] }[] = [
   { title: "MOVEMENT", actions: ["forward", "back", "left", "right", "sprint", "crouch", "jump"] },
-  { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "interact", "use"] },
+  { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "grenadeCycle", "interact", "use", "holdBreath"] },
   { title: "GEAR", actions: ["armorPlate", "heal", "medkit", "slot1", "slot2", "slot3"] },
-  { title: "INTERFACE", actions: ["map", "inventory"] },
+  { title: "INTERFACE", actions: ["map", "inventory", "inspect"] },
 ];
 
 /** Codes the UI and the browser own; rebinding them would break the modal. */
@@ -138,6 +151,23 @@ export function describeKey(code: KeyCode): string {
   if (code === "ArrowLeft") return "←";
   if (code === "ArrowRight") return "→";
   return code.toUpperCase();
+}
+
+/**
+ * Actions that intentionally share a key.
+ *
+ * `holdBreath` lives on the same key as `sprint` because both are "hold shift":
+ * the engine picks from context (aiming vs moving) and the settings modal must
+ * not warn about a pair the game ships that way. `findConflicts` reports a
+ * shared code only when the actions on it do not belong to one group.
+ */
+export const SHARED_KEY_GROUPS: readonly (readonly KeyAction[])[] = [
+  ["sprint", "holdBreath"],
+];
+
+/** True when every action in `actions` belongs to one shared-bind group. */
+function isSharedGroup(actions: readonly KeyAction[]): boolean {
+  return SHARED_KEY_GROUPS.some((group) => actions.every((action) => group.includes(action)));
 }
 
 /**
@@ -207,7 +237,7 @@ export function findConflicts(binds: Keybinds): KeyConflict[] {
   }
   const conflicts: KeyConflict[] = [];
   for (const [code, actions] of byCode) {
-    if (actions.length > 1) conflicts.push({ code, actions });
+    if (actions.length > 1 && !isSharedGroup(actions)) conflicts.push({ code, actions });
   }
   return conflicts;
 }
