@@ -19,6 +19,7 @@ import {
 import { ParticleFX } from "./particles";
 import { LootManager, LootEntity } from "./loot";
 import { Bot, BotManager, BotSensors, BotHooks, TargetInfo, Difficulty, BOT_NAMES } from "./bots";
+import { disposeSoldierLibrary } from "./soldierRig";
 import { VehicleManager, Vehicle } from "./vehicles";
 import { Zone } from "./zone";
 import { Player, InputState, PlayerHooks } from "./player";
@@ -219,6 +220,7 @@ export class Game {
   private rng = mulberry32(Date.now() % 100000);
   private tmpV = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
+  private tmpV3 = new THREE.Vector3();
   // Camera-space temporaries: `renderCamera` used to build four `Vector3`s on
   // every frame, which was pure garbage per second (task 3.3).
   private readonly camA = new THREE.Vector3();
@@ -248,11 +250,14 @@ export class Game {
     this.fx = new ParticleFX(this.scene, settings.quality);
     this.loot = new LootManager(this.scene);
     this.bots = new BotManager(this.scene);
-    this.vehicles = new VehicleManager(this.scene);
+    this.vehicles = new VehicleManager(this.scene, this.world.materials);
     this.zone = new Zone(this.scene, this.rng);
     this.peerNet = new PeerRenderer(this.scene);
     this.player = new Player();
-    this.vm = new ViewModel(this.camera);
+    // Sharing the world's MaterialLibrary gives the view model real PBR maps
+    // (metal, polymer, wood, fabric) without a second upload: the materials it
+    // holds are clones, so camo tinting never touches the world's surfaces.
+    this.vm = new ViewModel(this.camera, this.world.materials);
     this.zone.wall.visible = false;
     this.bindSettings(settings);
     this.buildPlane();
@@ -292,7 +297,12 @@ export class Game {
     // Image-based lighting: the HDRI is decoded and pre-filtered once, then
     // reused for every weather change. Until it arrives the shader dome stays
     // visible, which is why the background swap is checked in the frame loop.
-    this.pipeline.setEnvironment(skyKindFor("clear"), 1, true);
+    this.pipeline.setEnvironment(
+      skyKindFor("clear"),
+      this.weatherNow.envIntensity,
+      true,
+      this.weatherNow.bgIntensity,
+    );
     this.pipeline.setExposure(this.weatherNow.exposure);
     this.attachInput();
     this.resize();
@@ -310,9 +320,12 @@ export class Game {
     this.controls.dispose();
     this.vm.dispose();
     this.peerNet.dispose();
+    this.bots.clear();
+    disposeSoldierLibrary();
     this.netEventSink = null;
     audio.stopAllLoops();
     audio.cancelPending();
+    this.fx.dispose();
     this.world.dispose();
     this.pipeline.dispose();
   }
@@ -767,10 +780,16 @@ export class Game {
     this.sky.setWeatherParams(params, WEATHERS[kind], this.renderer);
     // The environment map follows the dominant condition: clear daylight, the
     // overcast HDRI for fog/rain, the night sky at dusk.
+    // CALIBRATION (Phase 4B.0): the HDRI is bounce light, not a key light, so it
+    // follows the preset's `envIntensity` (0.28–0.40) instead of running at full
+    // strength; the background is dimmer still. The night preset gets a small
+    // extra lift because a moonless HDRI otherwise contributes nothing.
+    const skyKind = skyKindFor(kind);
     this.pipeline.setEnvironment(
-      skyKindFor(kind),
-      skyKindFor(kind) === "night" ? 0.75 : kind === "rain" ? 0.85 : 1,
+      skyKind,
+      params.envIntensity * (skyKind === "night" ? 1.1 : 1),
       true,
+      params.bgIntensity,
     );
     this.fx.setRain(params.rainLevel, this.settings.quality);
     this.world.windowMat.emissiveIntensity = params.windowGlow;
@@ -1023,6 +1042,8 @@ export class Game {
       audio.gunshot(def.cls, undefined, w.attachments.muzzle === "suppressor");
       const mp = this.vm.getMuzzleWorld(this.tmpV);
       this.fx.muzzle(mp, def.cls === "sniper" || def.cls === "shotgun", true);
+      // Brass out of the ejection port, to the shooter's right.
+      this.fx.casing(mp, this.tmpV3.set(1, 0, 0).applyQuaternion(this.camera.quaternion));
       this.vm.kick(def.recoilV * 0.06);
       this.camShake = Math.min(this.camShake + def.recoilV * 0.05, 0.4);
     },
@@ -1213,18 +1234,21 @@ export class Game {
 
     switch (hitKind) {
       case "world": {
-        const hard = wHit.aabb !== undefined;
-        this.fx.impact(hitPoint, hard);
+        // Surface-matched: structures kick concrete dust and take a hole, bare
+        // terrain sprays dirt. The decal faces the shooter because a ray test
+        // only knows the incoming direction.
+        const structural = wHit.aabb !== undefined;
+        this.fx.impactOn(hitPoint, structural ? "concrete" : "dirt", this.tmpV3.copy(dir).negate());
         break;
       }
       case "explosive": {
-        this.fx.impact(hitPoint, true);
+        this.fx.impactOn(hitPoint, "metal", this.tmpV3.copy(dir).negate());
         explosive!.hp -= dmg;
         if (explosive!.hp <= 0) this.detonateBarrel(explosive!, shooter);
         break;
       }
       case "vehicle": {
-        this.fx.impact(hitPoint, true);
+        this.fx.impactOn(hitPoint, "metal", this.tmpV3.copy(dir).negate());
         hitVehicle!.hp -= dmg;
         if (hitVehicle!.hp <= 0 && !hitVehicle!.dead) this.explodeVehicle(hitVehicle!, shooter);
         else if (hitVehicle!.hp < hitVehicle!.maxHp * 0.35) {
@@ -1234,7 +1258,9 @@ export class Game {
       }
       case "bot": {
         const b = hitBot!;
-        this.fx.blood(hitPoint);
+        // Plate hits spark blue/amber; soft hits spray blood mist.
+        if (b.armor > 0) this.fx.impactOn(hitPoint, "armor");
+        else this.fx.blood(hitPoint);
         const res = b.takeDamage(dmg);
         if (shooter.player) {
           this.stats.shotsHit += 1;
@@ -1454,8 +1480,9 @@ export class Game {
     b.downed = false;
     b.state = "dead";
     b.deathProcessed = true;
-    b.parts.group.rotation.x = -Math.PI / 2;
-    b.parts.group.position.y = 0.2;
+    // The rig collapses itself: `BotManager.update` keeps ticking the animation
+    // for corpses, so the elimination fall plays out over the next half second
+    // instead of snapping the body flat on the kill frame.
     b.parts.chute.visible = false;
     const killerName = killer.player ? this.callsign : killer.bot?.name ?? "ZONE";
     const weaponName = killer.player
@@ -2170,7 +2197,6 @@ export class Game {
         if (this.reviveT >= 3.5) {
           t.downed = false;
           t.hp = 60;
-          t.parts.group.rotation.x = 0;
           t.state = "follow";
           this.reviveTarget = null;
           this.reviveT = 0;

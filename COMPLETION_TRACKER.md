@@ -429,6 +429,83 @@ were deliberately not started.
   clamp, `Bot.eyePos` allocating per call, no CI workflow.
 
 ---
+## 0.6 Phase 4B — weapons, soldiers, vehicles, VFX and lighting calibration — COMPLETE (2026-12-17)
+
+Scope: fix the playtest complaint **"lighting is too harsh and over-brightened (washed out /
+blown highlights)"**, then replace every remaining blocky actor and prop the player looks at —
+hero weapons with hands, rigged soldiers, military vehicles and combat VFX.
+
+### Verification (every command below was executed)
+
+| Gate | Result |
+|---|---|
+| `npx tsc --noEmit` | **0 errors** |
+| `npx eslint .` | **0 errors, 0 warnings** |
+| `npm test` | **272/272 checks, 28 suites** (was 240/24; +32 from `weapons-viewmodel`, `soldier-rig`, `vehicles`, `vfx-pooling`) |
+| `npm run test:soak` | **10,920/10,920 checks, 5 lifecycles**, **2 scene objects after dispose** in every cycle, no NaN |
+| `npx next build` (`DATABASE_URL` unset) | **exit 0**, 7 routes, TypeScript clean |
+| `next dev -H 0.0.0.0 -p 3000` | `GET /` **200**, every dev chunk **200** |
+| Asset sweep | every file under `public/assets/` returns **200**; **0** 404s |
+
+### 4B.0 — the lighting fix (numbers, not adjectives)
+
+The wash-out had four causes stacked: exposure ≈1.0 on all four presets, a bloom threshold of
+0.86 (which picked up sunlit ground and concrete as if it were emissive), `AmbientLight(0.12)`
+added *on top of* the image-based lighting, and `scene.environmentIntensity` /
+`backgroundIntensity` left at their default of 1.0.
+
+| Preset | Exposure | Sun | Hemisphere | Environment / background | Bloom threshold / strength |
+|---|---|---|---|---|---|
+| clear | 1.00 → **0.86** | 2.6 → **2.05** | 0.85 → **0.32** | **0.40 / 0.55** (was 1.0/1.0) | 0.86 → **1.15** / 0.32 → **0.24** |
+| rain | 0.90 → **0.80** | 0.9 → **0.58** | 0.65 → **0.30** | **0.28 / 0.42** | same collapse |
+| dusk | 1.05 → **0.90** | 2.1 → **1.35** | 0.55 → **0.24** | **0.30 / 0.48** | same collapse |
+| fog | 0.95 → **0.84** | 0.8 → **0.62** | 0.80 → **0.40** | **0.34 / 0.50** | same collapse |
+
+`AmbientLight` was deleted outright, bloom radius went 0.72 → 0.62, and the Armory preview lost
+its own over-exposure (1.2 → 0.9, hemisphere 1.5 → 0.6). Surface albedo is now explicit per
+material (asphalt 0.30 … containers 0.85) with matte roughness clamped at 0.95, so no surface
+reflects more light than it should. Exactly one ACES tone-map and one sRGB encode remain, both in
+`OutputPass` — verified against three r182's `WebGLPrograms`, which only applies tone mapping to
+the default framebuffer.
+
+### 4B.1–4B.4 — what replaced the boxes
+
+* **Hero weapons** (`weaponModels.ts`, `firstPersonArms.ts`, `viewmodel.ts`) — all nine ids built
+  parametrically: chamfered receivers, ventilated/railed handguards, lathed barrels with the right
+  muzzle device, contoured grips, four stock types, curved/drum/box magazines, iron sights and
+  red-dot/holo/magnified optics with tinted glass. Parts merge per material (6 slots); a hero
+  weapon is 8–10 meshes and 616–1 368 triangles. Gloved hands with articulated fingers, sleeves and
+  a watch grip the weapon; the reload animation is three staged beats (mag out → mag in → bolt
+  rack) driving the magazine, the support hand and the charging handle.
+* **Soldiers** (`soldierRig.ts`, `bots.ts`, `peers.ts`) — one shared library (11 part geometries,
+  12 materials, per-class weapon geometries) renders 59 bots plus every peer: helmet with rails,
+  NVG mount and visor, balaclava, plate carrier with pouches and pads, backpack, articulated
+  arms/elbows/gloves, thighs/shins/boots, 3-D weapon. Procedural stride, crouch, aim, recoil,
+  freefall under canopy, bleed-out and elimination collapse; a two-mesh silhouette past 90 m.
+  `Bot.eyePos` no longer allocates (the Phase 3 carry-over).
+* **Vehicles** (`vehicles.ts`) — contoured 4×4 and roll-caged buggy: sloped hoods, bull bar, cargo
+  bed, tinted glass, seats/dash/steering wheel, spare wheel, jerry cans, emissive lights, four
+  independently spinning treaded wheels with rims. 15 meshes, ≈3 900 triangles each, and every
+  geometry/material is disposed on `clear()` (they used to leak per respawn).
+* **VFX** (`particles.ts`) — layered muzzle flash (core sprite + two crossed star quads) with the
+  light clamped to 80, one instanced mesh of 32 tumbling brass casings, surface-matched impacts
+  (metal sparks, concrete dust, dirt spray, blood mist, blue/amber armour sparks), a 48-instance
+  ring buffer of bullet holes, and explosions built from a flash, ember burst, dark core plume and
+  two delayed smoke pulses. All pooled; `dispose()` releases the lot.
+
+### Notes and deliberate choices
+
+* **Still no downloaded `.glb` hero assets.** `polyhaven`, `ambientcg` and `raw.githubusercontent`
+  remain unreachable (HTTP 000) and the reachable CC0 model sets are the stylised low-poly kits the
+  brief rules out, so every weapon, soldier and vehicle is sculpted procedural geometry (extruded
+  bevelled profiles, lathed barrels, merged PBR parts) with local metal/polymer/wood/camo surfaces.
+  No new binary assets were added, so `public/assets/CREDITS.md` is unchanged.
+* **Rendering is still verified by code, not by eye.** This sandbox has no GPU or browser, so the
+  lighting calibration is asserted by `lighting.test.ts` (bands, ordering, blended presets) rather
+  than by a screenshot; the live preview on `0.0.0.0:3000` is the hand-over for visual judgement.
+* **No CI workflow was added** (owner decision, unchanged).
+
+---
 
 ## 1. Build, tooling, repository
 

@@ -1,10 +1,37 @@
 // ============================================================
-// VIEWMODEL — first-person weapon models + procedural animation
+// VIEWMODEL — first-person weapon, hands and procedural animation
 // ============================================================
+//
+// The geometry itself now comes from `weaponModels.ts` (hero firearms) and
+// `firstPersonArms.ts` (gloved hands + sleeves); this class owns the *motion*:
+// sway, bob, sprint tilt, ADS alignment, recoil, equip raise and a three-stage
+// reload (magazine out → magazine in → bolt rack) that moves the magazine, the
+// charging handle and the support hand together.
+//
+// Ownership rules:
+//   - the six body materials are created once and reused, so equipping a weapon
+//     recompiles no shaders and allocates no textures. When a `MaterialLibrary`
+//     is supplied the materials are *clones* of the library's PBR surfaces: the
+//     maps are shared (one GPU upload) while the colour/metalness stay private to
+//     the view model, which is what lets camo tinting work without mutating the
+//     world's materials;
+//   - everything a weapon or a pair of arms allocates is disposed on swap, on
+//     `dispose()` and when the Armory preview unmounts.
+
 import * as THREE from "three";
-import { WeaponInstance, Rarity, RARITY_COLORS } from "./types";
+import { WeaponInstance, RARITY_COLORS } from "./types";
 import { WEAPONS, camoDef } from "./weaponsData";
 import { clamp, damp, lerp } from "./utils";
+import type { MaterialLibrary } from "./materials";
+import {
+  buildHeroWeapon,
+  type HeroWeapon,
+  type HeroWeaponOptions,
+  type OpticId,
+  type UnderId,
+  type WeaponMaterials,
+} from "./weaponModels";
+import { buildFirstPersonArms, type FirstPersonArms } from "./firstPersonArms";
 
 const HIP_POS = new THREE.Vector3(0.26, -0.235, -0.42);
 const ADS_POS = new THREE.Vector3(0, -0.0885, -0.34);
@@ -16,9 +43,11 @@ export class ViewModel {
   root = new THREE.Group();      // attached to camera
   gun = new THREE.Group();       // weapon mesh root
   muzzle = new THREE.Object3D();
-  magMesh: THREE.Mesh | null = null;
-  boltMesh: THREE.Mesh | null = null;
+  magMesh: THREE.Object3D | null = null;
+  boltMesh: THREE.Object3D | null = null;
   weapon: WeaponInstance | null = null;
+  /** Gloved hands, kept out of `gun` so the Armory preview shows the gun alone. */
+  arms: FirstPersonArms;
 
   // anim state
   recoil = 0;
@@ -32,33 +61,122 @@ export class ViewModel {
   reloadDur = 1;
   equipT = 1;
   kickPitch = 0;
-  private metal = new THREE.MeshStandardMaterial({ color: 0x2b2f33, metalness: 0.65, roughness: 0.42 });
-  private polymer = new THREE.MeshStandardMaterial({ color: 0x1a1c1f, metalness: 0.1, roughness: 0.85 });
-  private wood = new THREE.MeshStandardMaterial({ color: 0x6b4a2c, metalness: 0.05, roughness: 0.8 });
-  private accent = new THREE.MeshStandardMaterial({ color: 0x777777, metalness: 0.3, roughness: 0.5, emissive: 0x000000, emissiveIntensity: 0.6 });
 
-  constructor(camera: THREE.Camera) {
+  private readonly materials: WeaponMaterials;
+  private readonly metal: THREE.MeshStandardMaterial;
+  private readonly polymer: THREE.MeshStandardMaterial;
+  private readonly wood: THREE.MeshStandardMaterial;
+  private readonly accent: THREE.MeshStandardMaterial;
+  private readonly rubber: THREE.MeshStandardMaterial;
+  private readonly glass: THREE.MeshStandardMaterial;
+  private readonly sleeve: THREE.MeshStandardMaterial;
+  private readonly glove: THREE.MeshStandardMaterial;
+  private readonly watch: THREE.MeshStandardMaterial;
+  private readonly watchGlass: THREE.MeshStandardMaterial;
+
+  private hero: HeroWeapon | null = null;
+  private armsPistol: boolean | null = null;
+  /** Reused temporaries (the update path runs every frame). */
+  private readonly posScratch = new THREE.Vector3();
+
+  constructor(camera: THREE.Camera, library?: MaterialLibrary) {
     camera.add(this.root);
     this.root.position.copy(HIP_POS);
     this.root.add(this.gun);
-    this.gun.add(this.muzzle);
+    this.root.add(this.muzzle);
+
+    this.metal = ViewModel.weaponSurface(library, "metalDark", {
+      color: FACTORY_COLORS.metal,
+      metalness: 0.7,
+      roughness: 0.38,
+    });
+    this.polymer = ViewModel.weaponSurface(library, "metalPainted", {
+      color: FACTORY_COLORS.polymer,
+      metalness: 0.12,
+      roughness: 0.82,
+    });
+    this.wood = ViewModel.weaponSurface(library, "wood", {
+      color: FACTORY_COLORS.wood,
+      metalness: 0.05,
+      roughness: 0.78,
+    });
+    this.accent = ViewModel.weaponSurface(library, "steel", {
+      color: 0x777777,
+      metalness: 0.4,
+      roughness: 0.45,
+    });
+    this.accent.emissive = new THREE.Color(0x000000);
+    this.accent.emissiveIntensity = 0.6;
+    this.rubber = ViewModel.weaponSurface(library, "metalPainted", {
+      color: 0x101215,
+      metalness: 0.05,
+      roughness: 0.95,
+    });
+    this.glass = ViewModel.weaponSurface(library, "glass", {
+      color: 0x1b2630,
+      metalness: 0.6,
+      roughness: 0.08,
+    });
+    // Optic lenses must stay readable in the Armory preview (which has no
+    // environment map), so the glass is only lightly transparent.
+    this.glass.transparent = true;
+    this.glass.opacity = 0.55;
+    this.sleeve = ViewModel.weaponSurface(library, "camo", {
+      color: 0x5c6047,
+      metalness: 0.0,
+      roughness: 0.95,
+    });
+    this.glove = ViewModel.weaponSurface(library, "camo", {
+      color: 0x22252a,
+      metalness: 0.05,
+      roughness: 0.9,
+    });
+    this.watch = ViewModel.weaponSurface(library, "metalDark", {
+      color: 0x3a3f44,
+      metalness: 0.8,
+      roughness: 0.35,
+    });
+    this.watchGlass = ViewModel.weaponSurface(library, "glass", {
+      color: 0x0d1318,
+      metalness: 0.4,
+      roughness: 0.05,
+    });
+
+    this.materials = {
+      metal: this.metal,
+      polymer: this.polymer,
+      wood: this.wood,
+      accent: this.accent,
+      rubber: this.rubber,
+      glass: this.glass,
+    };
+
+    this.arms = buildFirstPersonArms(
+      { sleeve: this.sleeve, glove: this.glove, watch: this.watch, watchGlass: this.watchGlass },
+      false,
+    );
+    this.root.add(this.arms.group);
   }
 
-  private box(mat: THREE.Material, w: number, h: number, d: number, x: number, y: number, z: number): THREE.Mesh {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-    m.position.set(x, y, z);
-    m.castShadow = false;
-    this.gun.add(m);
-    return m;
-  }
-  private cylZ(mat: THREE.Material, r: number, len: number, x: number, y: number, z: number, rSeg = 10): THREE.Mesh {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, rSeg), mat);
-    m.rotation.x = Math.PI / 2;
-    m.position.set(x, y, z);
-    this.gun.add(m);
-    return m;
+  /**
+   * A weapon surface: a private clone of a library material (shared maps) or a
+   * plain material when the world has no asset library (tests, head-less).
+   */
+  private static weaponSurface(
+    library: MaterialLibrary | undefined,
+    surface: Parameters<MaterialLibrary["get"]>[0],
+    fallback: { color: number; metalness: number; roughness: number },
+  ): THREE.MeshStandardMaterial {
+    if (library === undefined) return new THREE.MeshStandardMaterial(fallback);
+    const cloned = library.get(surface).clone();
+    cloned.color.setHex(fallback.color);
+    cloned.metalness = fallback.metalness;
+    cloned.roughness = fallback.roughness;
+    cloned.name = `viewmodel:${surface}`;
+    return cloned;
   }
 
+  /** Sets the weapon, rebuilding the hero model and (if needed) the hands. */
   setWeapon(w: WeaponInstance | null) {
     this.weapon = w;
     this.clearGun();
@@ -69,189 +187,108 @@ export class ViewModel {
     const def = WEAPONS[w.defId];
     this.accent.color.set(RARITY_COLORS[w.rarity]);
     this.accent.emissive.set(RARITY_COLORS[w.rarity]);
-    this.accent.emissiveIntensity = 0.25;
+    this.accent.emissiveIntensity = 0.22;
     this.applyCamo(w);
 
-    const M = this.metal, P = this.polymer, W = this.wood, A = this.accent;
-    switch (def.cls) {
-      case "pistol": {
-        this.box(P, 0.045, 0.13, 0.05, 0, -0.055, 0.06);            // grip
-        this.box(M, 0.05, 0.055, 0.24, 0, 0.045, -0.03);            // slide
-        this.box(P, 0.046, 0.04, 0.16, 0, 0.005, -0.01);            // frame
-        this.cylZ(M, 0.012, 0.05, 0, 0.045, -0.16);                 // barrel
-        this.box(M, 0.012, 0.025, 0.015, 0, 0.085, -0.135);         // front sight
-        this.box(A, 0.052, 0.012, 0.06, 0, 0.078, 0.02);            // accent slide plate
-        this.muzzle.position.set(0, 0.045, -0.2);
-        break;
-      }
-      case "smg": {
-        this.box(P, 0.05, 0.06, 0.34, 0, 0.02, -0.06);              // receiver
-        this.box(M, 0.045, 0.045, 0.22, 0, 0.035, -0.32);           // handguard
-        this.cylZ(M, 0.014, 0.12, 0, 0.035, -0.46);                 // barrel
-        this.box(P, 0.04, 0.12, 0.05, 0, -0.06, 0.05);              // grip
-        this.magMesh = this.box(M, 0.035, 0.16, 0.05, 0, -0.1, -0.08);
-        this.box(P, 0.04, 0.05, 0.14, 0, 0.01, 0.14);               // stock
-        this.box(M, 0.014, 0.03, 0.02, 0, 0.075, -0.4);             // sight front
-        this.box(A, 0.052, 0.01, 0.1, 0, 0.055, -0.05);             // accent top rail
-        this.muzzle.position.set(0, 0.035, -0.53);
-        break;
-      }
-      case "ar": {
-        const isAK = w.defId === "ak";
-        const isProto = w.defId === "acrx";
-        const furn = isAK ? W : P;
-        this.box(P, 0.052, 0.07, 0.34, 0, 0.015, -0.02);            // receiver
-        this.box(furn, 0.05, 0.055, 0.26, 0, 0.03, -0.3);           // handguard
-        this.cylZ(M, 0.013, 0.24, 0, 0.035, -0.55);                 // barrel
-        this.box(M, 0.016, 0.05, 0.03, 0, 0.02, -0.62);             // muzzle brake
-        this.box(P, 0.042, 0.115, 0.05, 0, -0.065, 0.06);           // grip
-        this.magMesh = this.box(M, 0.04, 0.15, 0.07, 0, -0.105, -0.09);
-        if (isAK) this.magMesh.rotation.x = 0.25;
-        this.box(furn, 0.045, 0.075, 0.18, 0, -0.005, 0.19);        // stock
-        this.box(M, 0.012, 0.032, 0.018, 0, 0.078, -0.42);          // front post
-        this.box(M, 0.03, 0.035, 0.02, 0, 0.072, 0.06);             // rear sight
-        if (isProto) {
-          this.box(A, 0.054, 0.014, 0.3, 0, 0.062, -0.15);          // proto top rail glowing
-          this.box(A, 0.056, 0.02, 0.06, 0, 0.03, -0.44);
-        } else {
-          this.box(A, 0.054, 0.01, 0.12, 0, 0.055, -0.1);
-        }
-        this.boltMesh = this.box(M, 0.02, 0.02, 0.05, 0.035, 0.03, -0.05);
-        this.muzzle.position.set(0, 0.035, -0.68);
-        break;
-      }
-      case "shotgun": {
-        this.box(M, 0.05, 0.06, 0.3, 0, 0.01, -0.02);
-        this.cylZ(M, 0.02, 0.5, 0, 0.03, -0.4);                     // barrel
-        this.cylZ(M, 0.018, 0.42, 0, -0.015, -0.35);                // tube mag
-        this.box(W, 0.045, 0.05, 0.16, 0, -0.02, -0.32);            // pump
-        this.box(W, 0.05, 0.1, 0.14, 0, -0.045, 0.16);              // stock
-        this.box(M, 0.012, 0.025, 0.015, 0, 0.075, -0.62);
-        this.box(A, 0.052, 0.012, 0.08, 0, 0.045, -0.05);
-        this.muzzle.position.set(0, 0.03, -0.66);
-        break;
-      }
-      case "dmr": {
-        this.box(W, 0.05, 0.065, 0.42, 0, 0.0, -0.05);
-        this.cylZ(M, 0.014, 0.5, 0, 0.03, -0.5);
-        this.box(P, 0.042, 0.11, 0.05, 0, -0.06, 0.06);
-        this.magMesh = this.box(M, 0.04, 0.13, 0.06, 0, -0.09, -0.08);
-        this.box(W, 0.045, 0.08, 0.16, 0, -0.01, 0.2);
-        this.box(M, 0.012, 0.03, 0.018, 0, 0.078, -0.68);
-        this.box(A, 0.052, 0.01, 0.1, 0, 0.045, -0.12);
-        this.muzzle.position.set(0, 0.03, -0.76);
-        break;
-      }
-      case "sniper": {
-        this.box(P, 0.052, 0.07, 0.4, 0, 0.0, -0.02);
-        this.cylZ(M, 0.016, 0.62, 0, 0.03, -0.55);
-        this.box(M, 0.02, 0.045, 0.05, 0, 0.03, -0.85);             // muzzle brake
-        this.box(P, 0.045, 0.12, 0.05, 0, -0.065, 0.06);
-        this.magMesh = this.box(M, 0.04, 0.1, 0.06, 0, -0.08, -0.06);
-        this.box(P, 0.05, 0.085, 0.2, 0, -0.015, 0.22);             // stock w/ cheekrest
-        this.cylZ(M, 0.028, 0.22, 0, 0.085, -0.05, 12);             // scope tube
-        this.box(M, 0.02, 0.03, 0.02, 0, 0.055, -0.14);
-        this.box(M, 0.02, 0.03, 0.02, 0, 0.055, 0.04);
-        this.box(A, 0.054, 0.012, 0.12, 0, 0.048, -0.3);
-        this.boltMesh = this.box(M, 0.05, 0.018, 0.018, 0.04, 0.02, 0.0);
-        this.muzzle.position.set(0, 0.03, -0.88);
-        break;
-      }
-      case "lmg": {
-        this.box(M, 0.06, 0.085, 0.4, 0, 0.0, -0.02);
-        this.cylZ(M, 0.018, 0.4, 0, 0.035, -0.48);
-        this.box(P, 0.05, 0.06, 0.2, 0, 0.02, -0.32);
-        this.box(P, 0.045, 0.115, 0.05, 0, -0.065, 0.07);
-        this.magMesh = this.box(A, 0.07, 0.11, 0.12, 0, -0.095, -0.06); // ammo box
-        this.box(P, 0.05, 0.08, 0.16, 0, -0.02, 0.2);
-        this.box(M, 0.014, 0.03, 0.02, 0, 0.082, -0.6);
-        this.muzzle.position.set(0, 0.035, -0.7);
-        break;
-      }
+    const att = w.attachments;
+    const options: HeroWeaponOptions = {};
+    const optic = att.optic;
+    if (optic === "reflex" || optic === "holo2x" || optic === "scope4x") {
+      options.optic = optic satisfies OpticId;
+    }
+    if (att.muzzle === "suppressor") options.suppressor = true;
+    const under = att.under;
+    if (under === "grip" || under === "laser") options.under = under satisfies UnderId;
+
+    const hero = buildHeroWeapon(w.defId, def.cls, this.materials, options);
+    this.hero = hero;
+    this.gun.add(hero.group);
+    this.muzzle = hero.muzzle;
+    this.magMesh = hero.mag;
+    this.boltMesh = hero.bolt;
+    hero.group.add(this.muzzle);
+
+    // Hands: a pistol grip is held differently from a rifle handguard, so the
+    // pair is rebuilt (and disposed) only when that class changes.
+    const pistol = def.cls === "pistol";
+    if (this.armsPistol !== pistol) {
+      this.root.remove(this.arms.group);
+      for (const geo of this.arms.geometries) geo.dispose();
+      this.arms = buildFirstPersonArms(
+        { sleeve: this.sleeve, glove: this.glove, watch: this.watch, watchGlass: this.watchGlass },
+        pistol,
+      );
+      this.root.add(this.arms.group);
+      this.armsPistol = pistol;
     }
 
-    // ---- attachments ----
-    const att = w.attachments;
-    if (att.muzzle === "suppressor") {
-      this.cylZ(this.polymer, 0.024, 0.16, 0, this.muzzle.position.y, this.muzzle.position.z - 0.1);
-      this.muzzle.position.z -= 0.18;
-    }
-    if (att.optic === "reflex") {
-      this.box(this.polymer, 0.035, 0.03, 0.05, 0, 0.075, -0.02);
-      const glass = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.026, 0.026),
-        new THREE.MeshBasicMaterial({ color: 0x7dff9a, transparent: true, opacity: 0.35, side: THREE.DoubleSide })
-      );
-      glass.position.set(0, 0.095, -0.02);
-      this.gun.add(glass);
-    } else if (att.optic === "holo2x" || att.optic === "scope4x") {
-      const len = att.optic === "scope4x" ? 0.14 : 0.09;
-      this.cylZ(this.polymer, 0.022, len, 0, 0.085, -0.03, 12);
-      this.box(this.metal, 0.02, 0.025, 0.02, 0, 0.06, -0.03);
-    }
-    if (att.under === "grip") {
-      this.box(this.polymer, 0.03, 0.07, 0.035, 0, -0.045, -0.28);
-    } else if (att.under === "laser") {
-      this.box(this.accent, 0.025, 0.025, 0.04, 0, -0.035, -0.3);
-    }
     this.equipT = 0;
+    this.reloadT = -1;
   }
 
   /**
    * Removes the current weapon's meshes, releasing their geometries.
    *
-   * The four body materials are owned by this instance and reused by every
-   * weapon, so they survive a swap; anything created per weapon (scope glass)
-   * is disposed here instead of being leaked on every equip.
+   * The ten materials are owned by this instance and reused by every weapon, so
+   * they survive a swap; the merged weapon/optic/magazine geometries do not and
+   * are disposed here instead of being leaked on every equip.
    */
   private clearGun(): void {
-    const shared = new Set<THREE.Material>([this.metal, this.polymer, this.wood, this.accent]);
-    for (let i = this.gun.children.length - 1; i >= 0; i--) {
+    if (this.hero !== null) {
+      for (const geo of this.hero.geometries) geo.dispose();
+      this.hero.group.removeFromParent();
+      this.hero.group.clear();
+      this.hero = null;
+    }
+    // Anything else parented to `gun` (a stray muzzle anchor) is detached too.
+    for (let i = this.gun.children.length - 1; i >= 0; i -= 1) {
       const child = this.gun.children[i];
       if (child === this.muzzle) continue;
-      child.traverse((node) => {
-        const mesh = node as THREE.Mesh;
-        if (mesh.geometry) mesh.geometry.dispose();
-        const material = mesh.material;
-        if (Array.isArray(material)) {
-          for (const m of material) if (!shared.has(m)) m.dispose();
-        } else if (material && !shared.has(material)) {
-          material.dispose();
-        }
-      });
       this.gun.remove(child);
     }
+    this.magMesh = null;
+    this.boltMesh = null;
   }
 
   /** Releases every GPU resource this view model owns. */
   dispose(): void {
     this.clearGun();
-    this.gun.remove(this.muzzle);
+    // The muzzle anchor is re-parented into the hero group on every equip, so it
+    // leaves with that group; the gun group itself still has to be detached.
+    this.muzzle.removeFromParent();
+    this.gun.removeFromParent();
+    for (const geo of this.arms.geometries) geo.dispose();
+    this.arms.group.clear();
+    this.root.remove(this.arms.group);
     this.root.removeFromParent();
-    this.metal.dispose();
-    this.polymer.dispose();
-    this.wood.dispose();
-    this.accent.dispose();
+    for (const material of [
+      this.metal, this.polymer, this.wood, this.accent, this.rubber, this.glass,
+      this.sleeve, this.glove, this.watch, this.watchGlass,
+    ]) {
+      material.dispose();
+    }
     this.weapon = null;
+    this.armsPistol = null;
   }
 
   /**
    * Tints the view-model's shared materials with the weapon's finish.
    *
-   * The three body materials are reused across every weapon (one material set,
-   * one shader compile), so the camo is applied to colours rather than swapped
-   * for new materials — equipping a weapon stays allocation-free.
+   * The body materials are reused across every weapon (one material set, one
+   * shader compile), so a camo is applied to colours rather than swapped for new
+   * materials — equipping a weapon stays allocation-free.
    */
   private applyCamo(w: WeaponInstance): void {
     const camo = w.camo ? camoDef(w.camo) : null;
     if (!camo) {
       this.metal.color.setHex(FACTORY_COLORS.metal);
-      this.metal.metalness = 0.65;
-      this.metal.roughness = 0.42;
+      this.metal.metalness = 0.7;
+      this.metal.roughness = 0.38;
       this.polymer.color.setHex(FACTORY_COLORS.polymer);
-      this.polymer.metalness = 0.1;
-      this.polymer.roughness = 0.85;
+      this.polymer.metalness = 0.12;
+      this.polymer.roughness = 0.82;
       this.wood.color.setHex(FACTORY_COLORS.wood);
+      this.wood.roughness = 0.78;
       return;
     }
     this.metal.color.set(camo.primary);
@@ -261,11 +298,17 @@ export class ViewModel {
     this.polymer.metalness = camo.metallic * 0.4;
     this.polymer.roughness = Math.min(1, camo.roughness + 0.2);
     this.wood.color.set(camo.secondary);
+    this.wood.roughness = Math.min(1, camo.roughness + 0.1);
     // The trim is the camo's own highlight colour, so a finished weapon reads as
     // one object instead of a rarity glow stuck to a painted body.
     this.accent.color.set(camo.accent);
     this.accent.emissive.set(camo.accent);
-    this.accent.emissiveIntensity = 0.18;
+    this.accent.emissiveIntensity = 0.16;
+  }
+
+  /** Overall model length in metres (0 when no weapon is equipped). */
+  get weaponLength(): number {
+    return this.hero?.length ?? 0;
   }
 
   getMuzzleWorld(out: THREE.Vector3): THREE.Vector3 {
@@ -292,7 +335,7 @@ export class ViewModel {
       lookDY: number;
       reloading: boolean;
       sprinting: boolean;
-    }
+    },
   ) {
     const targetAds = opts.ads ? 1 : 0;
     this.ads = damp(this.ads, targetAds, 14, dt);
@@ -311,37 +354,35 @@ export class ViewModel {
     this.equipT = Math.min(1, this.equipT + dt * 2.4);
 
     // base position lerp hip<->ads
-    const pos = new THREE.Vector3().lerpVectors(HIP_POS, ADS_POS, this.ads);
+    const pos = this.posScratch.lerpVectors(HIP_POS, ADS_POS, this.ads);
     // sprint tilt
     const sprintK = opts.sprinting && this.ads < 0.3 ? 1 : 0;
     let rotX = this.swayY + this.recoilRot * 0.8;
-    let rotY = this.swayX;
+    const rotY = this.swayX;
     let rotZ = 0;
     pos.x += Math.cos(this.bobPhase) * 0.011 * this.bobAmp + this.swayX * 0.4;
     pos.y += Math.abs(Math.sin(this.bobPhase)) * 0.013 * this.bobAmp + this.swayY * 0.3;
     pos.z += this.recoil * 0.16;
     if (sprintK) {
       rotX += 0.35;
-      rotY += 0.5;
       pos.y -= 0.03;
     }
-    // reload animation
+
+    this.animateArms(dt);
+
+    // reload animation: magazine out → magazine in → bolt rack
     if (this.reloadT >= 0) {
       this.reloadT += dt / this.reloadDur;
       const t = this.reloadT;
       if (t >= 1) {
         this.reloadT = -1;
-        if (this.magMesh) this.magMesh.position.y = this.magMesh.userData.baseY ?? this.magMesh.position.y;
+        this.resetMag();
       } else {
-        const down = Math.sin(Math.min(t * 1.35, 1) * Math.PI);
-        rotX += down * 0.5;
-        rotZ += down * 0.35;
-        pos.y -= down * 0.06;
-        if (this.magMesh) {
-          if (this.magMesh.userData.baseY === undefined) this.magMesh.userData.baseY = this.magMesh.position.y;
-          const phase = t < 0.45 ? t / 0.45 : t < 0.6 ? 1 : 1 - (t - 0.6) / 0.35;
-          this.magMesh.position.y = this.magMesh.userData.baseY - phase * 0.09;
-        }
+        const down = Math.sin(Math.min(t, 1) * Math.PI);
+        rotX += down * 0.42;
+        rotZ += down * 0.3;
+        pos.y -= down * 0.055;
+        this.animateReload(t);
       }
     }
     // equip
@@ -350,6 +391,90 @@ export class ViewModel {
     rotX += eq * 0.9;
 
     this.root.position.copy(pos);
-    this.root.rotation.set(rotX, rotY, rotZ);
+    this.root.rotation.set(rotX, this.swayX, rotZ);
+  }
+
+  /** Restores the magazine to its seated position. */
+  private resetMag(): void {
+    const mag = this.magMesh;
+    if (mag === null) return;
+    const base = mag.userData as { baseY?: number; baseZ?: number };
+    if (base.baseY !== undefined) mag.position.y = base.baseY;
+    if (base.baseZ !== undefined) mag.position.z = base.baseZ;
+    mag.rotation.z = 0;
+  }
+
+  /**
+   * Three-stage reload.
+   *
+   * 0.00–0.34 the magazine drops out of the magwell and the support hand follows
+   * it down; 0.34–0.62 a fresh magazine is pushed home; 0.62–1.00 the trigger
+   * hand pulls the charging handle back and releases it. Every stage is driven
+   * by the same normalised clock, so a faster weapon reload simply plays the
+   * same motion quicker.
+   */
+  private animateReload(t: number): void {
+    const mag = this.magMesh;
+    if (mag !== null) {
+      const base = mag.userData as { baseY?: number; baseZ?: number };
+      if (base.baseY === undefined) base.baseY = mag.position.y;
+      if (base.baseZ === undefined) base.baseZ = mag.position.z;
+      const baseY = base.baseY ?? mag.position.y;
+      const baseZ = base.baseZ ?? mag.position.z;
+      if (t < 0.34) {
+        const k = t / 0.34;
+        mag.position.y = baseY - k * 0.22;
+        mag.position.z = baseZ + k * 0.04;
+        mag.rotation.z = k * 0.4;
+      } else if (t < 0.62) {
+        const k = (t - 0.34) / 0.28;
+        mag.position.y = baseY - (1 - k) * 0.22;
+        mag.position.z = baseZ + (1 - k) * 0.04;
+        mag.rotation.z = (1 - k) * 0.4;
+      } else {
+        mag.position.y = baseY;
+        mag.position.z = baseZ;
+        mag.rotation.z = 0;
+      }
+    }
+    // Charging handle: back at 0.66, released by 0.86.
+    const bolt = this.boltMesh;
+    if (bolt !== null) {
+      const k = t < 0.62 ? 0 : t < 0.7 ? (t - 0.62) / 0.08 : t < 0.86 ? 1 : Math.max(0, 1 - (t - 0.86) / 0.14);
+      bolt.position.z = k * 0.045;
+      bolt.position.x = k * 0.012;
+    }
+  }
+
+  /**
+   * Hands: the support hand drops onto the magazine during the reload and the
+   * trigger hand keeps its grip. Between reloads both arms breathe with the sway
+   * that the gun already has, which is enough because they are parented to it.
+   */
+  private animateArms(dt: number): void {
+    const { handL, handR, restL, restR } = this.arms;
+    const t = this.reloadT;
+    let targetX = restL.x;
+    let targetY = restL.y;
+    let targetZ = restL.z;
+    let targetRx = restL.rx;
+    if (t >= 0 && t < 0.7) {
+      // Move the hand to the magwell, then back up under the handguard.
+      const k = t < 0.34 ? t / 0.34 : t < 0.62 ? 1 - (t - 0.34) / 0.28 : 0;
+      targetX = lerp(restL.x, -0.004, k);
+      targetY = lerp(restL.y, -0.16, k);
+      targetZ = lerp(restL.z, 0.0, k);
+      targetRx = lerp(restL.rx, 0.75, k);
+    }
+    handL.position.x = damp(handL.position.x, targetX, 18, dt);
+    handL.position.y = damp(handL.position.y, targetY, 18, dt);
+    handL.position.z = damp(handL.position.z, targetZ, 18, dt);
+    handL.rotation.x = damp(handL.rotation.x, targetRx, 18, dt);
+
+    // Trigger hand: small reactive pull when the bolt is racked.
+    const rack = t > 0.62 && t < 0.9 ? Math.sin(((t - 0.62) / 0.28) * Math.PI) : 0;
+    handR.position.x = damp(handR.position.x, restR.x + rack * 0.03, 16, dt);
+    handR.position.y = damp(handR.position.y, restR.y + rack * 0.02, 16, dt);
+    handR.rotation.x = damp(handR.rotation.x, restR.rx - rack * 0.2, 16, dt);
   }
 }

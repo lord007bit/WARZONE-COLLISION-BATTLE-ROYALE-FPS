@@ -155,6 +155,7 @@ test("surface specs are complete and sane", () => {
     const spec = surfaceSpec(name);
     assert.ok(spec.tile > 0, `${name} needs a tile size`);
     assert.ok(spec.roughness >= 0 && spec.roughness <= 1, `${name} roughness out of range`);
+    assert.ok(spec.albedo === undefined || (spec.albedo > 0.2 && spec.albedo <= 1), `${name} albedo out of range`);
     assert.ok(spec.metalness >= 0 && spec.metalness <= 1, `${name} metalness out of range`);
     if (spec.maps !== null) assert.ok(TEXTURE_NAMES.includes(spec.maps), `${name} maps to ${spec.maps}`);
     assert.ok(spec.envMapIntensity === undefined || spec.envMapIntensity > 0);
@@ -179,7 +180,7 @@ test("materials are cached, tinted and disposed exactly once", () => {
   const concrete = library.get("concrete");
   assert.equal(library.get("concrete"), concrete, "same surface must be the same instance");
   assert.ok(concrete instanceof THREE.MeshStandardMaterial);
-  assert.equal(concrete.roughness, 0.92);
+  assert.equal(concrete.roughness, 0.93);
   assert.equal(concrete.map, null, "no GPU map in head-less Node");
 
   const big = library.get("concrete", 3);
@@ -190,7 +191,14 @@ test("materials are cached, tinted and disposed exactly once", () => {
   const green = library.get("containerGreen");
   assert.notEqual(red, green);
   assert.notEqual(red.color.getHex(), green.color.getHex());
-  assert.equal(red.color.getHex(), 0x9c4b3d);
+  // The albedo calibration multiplies the tint (Phase 4B.0), so the stored
+  // colour is the tint scaled into the physical reflectance band.
+  // Three keeps colours in linear space, so the expected value is the tint
+  // converted and then scaled — exactly what `MaterialLibrary.get` does.
+  const albedo = surfaceSpec("containerRed").albedo ?? 1;
+  const expected = new THREE.Color().setHex(0x9c4b3d).multiplyScalar(albedo);
+  assert.ok(Math.abs(red.color.r - expected.r) < 1e-6, `container red r=${red.color.r}`);
+  assert.ok(Math.abs(red.color.b - expected.b) < 1e-6, `container red b=${red.color.b}`);
 
   const emissive = library.get("lampGlass");
   assert.ok(emissive.emissiveIntensity > 1);

@@ -86,6 +86,23 @@ Line counts measured with `wc -l`; reachability measured with an import-graph sc
 | `zone.ts` | 139 | 7-phase safe zone: wait/shrink timers, radius interpolation, gas DPS, wall mesh | executed: ends r=2 m @374 s |
 | `utils.ts` | 184 | Math/RNG (`mulberry32`), vectors helpers, `raySphere`, `rayAABB`, `dist2d`, `weightedPick`, `fmtTime`, `uuid` | linear scans (no spatial hash) |
 
+The line counts and gaps above are the audit snapshot of baseline `d4925fe`. Phases 0–3 and 4A–4B
+have changed several of them; the authoritative descriptions live in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and the phase sections of
+[`COMPLETION_TRACKER.md`](COMPLETION_TRACKER.md).
+
+### Modules added by Phases 4A and 4B (not in the audit snapshot)
+
+| Path | Role |
+|---|---|
+| `src/game/assets.ts`, `materials.ts` | Texture/HDRI/model cache and the 22-surface PBR material library (45 maps + 3 HDRIs, self-hosted) |
+| `src/game/terrain.ts`, `water.ts`, `foliage.ts` | Five-layer splat terrain, Fresnel sea with foam mask, instanced conifers/rocks/grass |
+| `src/game/pipeline.ts` | Renderer, single PMREM environment, quality-gated bloom/vignette composer, ACES `OutputPass`, calibrated exposure |
+| `src/game/props.ts`, `structures.ts` | Cover props and POI architecture (towers, hangars, warehouses, lighthouse, window bays) |
+| `src/game/weaponModels.ts`, `firstPersonArms.ts` | Parametric hero firearms for all nine ids and the gloved first-person arms |
+| `src/game/soldierRig.ts` | Shared-geometry articulated soldier rig used by bots and peers |
+| `scripts/tests/suites/{lighting,world-visual,structures,weapons-viewmodel,soldier-rig,vehicles,vfx-pooling}.test.ts` | New head-less suites (28 suites / 272 checks total) |
+
 ---
 
 ## 5. v2 engine (`src/engine`, unreachable, 331 errors)

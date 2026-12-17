@@ -48,14 +48,29 @@ export interface PostBudget {
   vignetteStrength: number;
 }
 
+/**
+ * Bloom calibration (Phase 4B.0).
+ *
+ * The threshold is the whole point: at `1.0` the pass also picks up sunlit
+ * sand, concrete and the sky, which is what turned the picture into a glowing
+ * haze. At `1.15` only true HDR emissives — muzzle flashes (26), street lamps
+ * (2.2 emissive), bunker lights, explosions (up to 90) and the sun disc — cross
+ * it, so the ground never blooms. Strength stays under 0.30 to keep the effect
+ * a highlight, not a filter.
+ */
+export const BLOOM_THRESHOLD = 1.15;
+export const BLOOM_RADIUS = 0.62;
+export const BLOOM_MIN_STRENGTH = 0.18;
+export const BLOOM_MAX_STRENGTH = 0.30;
+
 export function postBudget(quality: QualitySetting): PostBudget {
   switch (quality) {
     case "low":
       return { composer: false, bloom: false, vignette: false, bloomStrength: 0, vignetteStrength: 0 };
     case "medium":
-      return { composer: true, bloom: false, vignette: true, bloomStrength: 0, vignetteStrength: 0.26 };
+      return { composer: true, bloom: false, vignette: true, bloomStrength: 0, vignetteStrength: 0.24 };
     default:
-      return { composer: true, bloom: true, vignette: true, bloomStrength: 0.32, vignetteStrength: 0.32 };
+      return { composer: true, bloom: true, vignette: true, bloomStrength: 0.24, vignetteStrength: 0.30 };
   }
 }
 
@@ -121,7 +136,8 @@ export class RenderPipeline {
   private height = 1;
   private pixelRatio = 1;
   private disposed = false;
-  private environmentIntensity = 1;
+  private environmentIntensity = 0.4;
+  private backgroundIntensity = 0.55;
   private backgroundVisible = true;
 
   constructor(options: PipelineOptions) {
@@ -171,8 +187,8 @@ export class RenderPipeline {
       const bloom = new UnrealBloomPass(
         new THREE.Vector2(this.width, this.height),
         budget.bloomStrength,
-        0.72,
-        0.86,
+        BLOOM_RADIUS,
+        BLOOM_THRESHOLD,
       );
       composer.addPass(bloom);
       this.bloomPass = bloom;
@@ -222,8 +238,9 @@ export class RenderPipeline {
    * once, pre-filtered once (PMREM) and cached per kind; a swap is a pointer
    * assignment, never a reload.
    */
-  setEnvironment(kind: SkyKind, intensity = 1, background = true): void {
+  setEnvironment(kind: SkyKind, intensity = 0.4, background = true, bgIntensity = 0.55): void {
     this.environmentIntensity = intensity;
+    this.backgroundIntensity = bgIntensity;
     this.backgroundVisible = background;
     const cached = this.environments.get(kind);
     if (cached !== undefined) {
@@ -253,13 +270,16 @@ export class RenderPipeline {
     this.scene.environmentIntensity = this.environmentIntensity;
     const source = this.backgroundSources.get(kind) ?? null;
     this.scene.background = this.backgroundVisible ? source : null;
-    this.scene.backgroundIntensity = this.environmentIntensity;
+    // The sky itself is dimmer than the bounce: a full-intensity daytime HDRI
+    // as a background is several stops hotter than any surface in the frame.
+    this.scene.backgroundIntensity = this.backgroundIntensity;
     this.scene.backgroundBlurriness = 0.16;
   }
 
   /** Re-applies the current environment after a weather/exposure change. */
-  refreshEnvironment(intensity: number, background: boolean): void {
+  refreshEnvironment(intensity: number, background: boolean, bgIntensity = 0.55): void {
     this.environmentIntensity = intensity;
+    this.backgroundIntensity = bgIntensity;
     this.backgroundVisible = background;
     const kind = this.environmentKind;
     if (kind === null) return;

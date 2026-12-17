@@ -41,37 +41,53 @@ export interface WeatherPreset {
   hemiIntensity: number;
   rain: boolean;
   cloud: number;        // 0..1
+  /**
+   * Post-exposure applied to the whole frame (`renderer.toneMappingExposure`).
+   *
+   * Phase 4B calibrated this band against the tonemapped output: below ~0.7 the
+   * scene turns muddy, above ~0.95 sunlit concrete and sand clip to white. Every
+   * preset therefore lives in 0.78–0.90 and the calibration suite enforces the
+   * 0.72–0.92 window.
+   */
   exposure: number;
+  /** `scene.environmentIntensity`: how much HDRI bounce light reaches surfaces. */
+  envIntensity: number;
+  /** `scene.backgroundIntensity`: the sky itself, kept dimmer than the bounce. */
+  bgIntensity: number;
 }
 
 export const WEATHERS: Record<WeatherKind, WeatherPreset> = {
+  // Calibration (Phase 4B.0): a single key light plus a *small* HDRI bounce and a
+  // dim ambient. Before this pass the rig summed three full-strength sources
+  // (sun 2.6 + hemi 0.85 + a full-intensity HDRI) under exposure 1.0, which is
+  // what pushed sunlit concrete, sand and the sky into clipped white.
   clear: {
     kind: "clear", name: "CLEAR SKIES",
-    sunElev: 52, sunAzim: 35, sunColor: 0xfff2d8, sunIntensity: 2.6,
-    skyTop: 0x2e6fb8, skyHorizon: 0xbfd9e8, fogColor: 0xc3d8e2, fogDensity: 0.00085,
-    hemiSky: 0x9fc4e8, hemiGround: 0x54604a, hemiIntensity: 0.85,
-    rain: false, cloud: 0.25, exposure: 1.0,
+    sunElev: 52, sunAzim: 35, sunColor: 0xfff4e2, sunIntensity: 2.05,
+    skyTop: 0x2a63a8, skyHorizon: 0xa8c4d6, fogColor: 0xaec4d2, fogDensity: 0.00095,
+    hemiSky: 0x8fb2d8, hemiGround: 0x424c3a, hemiIntensity: 0.32,
+    rain: false, cloud: 0.25, exposure: 0.86, envIntensity: 0.40, bgIntensity: 0.55,
   },
   rain: {
     kind: "rain", name: "STORM FRONT",
-    sunElev: 38, sunAzim: 60, sunColor: 0xcfd8dd, sunIntensity: 0.9,
-    skyTop: 0x3a4550, skyHorizon: 0x77828a, fogColor: 0x6d7982, fogDensity: 0.0022,
-    hemiSky: 0x7d8894, hemiGround: 0x3c4438, hemiIntensity: 0.65,
-    rain: true, cloud: 1.0, exposure: 0.9,
+    sunElev: 38, sunAzim: 60, sunColor: 0xc3ccd2, sunIntensity: 0.58,
+    skyTop: 0x323c46, skyHorizon: 0x67717a, fogColor: 0x5e6a73, fogDensity: 0.0024,
+    hemiSky: 0x6b7681, hemiGround: 0x2f362d, hemiIntensity: 0.30,
+    rain: true, cloud: 1.0, exposure: 0.80, envIntensity: 0.28, bgIntensity: 0.42,
   },
   dusk: {
     kind: "dusk", name: "GOLDEN HOUR",
-    sunElev: 9, sunAzim: 268, sunColor: 0xff9c4a, sunIntensity: 2.1,
-    skyTop: 0x2c3a6e, skyHorizon: 0xff9e5e, fogColor: 0xc98d6a, fogDensity: 0.0013,
-    hemiSky: 0x6a5f9e, hemiGround: 0x4a3c30, hemiIntensity: 0.55,
-    rain: false, cloud: 0.35, exposure: 1.05,
+    sunElev: 9, sunAzim: 268, sunColor: 0xff8f45, sunIntensity: 1.35,
+    skyTop: 0x1f2b55, skyHorizon: 0xe07a45, fogColor: 0xa9714f, fogDensity: 0.0014,
+    hemiSky: 0x4d4576, hemiGround: 0x3a2f26, hemiIntensity: 0.24,
+    rain: false, cloud: 0.35, exposure: 0.90, envIntensity: 0.30, bgIntensity: 0.48,
   },
   fog: {
     kind: "fog", name: "DENSE FOG",
-    sunElev: 30, sunAzim: 120, sunColor: 0xd8ddd8, sunIntensity: 0.8,
-    skyTop: 0x8d969c, skyHorizon: 0xb8bebd, fogColor: 0xaeb6b4, fogDensity: 0.005,
-    hemiSky: 0xa8b0b2, hemiGround: 0x555c50, hemiIntensity: 0.8,
-    rain: false, cloud: 0.9, exposure: 0.95,
+    sunElev: 30, sunAzim: 120, sunColor: 0xc9cfca, sunIntensity: 0.62,
+    skyTop: 0x7c848a, skyHorizon: 0xa2a8a7, fogColor: 0x9aa2a0, fogDensity: 0.0052,
+    hemiSky: 0x939b9d, hemiGround: 0x444a40, hemiIntensity: 0.40,
+    rain: false, cloud: 0.9, exposure: 0.84, envIntensity: 0.34, bgIntensity: 0.50,
   },
 };
 
@@ -271,6 +287,10 @@ export interface WeatherParams {
   hemiIntensity: number;
   cloud: number;
   exposure: number;
+  /** HDRI bounce strength for this condition (see `WeatherPreset`). */
+  envIntensity: number;
+  /** Sky-background strength for this condition. */
+  bgIntensity: number;
   /** 0..1 rain particle + audio intensity. */
   rainLevel: number;
   /** Emissive intensity for building windows. */
@@ -296,6 +316,8 @@ export function weatherParams(kind: WeatherKind): WeatherParams {
     hemiIntensity: p.hemiIntensity,
     cloud: p.cloud,
     exposure: p.exposure,
+    envIntensity: p.envIntensity,
+    bgIntensity: p.bgIntensity,
     rainLevel: p.rain ? 1 : 0,
     windowGlow: kind === "dusk" ? 1.4 : kind === "rain" || kind === "fog" ? 0.5 : 0.05,
     lampGlow: kind === "dusk" ? 2.2 : 0.15,
@@ -343,6 +365,8 @@ export function blendWeather(a: WeatherParams, b: WeatherParams, t: number): Wea
     hemiIntensity: Math.max(0, mixNum(a.hemiIntensity, b.hemiIntensity, k)),
     cloud: clamp(mixNum(a.cloud, b.cloud, k), 0, 1),
     exposure: Math.max(0.1, mixNum(a.exposure, b.exposure, k)),
+    envIntensity: Math.max(0, mixNum(a.envIntensity, b.envIntensity, k)),
+    bgIntensity: Math.max(0, mixNum(a.bgIntensity, b.bgIntensity, k)),
     rainLevel: clamp(mixNum(a.rainLevel, b.rainLevel, k), 0, 1),
     windowGlow: Math.max(0, mixNum(a.windowGlow, b.windowGlow, k)),
     lampGlow: Math.max(0, mixNum(a.lampGlow, b.lampGlow, k)),

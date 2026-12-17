@@ -8,6 +8,7 @@ import { WEAPONS } from "./weaponsData";
 import { clamp, damp, angleDamp, pick, mulberry32 } from "./utils";
 import { LootEntity } from "./loot";
 import { SpatialHash } from "./spatial";
+import { SoldierRig, soldierLibrary, uniformIndex, idleAnimation, type SoldierAnimation } from "./soldierRig";
 
 /**
  * The slice of the world the AI needs.
@@ -88,81 +89,22 @@ let botIdCounter = 1;
 
 const camoColors = [0x4a5340, 0x5b5a48, 0x3e4438, 0x55504a, 0x46503e, 0x6b6250];
 
+/**
+ * The visual half of a bot: the rig, the canopy and the team accent, all of
+ * which live in `soldierRig.ts`. Geometry and materials are shared process-wide,
+ * so spawning 59 soldiers adds meshes but no new GPU buffers.
+ */
 export interface SoldierParts {
   group: THREE.Group;
-  body: THREE.Mesh;
-  head: THREE.Mesh;
-  legL: THREE.Mesh;
-  legR: THREE.Mesh;
-  gun: THREE.Mesh;
+  rig: SoldierRig;
   chute: THREE.Mesh;
-  armband: THREE.Mesh;
 }
 
 export function makeSoldier(friendly: boolean, rng: () => number): SoldierParts {
-  const group = new THREE.Group();
-  const camo = new THREE.MeshStandardMaterial({ color: pick(rng, camoColors), roughness: 0.95 });
-  const dark = new THREE.MeshStandardMaterial({ color: 0x22252a, roughness: 0.8 });
-  const skin = new THREE.MeshStandardMaterial({ color: 0x8a6f56, roughness: 0.9 });
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.58, 0.26), camo);
-  body.position.y = 1.05;
-  body.castShadow = true;
-  group.add(body);
-  // vest
-  const vest = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.4, 0.3), dark);
-  vest.position.y = 1.05;
-  group.add(vest);
-  // backpack
-  const pack = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.42, 0.16), camo);
-  pack.position.set(0, 1.08, 0.22);
-  group.add(pack);
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.24, 0.24), skin);
-  head.position.y = 1.5;
-  group.add(head);
-  const helmet = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.14, 0.28), dark);
-  helmet.position.y = 1.58;
-  group.add(helmet);
-  const legL = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.75, 0.2), dark);
-  legL.geometry.translate(0, -0.375, 0);
-  legL.position.set(-0.13, 0.76, 0);
-  group.add(legL);
-  const legR = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.75, 0.2), dark);
-  legR.geometry.translate(0, -0.375, 0);
-  legR.position.set(0.13, 0.76, 0);
-  group.add(legR);
-  // arms holding gun
-  const armMat = camo;
-  const armL = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.4, 0.11), armMat);
-  armL.position.set(-0.28, 1.12, -0.14);
-  armL.rotation.x = -1.1;
-  group.add(armL);
-  const armR = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.4, 0.11), armMat);
-  armR.position.set(0.28, 1.12, -0.12);
-  armR.rotation.x = -1.2;
-  group.add(armR);
-  const gun = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.12, 0.72), dark);
-  gun.position.set(0.1, 1.14, -0.42);
-  group.add(gun);
-  // team armband
-  const armband = new THREE.Mesh(
-    new THREE.BoxGeometry(0.13, 0.1, 0.13),
-    new THREE.MeshStandardMaterial({
-      color: friendly ? 0x35e05a : 0xd8d8d8,
-      emissive: friendly ? 0x1cff55 : 0x000000,
-      emissiveIntensity: friendly ? 0.9 : 0,
-    })
-  );
-  armband.position.set(0.32, 1.25, 0);
-  group.add(armband);
-  // parachute canopy
-  const chute = new THREE.Mesh(
-    new THREE.ConeGeometry(1.9, 1.6, 8, 1, true),
-    new THREE.MeshStandardMaterial({ color: friendly ? 0x2f8a44 : 0xb04030, side: THREE.DoubleSide, roughness: 0.9 })
-  );
-  chute.position.y = 4.2;
-  chute.visible = false;
-  group.add(chute);
-  return { group, body, head, legL, legR, gun, chute, armband };
+  const rig = new SoldierRig(soldierLibrary(), { uniform: uniformIndex(rng), friendly });
+  const group = rig.group;
+  rig.setWeaponClass("ar");
+  return { group, rig, chute: rig.chute };
 }
 
 export class Bot {
@@ -247,11 +189,23 @@ export class Bot {
     this.magAmmo = this.weapon.magAmmo;
     this.armor = difficulty * 25;
     this.parts = makeSoldier(friendly, rng);
+    this.parts.rig.setWeaponClass(WEAPONS[this.weapon.defId].cls);
   }
 
   get skill() { return SKILL[this.difficulty]; }
   get def() { return WEAPONS[this.weapon.defId]; }
-  get eyePos(): THREE.Vector3 { return new THREE.Vector3(this.pos.x, this.pos.y + 1.55, this.pos.z); }
+  /**
+   * Eye position, reused between calls.
+   *
+   * This used to allocate a `Vector3` on every access, and the AI reads it per
+   * bot per frame (target acquisition, line of sight, squad revive checks) — with
+   * 59 bots that was thousands of short-lived vectors per second feeding the GC.
+   * Callers read it immediately and never retain it.
+   */
+  private readonly eyeScratch = new THREE.Vector3();
+  get eyePos(): THREE.Vector3 { return this.eyeScratch.set(this.pos.x, this.pos.y + 1.55, this.pos.z); }
+  /** Animation state, written in place every tick. */
+  private readonly anim: SoldierAnimation = idleAnimation();
 
   takeDamage(dmg: number): { died: boolean; armorBroke: boolean } {
     if (!this.alive || this.downed) {
@@ -289,8 +243,7 @@ export class Bot {
     // ---------- downed ----------
     if (this.downed) {
       this.bleedout -= dt;
-      this.parts.group.rotation.x = -Math.PI / 2.2;
-      this.parts.group.position.y = 0.4;
+      this.parts.rig.update(dt, this.soldierAnimation(0));
       if (this.bleedout <= 0 || this.hp <= 0) {
         this.alive = false;
         this.state = "dead";
@@ -430,7 +383,7 @@ export class Bot {
               b.downed = false;
               b.hp = 60;
               b.bleedout = 0;
-              b.parts.group.rotation.x = 0;
+              b.parts.rig.update(0.016, b.soldierAnimation(0));
               b.state = "rotate";
               this.reviveTarget = null;
               this.reviveT = 0;
@@ -481,7 +434,7 @@ export class Bot {
         this.pos.x = clamp(this.pos.x, -600, 600);
         this.pos.z = clamp(this.pos.z, -600, 600);
         if (this.state !== "engage") this.targetYaw = Math.atan2(mx, mz) + Math.PI;
-        this.walkPhase += dt * moveSpeed * 1.7;
+        // stride is driven inside the rig from `speed`
         if (Math.random() < dt * moveSpeed * 0.4) hooks.footstep(this.pos);
       }
       this.pos.y = world.groundHeight(this.pos.x, this.pos.z, this.pos.y + 0.7, 0.7);
@@ -673,16 +626,35 @@ export class Bot {
     }
   }
 
+  /**
+   * Builds this bot's animation state from AI state.
+   *
+   * Kept as a method (rather than inline in `syncMesh`) because dead and downed
+   * bots still need it: the collapse and the bleed-out pose are animation, and
+   * the manager ticks them after the AI update has returned.
+   */
+  soldierAnimation(speed: number): SoldierAnimation {
+    const a = this.anim;
+    a.speed = speed;
+    a.grounded = true;
+    a.crouch = this.state === "loot" && speed < 0.2 ? 0.7 : this.state === "heal" ? 0.85 : 0;
+    a.aim = this.target !== null ? 1 : 0;
+    // `fireT` is the time left before the next shot at this weapon's rpm, so a
+    // value shorter than one cycle means a round just left the barrel.
+    a.firing = this.fireT > 0 && this.fireT <= 60 / this.def.rpm * 1.2 ? 1 : 0;
+    a.airborne = this.state === "drop";
+    a.downed = this.downed;
+    a.dead = !this.alive;
+    return a;
+  }
+
+  /** Advances the rig and copies the AI position onto the scene graph. */
   private syncMesh(dt: number, speed: number) {
     const g = this.parts.group;
     g.position.copy(this.pos);
     this.yaw = angleDamp(this.yaw, this.targetYaw, 10, dt);
     g.rotation.y = this.yaw;
-    // walk swing
-    const amp = speed > 0.1 ? clamp(speed / 5, 0.2, 1) * 0.5 : 0;
-    const sw = Math.sin(this.walkPhase) * amp;
-    this.parts.legL.rotation.x = sw;
-    this.parts.legR.rotation.x = -sw;
+    this.parts.rig.update(dt, this.soldierAnimation(speed));
   }
 }
 
@@ -708,7 +680,10 @@ export class BotManager {
   }
 
   clear() {
-    for (const b of this.bots) this.scene.remove(b.parts.group);
+    for (const b of this.bots) {
+      b.parts.rig.dispose();
+      this.scene.remove(b.parts.group);
+    }
     this.bots = [];
     this.index.clear();
     this.rosters.clear();
@@ -774,10 +749,16 @@ export class BotManager {
     this.ticksThisFrame = 0;
     this.decimatedThisFrame = 0;
     for (const b of this.bots) {
-      if (!b.alive) continue;
       const d2 = b.pos.distanceToSquared(camPos);
-      // LOD: hide distant
+      // LOD: hide distant, and swap the articulated rig for its two-mesh
+      // silhouette past the range where a limb is even a few pixels tall.
       b.parts.group.visible = d2 < 360 * 360;
+      b.parts.rig.setDetailed(d2 < 90 * 90);
+      if (!b.alive) {
+        // Corpses still collapse: the death animation runs without the AI.
+        b.parts.rig.update(dt, b.soldierAnimation(0));
+        continue;
+      }
 
       const dist = Math.sqrt(d2);
       const engaged = b.state === "engage" || b.target !== null;
