@@ -18,7 +18,15 @@ import type { SettingsData } from "../game/types";
 import { DEFAULT_SETTINGS } from "../game/types";
 
 export const QUALITY_OPTIONS = ["low", "medium", "high"] as const;
-export const WEATHER_OPTIONS = ["random", "clear", "rain", "dusk", "fog"] as const;
+/**
+ * Every value `settings.weather` may carry. `dynamic` is the Phase 2B setting;
+ * `random` is kept so a profile saved by an older build still validates and
+ * still behaves like `dynamic`.
+ */
+export const WEATHER_OPTIONS = ["dynamic", "random", "clear", "rain", "dusk", "fog"] as const;
+
+/** The options the settings modal offers, in display order. */
+export const WEATHER_CHOICES = ["dynamic", "clear", "rain", "dusk", "fog"] as const;
 
 type NumericKey = "sensitivity" | "fov" | "volumeMaster" | "volumeSfx" | "volumeMusic";
 

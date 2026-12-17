@@ -18,6 +18,8 @@ import {
   UIEvent,
 } from "@/game/types";
 import { uuid } from "@/game/utils";
+import { MultiplayerClient } from "@/game/multiplayer";
+import type { RoomWire } from "@/lib/netcode";
 import {
   rollUpCareer,
   sanitizeCareer,
@@ -63,12 +65,25 @@ export type ProfileState = CareerProfile & {
   xpForLevel: number;
 };
 
+/**
+ * One row of the stored match history.
+ *
+ * The shape is a superset of what the lobby's compact list needs, because the
+ * BARRACKS screen renders the full row (placement of N, damage, headshots,
+ * duration, result). It is structurally identical to `MatchHistoryWire`, so the
+ * API rows flow straight into state with no translation.
+ */
 export interface HistoryItem {
   id: string;
   mode: string;
   placement: number;
+  totalTeams: number;
   kills: number;
+  damage: number;
+  headshots: number;
+  durationSec: number;
   won: boolean;
+  died: boolean;
   createdAt: string;
 }
 
@@ -141,8 +156,13 @@ function historyItem(mode: string, outcome: MatchOutcome): HistoryItem {
     id: uuid(),
     mode,
     placement: outcome.placement,
+    totalTeams: outcome.totalTeams,
     kills: outcome.kills,
+    damage: outcome.damage,
+    headshots: outcome.headshots,
+    durationSec: outcome.durationSec,
     won: outcome.won,
+    died: outcome.died,
     createdAt: new Date().toISOString(),
   };
 }
@@ -201,6 +221,12 @@ function GameShell() {
   const [profile, setProfile] = useState<ProfileState | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [lastMode, setLastMode] = useState<SquadMode>("solo");
+  /**
+   * Polling multiplayer client. One instance for the whole shell: the ONLINE
+   * tab drives it in the lobby, the in-match sync loop reads the engine through
+   * `netState()`, and `dispose()` on unmount aborts everything in flight.
+   */
+  const [net] = useState(() => new MultiplayerClient());
 
   useEffect(() => {
     profileRef.current = profile;
@@ -697,6 +723,49 @@ function GameShell() {
     return () => window.removeEventListener("keydown", onKey);
   }, [deathInfo, inventoryOpen, mapOpen, phase, settingsOpen]);
 
+  // ---------------------------------------------------------------- online session
+  /** Feeds the poller's peer snapshots and ping into the engine. */
+  useEffect(() => {
+    net.setHandlers({
+      onPeers: (peers, pingMs) => {
+        const game = gameRef.current;
+        if (!game) return;
+        game.setOnlineSession(profileRef.current?.id ?? null, peers);
+        game.setNetPing(pingMs);
+      },
+      onEvents: (events) => gameRef.current?.applyPeerEvents(events),
+    });
+    return () => net.setHandlers({});
+  }, [net]);
+
+  /** The identity a room is joined under follows the local profile. */
+  useEffect(() => {
+    if (!profile) return;
+    net.setIdentity({ id: profile.id, callsign: profile.callsign, level: profile.level });
+  }, [net, profile]);
+
+  /** Stops traffic as soon as the result screen owns the session. */
+  useEffect(() => {
+    if (phase !== "victory" && phase !== "defeat") return;
+    net.stopSync();
+    gameRef.current?.setNetEventSink(null);
+  }, [net, phase]);
+
+  useEffect(() => () => {
+    net.dispose();
+  }, [net]);
+
+  /** Leaves the room and detaches it from the engine (also used on abandon). */
+  const endOnlineSession = useCallback(() => {
+    net.stopSync();
+    void net.leave();
+    const game = gameRef.current;
+    if (game) {
+      game.setNetEventSink(null);
+      game.setOnlineSession(null, []);
+    }
+  }, [net]);
+
   const deploy = useCallback((mode: SquadMode) => {
     audio.ensure();
     audio.uiClick();
@@ -713,12 +782,42 @@ function GameShell() {
     });
   }, []);
 
+  /**
+   * Deploys into an online room.
+   *
+   * The room seed is handed to the engine so every client builds the same bots
+   * and the same weather, and `humans` leaves the squad slots those players will
+   * occupy empty of AI. The poller then starts publishing the local state and
+   * consuming peer snapshots/events.
+   */
+  const deployOnline = useCallback((room: RoomWire) => {
+    const game = gameRef.current;
+    if (!game) return;
+    audio.ensure();
+    setLastMode(room.mode);
+    setEndStats(null);
+    setKillfeed([]);
+    setDeathInfo(null);
+    game.startMatch(room.mode, {
+      loadout: activeLoadout(loadoutsRef.current),
+      level: profileRef.current?.level ?? 1,
+      xp: profileRef.current?.xp ?? 0,
+      seed: room.seed,
+      humans: Math.max(1, room.players.length),
+    });
+    const selfId = profileRef.current?.id ?? null;
+    game.setNetEventSink((type, data) => net.queueEvent(type, data));
+    game.setOnlineSession(selfId, room.players.filter((p) => p.id !== selfId));
+    net.beginSync(() => gameRef.current?.netState() ?? null);
+  }, [net]);
+
   const backToLobby = useCallback(() => {
     audio.uiClick();
     setDeathInfo(null);
     setInventoryOpen(false);
+    endOnlineSession();
     gameRef.current?.quitToMenu();
-  }, []);
+  }, [endOnlineSession]);
 
   /** Leaves the K.I.A. card: spectate the squad, or show the results. */
   const dismissDeath = useCallback(() => {
@@ -753,6 +852,8 @@ function GameShell() {
           onSaveCallsign={saveCallsign}
           loadouts={loadouts}
           onChangeLoadouts={updateLoadouts}
+          net={net}
+          onDeployOnline={deployOnline}
         />
       )}
 
@@ -812,7 +913,12 @@ function GameShell() {
 
       {/* END SCREENS */}
       {(phase === "victory" || phase === "defeat") && endStats && (
-        <EndScreen stats={endStats} profile={profile} onLobby={backToLobby} onAgain={() => deploy(lastMode)} />
+        <EndScreen
+          stats={endStats}
+          profile={profile}
+          onLobby={backToLobby}
+          onAgain={() => { endOnlineSession(); deploy(lastMode); }}
+        />
       )}
 
       {/* SETTINGS */}

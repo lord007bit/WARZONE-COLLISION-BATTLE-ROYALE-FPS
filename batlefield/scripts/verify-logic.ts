@@ -17,6 +17,9 @@
 //   inventory  → task 2.1  (attach/detach/move/drop invariants)
 //   death      → task 2.5  (recap merging, elimination distance)
 //   levelup    → task 2.6  (the end screen's level crossing is real)
+//   ranks      → task 2.4  (rank ladder + leaderboard row formatting)
+//   weather    → task 2.7  (deterministic schedule, blend bounds, locked preset)
+//   netcode    → task 2.3  (peer interpolation, event cursor, room maths)
 
 import assert from "node:assert/strict";
 
@@ -89,6 +92,45 @@ import {
   recordRecap,
   type DamageRecap,
 } from "../src/game/deathRecap";
+import { RANKS, rankInfo, rankTitle } from "../src/lib/progression";
+import {
+  formatLeaderboardRow,
+  leaderboardHeadline,
+  leaderboardState,
+  type LeaderboardEntry,
+} from "../src/lib/leaderboard";
+import {
+  WEATHER_SEQUENCE,
+  WEATHER_TRANSITION_SEC,
+  blendWeather,
+  buildWeatherTimeline,
+  isDynamicWeather,
+  mixHex,
+  normalizeWeatherSetting,
+  weatherAt,
+  weatherParams,
+  weatherParamsAt,
+} from "../src/game/weather";
+import {
+  MATCH_COMBATANTS,
+  botBackfill,
+  callsignTag,
+  dedupeEvents,
+  humanCount,
+  interpolatePosition,
+  isRoomCode,
+  lerpYaw,
+  normalizeRoomCode,
+  parseRoom,
+  parseRoomList,
+  parseSync,
+  peerAlpha,
+  peerTeleported,
+  roomReadiness,
+  sanitizeLocalState,
+  type NetEventWire,
+  type RoomWire,
+} from "../src/lib/netcode";
 
 let passed = 0;
 const failures: string[] = [];
@@ -896,6 +938,314 @@ test("the active kit is always indexable", () => {
   assert.equal(activeLoadout(state).id, state.loadouts[3].id);
   const broken: Loadouts = { loadouts: [], activeIndex: 0 };
   assert.ok(activeLoadout(broken));
+});
+
+/* ---------------------------------------------------------------- task 2.4 */
+
+section("ranks + leaderboard formatting (task 2.4)");
+
+test("rank titles are monotonic and cover the whole level range", () => {
+  assert.equal(rankTitle(1), "RECRUIT");
+  assert.equal(rankTitle(2), "RECRUIT");
+  assert.equal(rankTitle(3), "PRIVATE");
+  assert.equal(rankTitle(10), "CORPORAL");
+  assert.equal(rankTitle(19), "STAFF SERGEANT");
+  assert.equal(rankTitle(50), "COLONEL");
+  assert.equal(rankTitle(100), "LEGEND");
+  // Every level maps to a title, and rank never decreases as level rises.
+  let previous = 0;
+  for (let level = 1; level <= 100; level++) {
+    const info = rankInfo(level);
+    assert.ok(info.title.length > 0, `level ${level} has a title`);
+    const index = RANKS.findIndex((r) => r.title === info.title);
+    assert.ok(index >= previous, `rank cannot go backwards at level ${level}`);
+    previous = index;
+  }
+  // Out-of-range input is clamped, never undefined.
+  assert.equal(rankTitle(0), rankTitle(1));
+  assert.equal(rankTitle(Number.NaN), rankTitle(1));
+  assert.equal(rankTitle(1000), "LEGEND");
+});
+
+test("rank progress names the next rung and stops at the top", () => {
+  const low = rankInfo(4);
+  assert.equal(low.title, "PRIVATE");
+  assert.equal(low.nextTitle, "SPECIALIST");
+  assert.equal(low.nextLevel, 6);
+  assert.equal(low.levelsToNext, 2);
+  const top = rankInfo(100);
+  assert.equal(top.nextTitle, null);
+  assert.equal(top.levelsToNext, 0);
+});
+
+test("leaderboard rows format finite labels and flag the viewer", () => {
+  const entry: LeaderboardEntry = {
+    rank: 3, id: "op-1", callsign: "NIGHTOWL", level: 12, xp: 1450,
+    wins: 4, kills: 31, deaths: 9, kd: 3.44, matchesPlayed: 12, bestPlacement: 1,
+  };
+  const row = formatLeaderboardRow(entry, "op-1");
+  assert.equal(row.rankLabel, "#3");
+  assert.equal(row.levelLabel, "LVL 12");
+  assert.equal(row.xpLabel, "1450 XP");
+  assert.equal(row.winsLabel, "4W");
+  assert.equal(row.kdLabel, "3.44");
+  assert.equal(row.isViewer, true);
+  assert.equal(formatLeaderboardRow(entry, "someone-else").isViewer, false);
+
+  // Corrupt rows still render: no NaN, no undefined, no empty callsign.
+  const junk = formatLeaderboardRow({
+    rank: Number.NaN, id: "", callsign: "", level: Number.NaN, xp: Number.NaN,
+    wins: Number.NaN, kills: Number.NaN, deaths: Number.NaN, kd: Number.NaN,
+    matchesPlayed: 0, bestPlacement: null,
+  }, null);
+  assert.equal(junk.callsign, "OPERATOR");
+  assert.equal(junk.rankLabel, "#1");
+  assert.equal(junk.kdLabel, "0.00");
+  assert.ok(!Number.isNaN(Number.parseFloat(junk.xpLabel)));
+});
+
+test("the leaderboard panel tells the truth about its state", () => {
+  assert.equal(leaderboardState(null), "offline");
+  assert.equal(leaderboardState({ entries: [], offline: true, generatedAt: "" }), "offline");
+  assert.equal(leaderboardState({ entries: [], offline: false, generatedAt: "" }), "empty");
+  const live = {
+    entries: [{
+      rank: 1, id: "me", callsign: "ME", level: 3, xp: 900, wins: 2, kills: 9,
+      deaths: 3, kd: 3, matchesPlayed: 4, bestPlacement: 1,
+    }],
+    offline: false,
+    generatedAt: "",
+  };
+  assert.equal(leaderboardState(live), "live");
+  assert.match(leaderboardHeadline(live, "me"), /RANK #1/);
+  assert.match(leaderboardHeadline({ entries: [], offline: true, generatedAt: "" }, null), /OFFLINE/);
+});
+
+/* ---------------------------------------------------------------- task 2.7 */
+
+section("dynamic weather (task 2.7)");
+
+test("the scheduler is deterministic for a seed and varies between seeds", () => {
+  const a = buildWeatherTimeline("dynamic", 4242);
+  const b = buildWeatherTimeline("dynamic", 4242);
+  assert.deepEqual(a, b, "same seed → same schedule");
+  assert.equal(a.segments.length, WEATHER_SEQUENCE.length);
+  assert.ok(a.cycleSec > 0);
+  // Same sequence order — only the rotation and the lengths may differ.
+  const order = a.segments.map((s) => s.kind).join(">");
+  const kinds = new Set(a.segments.map((s) => s.kind));
+  assert.equal(kinds.size, WEATHER_SEQUENCE.length, "every condition appears once per cycle");
+  assert.ok(order.length > 0);
+  const other = buildWeatherTimeline("dynamic", 999);
+  assert.notEqual(JSON.stringify(a.segments), JSON.stringify(other.segments), "different seed → different schedule");
+  // Segments are contiguous and forward-only.
+  for (let i = 1; i < a.segments.length; i++) {
+    assert.equal(a.segments[i].start, a.segments[i - 1].end);
+    assert.ok(a.segments[i].end > a.segments[i].start);
+  }
+});
+
+test("a locked preset never blends or drifts", () => {
+  for (const kind of ["clear", "rain", "dusk", "fog"] as const) {
+    const timeline = buildWeatherTimeline(kind, 77);
+    assert.equal(timeline.dynamic, false);
+    for (const t of [0, 30, 300, 1200]) {
+      const sample = weatherAt(timeline, t);
+      assert.equal(sample.from, kind);
+      assert.equal(sample.to, kind);
+      assert.equal(sample.kind, kind);
+      assert.equal(sample.mix, 0);
+      assert.equal(sample.transitioning, false);
+    }
+  }
+  // Legacy `random` (the pre-2B value) behaves as dynamic, and nothing else.
+  assert.equal(isDynamicWeather("random"), true);
+  assert.equal(isDynamicWeather("dynamic"), true);
+  assert.equal(isDynamicWeather("rain"), false);
+  assert.equal(normalizeWeatherSetting("nonsense"), "dynamic");
+  assert.equal(normalizeWeatherSetting(null), "dynamic");
+  assert.equal(normalizeWeatherSetting("fog"), "fog");
+});
+
+test("blend factors stay inside 0..1 and every output is finite", () => {
+  const timeline = buildWeatherTimeline("dynamic", 2026);
+  for (let t = 0; t <= 1400; t += 7) {
+    const sample = weatherAt(timeline, t);
+    assert.ok(sample.mix >= 0 && sample.mix <= 1, `mix bounded at t=${t}`);
+    const { params } = weatherParamsAt(timeline, t);
+    for (const [key, value] of Object.entries(params)) {
+      assert.ok(Number.isFinite(value), `${key} finite at t=${t}`);
+    }
+    assert.ok(params.rainLevel >= 0 && params.rainLevel <= 1);
+    assert.ok(params.cloud >= 0 && params.cloud <= 1);
+    assert.ok(params.fogDensity >= 0);
+    assert.ok(params.exposure > 0);
+  }
+  // Junk time never produces NaN.
+  const junk = weatherAt(timeline, Number.NaN);
+  assert.ok(Number.isFinite(junk.mix));
+  assert.ok(junk.mix >= 0 && junk.mix <= 1);
+});
+
+test("transitions interpolate between two real conditions", () => {
+  const timeline = buildWeatherTimeline("dynamic", 7);
+  const transition = timeline.segments[0].end - WEATHER_TRANSITION_SEC / 2;
+  const mid = weatherAt(timeline, transition);
+  assert.ok(mid.mix > 0 && mid.mix < 1, "mid-transition samples blend");
+  assert.notEqual(mid.from, mid.to);
+  assert.equal(mid.transitioning, true);
+  // The blend is a true interpolation: endpoints reproduce the presets.
+  const a = weatherParams("clear");
+  const b = weatherParams("rain");
+  assert.deepEqual(blendWeather(a, b, 0), a);
+  assert.deepEqual(blendWeather(a, b, 1), b);
+  const half = blendWeather(a, b, 0.5);
+  assert.ok(half.rainLevel > 0 && half.rainLevel < 1);
+  assert.ok(half.fogDensity > Math.min(a.fogDensity, b.fogDensity));
+  // Out-of-range alphas clamp instead of extrapolating.
+  assert.deepEqual(blendWeather(a, b, -5), a);
+  assert.deepEqual(blendWeather(a, b, 9), b);
+  assert.equal(mixHex(0x000000, 0xffffff, 0.5), 0x808080);
+  assert.equal(mixHex(0x102030, 0x102030, Number.NaN), 0x102030);
+});
+
+/* ---------------------------------------------------------------- task 2.3 */
+
+section("online netcode (task 2.3)");
+
+const event = (seq: number, from = "a", type: NetEventWire["type"] = "shot"): NetEventWire => ({
+  seq, from, type, data: {}, t: seq,
+});
+
+test("the event cursor drops duplicates, gaps and replays", () => {
+  const batch = [event(3), event(2), event(2), event(5), event(1), event(4)];
+  const first = dedupeEvents(batch, 0);
+  assert.deepEqual(first.events.map((e) => e.seq), [1, 2, 3, 4, 5]);
+  assert.equal(first.cursor, 5);
+
+  // Replaying the same batch yields nothing and never moves the cursor back.
+  const again = dedupeEvents(batch, first.cursor);
+  assert.equal(again.events.length, 0);
+  assert.equal(again.cursor, 5);
+
+  // A batch that starts above the cursor is still accepted (ring-buffer gaps).
+  const gap = dedupeEvents([event(9), event(11)], 5);
+  assert.deepEqual(gap.events.map((e) => e.seq), [9, 11]);
+  assert.equal(gap.cursor, 11);
+
+  // Batches are capped, oldest first, so nothing is silently skipped.
+  const many = Array.from({ length: 30 }, (_, i) => event(i + 1));
+  const capped = dedupeEvents(many, 0, 12);
+  assert.equal(capped.events.length, 12);
+  assert.equal(capped.cursor, 12);
+
+  // Non-finite input cannot corrupt the cursor.
+  const junk = dedupeEvents([event(Number.NaN)], Number.NaN);
+  assert.equal(junk.events.length, 0);
+  assert.equal(junk.cursor, 0);
+});
+
+test("peer interpolation is frame-rate independent and bounded", () => {
+  const from = { x: 0, y: 0, z: 0 };
+  const to = { x: 10, y: 2, z: -10 };
+  // alpha 0 and 1 are exact endpoints.
+  assert.deepEqual(interpolatePosition(from, to, 0), from);
+  assert.deepEqual(interpolatePosition(from, to, 1), to);
+  const half = interpolatePosition(from, to, 0.5);
+  assert.equal(half.x, 5);
+
+  // One second of 60 fps and one second of 15 fps settle to the same place.
+  let slow = { ...from };
+  const fast = { ...from };
+  const slowStep = peerAlpha(1 / 15, 10);
+  for (let i = 0; i < 15; i++) slow = interpolatePosition(slow, to, slowStep);
+  let fastPos = { ...from };
+  const fastStep = peerAlpha(1 / 60, 10);
+  for (let i = 0; i < 60; i++) fastPos = interpolatePosition(fastPos, to, fastStep);
+  assert.ok(Math.abs(slow.x - fastPos.x) < 0.05, "same distance travelled at 15 and 60 fps");
+
+  // Alpha is always inside 0..1, even for absurd dt or rate.
+  for (const dt of [-1, 0, 1e-6, 0.016, 10, Number.NaN]) {
+    const a = peerAlpha(dt, 12);
+    assert.ok(a >= 0 && a <= 1, `alpha bounded for dt=${dt}`);
+  }
+  // A huge jump is a teleport: the renderer snaps instead of dragging.
+  assert.equal(peerTeleported({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 5 }), false);
+  assert.equal(peerTeleported({ x: 0, y: 0, z: 0 }, { x: 400, y: 0, z: 0 }), true);
+});
+
+test("yaw interpolation takes the shortest arc across the wrap point", () => {
+  const near = lerpYaw(Math.PI - 0.1, -Math.PI + 0.1, 0.5);
+  assert.ok(Math.abs(Math.abs(near) - Math.PI) < 0.11, "crosses ±π the short way");
+  assert.equal(lerpYaw(0.4, 0.4, 0.5), 0.4);
+  assert.ok(Number.isFinite(lerpYaw(Number.NaN, 1, 0.5)));
+  // Never returns an angle outside the input's neighbourhood.
+  const step = lerpYaw(0, 1, 0.25);
+  assert.ok(step > 0 && step < 1);
+});
+
+test("room payloads parse strictly and junk is rejected", () => {
+  const room = parseRoom({
+    id: "ABC23", code: "ABC23", name: "TEST", mode: "duo", weather: "dynamic",
+    botDifficulty: "mixed", fillBots: true, seed: 1234, status: "lobby",
+    maxPlayers: 16, startedAt: null, nextSeq: 4,
+    players: [
+      { id: "p1", callsign: "alpha", level: 3, team: 0, ready: true, isHost: true, hp: 100, armor: 50, x: 1, y: 2, z: 3, yaw: 0.5 },
+      { nonsense: true },
+    ],
+  });
+  assert.ok(room);
+  assert.equal(room!.players.length, 1, "the malformed player is dropped");
+  assert.equal(room!.players[0].callsign, "ALPHA");
+  assert.equal(room!.players[0].hp, 100);
+  assert.equal(room!.mode, "duo");
+
+  assert.equal(parseRoom(null), null);
+  assert.equal(parseRoom({ code: "" }), null);
+  assert.equal(parseRoom("nope"), null);
+
+  const sync = parseSync({ players: [], events: [{ seq: 1, from: "x", type: "shot", data: {}, t: 1 }, { seq: 2, type: "bogus" }], seq: 2, status: "in_match" });
+  assert.ok(sync);
+  assert.equal(sync!.events.length, 1, "unknown event types are rejected");
+
+  const list = parseRoomList({ rooms: [{ code: "AAA22", playerCount: 1 }, null, { code: "" }] });
+  assert.equal(list.length, 1);
+
+  assert.equal(isRoomCode("ABC23"), true);
+  assert.equal(isRoomCode("abc23"), false, "codes are canonical upper case");
+  assert.equal(isRoomCode("ABC1O"), false, "I/O/0/1 are not in the room alphabet");
+  assert.equal(normalizeRoomCode(" ab c23 "), "ABC23");
+});
+
+test("room maths and local state sanitising stay honest", () => {
+  assert.equal(botBackfill(2), MATCH_COMBATANTS - 2);
+  assert.equal(botBackfill(0), MATCH_COMBATANTS);
+  assert.equal(botBackfill(Number.NaN), MATCH_COMBATANTS);
+  assert.equal(humanCount(null), 0);
+  assert.equal(callsignTag("nightowl", true), "[HUMAN] NIGHTOWL");
+  assert.equal(callsignTag("bot-17", false), "BOT-17");
+
+  const lobby: RoomWire = {
+    id: "X", code: "X1", name: "n", mode: "squad", weather: "dynamic", botDifficulty: "mixed",
+    fillBots: true, seed: 1, status: "lobby", maxPlayers: 16, startedAt: null, nextSeq: 1,
+    players: [
+      { id: "a", callsign: "A", level: 1, team: 0, ready: true, isHost: true, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, hp: 100, armor: 0, alive: true, downed: false, crouched: false, chute: "off", weaponId: "p9", inVehicle: false, kills: 0 },
+      { id: "b", callsign: "B", level: 1, team: 1, ready: false, isHost: false, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, hp: 100, armor: 0, alive: true, downed: false, crouched: false, chute: "off", weaponId: "p9", inVehicle: false, kills: 0 },
+    ],
+  };
+  const readiness = roomReadiness(lobby);
+  assert.equal(readiness.humans, 2);
+  assert.equal(readiness.ready, 1);
+  assert.equal(readiness.canStart, false, "a match cannot start while someone is not ready");
+  assert.equal(roomReadiness(null).canStart, false);
+
+  const state = sanitizeLocalState({ x: 1, y: 2, z: 3, hp: 5000, armor: -20, weaponId: "m4", kills: 2.7, junk: 1 });
+  assert.ok(state);
+  assert.equal(state!.hp, 1000, "hp is clamped");
+  assert.equal(state!.armor, 0, "armor is clamped");
+  assert.equal(state!.kills, 2, "kills are integers");
+  assert.equal(sanitizeLocalState("nope"), null);
+  assert.equal(sanitizeLocalState({ x: Number.NaN })!.x, 0, "NaN becomes 0, never null on the wire");
 });
 
 /* ---------------------------------------------------------------- summary */

@@ -4,7 +4,7 @@ Legend: ✅ **Complete** (implemented + reachable; code-traced, runtime unverifi
 
 "Live" = reachable from `src/app/page.tsx`. "Dead" = unreachable code (see audit §3.2).
 Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-royal`.
-**Phase 0, Phase 1 and Phase 2A remediation are applied on top of that baseline — see §0, §0.1 and §0.2.** Statuses below are updated accordingly.
+**Phase 0, Phase 1, Phase 2A and Phase 2B remediation are applied on top of that baseline — see §0, §0.1, §0.2 and §0.3.** Statuses below are updated accordingly.
 
 ---
 
@@ -232,6 +232,69 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 
 ---
 
+## 0.3 Phase 2B remediation — COMPLETE (2026-12-17)
+
+Scope approved by the owner: **Phase 2B only (tasks 2.4, 2.3, 2.7)**. Phase 3 (audio asset
+pipeline, Playwright e2e, keybinding remapper, SpatialHash) was **not** started. The v2 quarantine is
+unchanged: `Barracks.tsx`, `Gunsmith.tsx`, `Overlays.tsx`, `weaponIcon.tsx`, `src/engine/**` and
+`src/lib/rooms.ts` are still excluded from TS/ESLint and still present (**none were deleted or
+overwritten** — the new career screen is `CareerPanel.tsx` precisely so the quarantined
+`Barracks.tsx` could stay untouched). `allowedDevOrigins` is intact.
+
+### Verification (every command below was executed)
+
+| Command / probe | Environment | Result |
+|---|---|---|
+| `npx tsc --noEmit` | — | **exit 0**, zero output |
+| `npx eslint .` | — | **exit 0** — 0 errors, **0 warnings** |
+| `npm run verify:logic` | no browser, no DB | **64/64 checks** (51 → 64: **+13** for 2.4/2.7/2.3) |
+| `npm run build` | `DATABASE_URL` **unset**, clean `.next` | **exit 0** — `Finished TypeScript`, 5/5 static pages, 7 routes |
+| **two-client HTTP flow** (39 assertions) | live dev server | `create → list → join (lower-case code) → ready → guest-start refused → host start (seeded) → sync A→B and B→A → positions + `shot`/`hit` events exchanged per client, own events never echoed → cursor suppresses replays → `leave` → roster shrink → room pruned` |
+| **real `MultiplayerClient` ×2** (16 assertions, `tsx` against the live server) | live dev server | `create`/`list`/`join`/`poll` (sees the peer's ready flag)/`start`/`beginSync` on both clients: each received the **other's peer row with its published position**, measured a **real round-trip ping (ms)**, received the other's `shot`/`hit` event, **no duplicate `seq`**, no self-echo, `stopSync` halted traffic, `leave` cleared both rooms, `dispose` let the process exit (no dangling intervals) |
+| **payload-hardening probe** (13 assertions) | live dev server | `null`/string where a number belongs is ignored, `z 999999 → 4000`, `hp 99999 → 1000`, `armor -50 → 0`, `kills -5 → 0`, `weaponId` capped at 24 chars, `yaw` bounded, invalid `chute` ignored, unknown event type dropped, oversized event data dropped, batch capped at 12, invalid JSON body → **400**, sync from a non-member → **403**, unknown room → **400** |
+| `GET /api/health` | DB up | **200** `{"ok":true,"configured":true}` |
+| `POST /api/matches` ×3 for two fresh profiles | DB up | **200** — wins/kills/deaths/XP persisted |
+| `GET /api/leaderboard` | DB up | **200** `offline:false`, 6 ranked rows in ascending `rank`, ordered by level → XP; `VULTURE` shows `wins 1`, real `kd`, `level ≥ 2`, `xp > 0` |
+| `GET /api/profile?id=…` | DB up | **200** — aggregates match the board; history rows carry `mode/placement/totalTeams/kills/damage/headshots/durationSec/won/died` (what the BARRACKS table renders) |
+| database **stopped** mid-run | `DATABASE_URL` set | health **503** (18 ms) · profile **200** `offline:true` (10 ms) · leaderboard **200** `offline:true`, no rows (13 ms) · `POST /api/matches` **200** `offline:true` (9 ms) · **`POST /api/multiplayer` still creates a room (7 ms)** · `/` **200**, 12,498 B |
+| database **restarted** | `DATABASE_URL` set | health **200** and the 6-row leaderboard returns **without restarting Next** |
+| dev server (`-H 0.0.0.0`, `DATABASE_URL` unset) | offline | `/` **200**, `/api/health` **503** `configured:false`, profile/leaderboard **200** `offline:true`, `/api/multiplayer` **200** `{"rooms":[]}` |
+| client bundles | dev server | 22 `/_next/static/*.js` assets, **7.58 MB** scanned; every Phase 2B marker present (`BARRACKS`, `ACTIVE ROOMS`, `DYNAMIC`, `WEAPON FINISHES`, `LIVE LEADERBOARD`, `[HUMAN] `, `QUICK MATCH`, `MATCH HISTORY`) |
+
+### Tasks delivered
+
+| Task | Change | Files |
+|---|---|---|
+| **2.4** Barracks / career & live leaderboard | New **BARRACKS tab** in the lobby (DEPLOY / ARMORY / BARRACKS / ONLINE, one shared tab strip). `CareerPanel.tsx` shows callsign + **`rankTitle(level)`** rank + next rung, level ring and XP bar, and eleven aggregate tiles (wins, top-5, elims, deaths, K/D, matches, best placement, damage, headshots, contracts, revives). It also lists all **six finishes with lock levels read from `weaponsData.CAMOS`** (one source of truth, `camoUnlocked()` from `lib/loadouts`), the **match-history table** (mode, `#X OF Y`, elims, damage, headshots, duration, VICTORY/K.I.A./EVAC badge) and a **live leaderboard** with manual refresh, loading state, viewer-row highlight and three honest states (`live`/`empty`/`offline` — an explicit banner, never fake rows). `rankInfo`/`RANKS` were added to `lib/progression.ts`; `formatLeaderboardRow`, `leaderboardState` and `leaderboardHeadline` to `lib/leaderboard.ts`. Placeholder copy (`TACTICAL OPERATION // SEASON 01`) is gone. | `src/components/{CareerPanel, Lobby}.tsx` (new + reworked), `src/lib/{progression,leaderboard}.ts`, `src/components/GameApp.tsx` |
+| **2.3** Online multiplayer client | **`lib/netcode.ts`** (pure): wire types, strict parsers for room/list/sync, `dedupeEvents` cursor, `peerAlpha`/`interpolatePosition`/`lerpYaw`/`peerTeleported`, `roomReadiness`, `botBackfill`, `callsignTag`, `sanitizeLocalState`. **`game/multiplayer.ts`**: the HTTP polling client (`list/create/join/quickMatch/setReady/configure`/`start`/`poll`/`beginSync`/`queueEvent`/`leave`/`dispose`) — 8 Hz (125 ms) sync, one in-flight request per endpoint, abortable, timeouts, failure counting, room-closed handling, bounded event outbox, real ping measurement. **`game/peers.ts`**: procedural peer figures + `[HUMAN] CALLSIGN` sprite nameplates, frame-rate independent interpolation with teleport snapping, collider export for hit tests, full geometry/material/texture disposal. **`game.ts`**: `setOnlineSession`/`setNetPing`/`setNetEventSink`/`netState`/`applyPeerEvents`, peer ray-colliders in the bullet trace, outbound `shot`/`grenade` events, inbound `shot` (positioned audio + muzzle FX), `hit` (authoritative for the local player, clamped, death card with `killerIsAi:false`), `kill` (killfeed + confirm) and `grenade` (explosion FX), killfeed `human` flags, seeded `startMatch` (`seed`, `humans`) so bots **and** weather are identical across clients, and squad slots held by humans left free of AI. **`OnlineLobby.tsx`**: room browser, create (solo/duo/squad), 5-character code entry, copy code, quick match, roster with `[HUMAN]`/HOST/READY, explicit **AI backfill count**, ready toggle, host-only START, leave, 1.5 s room poll that auto-deploys every client on the seeded start. **`/api/multiplayer`** validation tightened (finite/range-checked state, event whitelist, payload caps, code normalisation, 400 on bad JSON). HUD shows a **ping / humans / LIVE** chip, and killfeed lines involving a human print a HUMAN tag. Offline DEPLOY is untouched. | `src/lib/netcode.ts` (new), `src/game/{multiplayer,peers}.ts` (new), `src/game/game.ts`, `src/game/types.ts`, `src/components/{OnlineLobby(new),Lobby,GameApp,Hud}.tsx`, `src/app/api/multiplayer/route.ts` |
+| **2.7** Dynamic mid-match weather | New **pure** `game/weather.ts`: the presets moved out of `sky.ts`, plus `WeatherSetting` (`dynamic|random|clear|rain|dusk|fog`), a **seeded deterministic timeline** (clear → fog → rain → dusk, ±25 s jitter, wraps every cycle), `weatherAt` (transition = the last 20 s of a segment), `weatherParams`/`blendWeather` (numeric + hex interpolation with exact endpoints and clamped, always-finite output) and derived `rainLevel`/`windowGlow`/`lampGlow`. `sky.ts` now only applies a `WeatherParams` (`setWeatherParams`) and keeps `setWeather` for locked presets. `game.ts` drives it at 10 Hz: sky/fog/hemisphere/sun/exposure, rain particle **level** (new `ParticleFX.setRain(0..1)` with opacity + fall-speed scaling and the leaked canvas texture now disposed), building-window and lamp emissives, rain/wind loop **levels** (new click-free `setLevel` using `setTargetAtTime`), lightning gated on the blended rain level, and a `WEATHER SHIFT` announcement when the dominant condition changes. Locked presets build a one-segment timeline and never drift; `random` (legacy value) behaves exactly like `dynamic`; the settings modal now offers **DYNAMIC + 4 fixed presets** with a one-line explanation. | `src/game/weather.ts` (new), `src/game/{sky,game,particles,audio,types}.ts`, `src/lib/settings.ts`, `src/components/SettingsModal.tsx` |
+| — | **13 new head-less assertions**: rank ladder monotonicity/clamping + next-rung maths, leaderboard row formatting with junk input, leaderboard panel states, weather determinism/gaps/rotation, locked-preset immutability + legacy `random`, blend bounds and NaN-safety across 200 samples, transition interpolation + exact endpoints + hex mixing, event cursor (dupes/gaps/replays/caps/NaN), peer interpolation at 15 vs 60 fps, teleport detection, yaw shortest-arc, strict room/sync/list parsing, room maths + local-state sanitising. | `scripts/verify-logic.ts` |
+
+### Notes, limits and deliberate choices
+
+- **No browser, no WebGL, no Chromium here.** The peer figures/nameplates, the weather transition
+  visuals, the BARRACKS and ONLINE tabs and the HUD chip are type-checked, linted, logic-tested,
+  HTTP-tested and present in the compiled bundles — but **not clicked**. Every row they affect is
+  marked ⚠️ in §3–§6.
+- **Multiplayer is client-authoritative for movement and victim-authoritative for damage.** Peers are
+  rendered from the server's room state; the shooter publishes a `hit`, the victim's client applies
+  it (clamped to 140 per hit) and — if it dies — publishes the `kill` event so every killfeed agrees.
+  This is a real two-tab exchange, not a prediction system: there is no rollback, no server
+  authority over hit registration, and no anti-cheat. Documented, not hidden.
+- **AI backfill** is deterministic from the room seed: both clients build the same bots, and squad
+  slots owned by humans are left free of AI (`humans` in `startMatch`). Bots are always labelled AI;
+  humans are always labelled `[HUMAN]` in the roster, nameplate and killfeed.
+- **Rooms live in server memory** and are pruned when empty (`mpServer.pruneRooms`). A closed tab is
+  removed after the prune window; the client also calls `leave()` on unmount.
+- **Weather is resolved at deployment.** Changing the setting mid-match applies to the next drop
+  (documented in the modal). `dynamic` starts from a settled condition rather than a half-blended sky
+  and transitions for the last 20 s of each 125–175 s segment.
+- **The three-state leaderboard** never invents rows: offline/empty states are explicit banners.
+- **Still open after Phase 2B** (by scope): Phase 3 — audio asset pipeline, Playwright e2e,
+  keybinding remap, SpatialHash/soak work, plus browser-side verification of everything marked ⚠️.
+
+---
+
 ## 1. Build, tooling, repository
 
 | ID | Item | Status | Evidence | Notes |
@@ -306,8 +369,8 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 | GP-30 | Bots are never presented as humans | ✅ | explicit lobby disclosure `Lobby.tsx:121`; `isBot` in data model |
 | GP-31 | Intelligent bots (loot/rotate/engage/flee/heal/revive/follow) | ✅ | 8+ states `bots.ts:12,273-508`; 3 difficulty tiers `bots.ts:11` | behaviour quality ⚠️ |
 | GP-32 | Off-screen combat simulation | 🟡 | `updateSkirmish()` fabricates distant damage `game.ts:1349-1366` (G-10) |
-| GP-33 | **Networked multiplayer (playable)** | 🟠 | backend ✅ verified (`create/join/sync/poll`), **no client**: 0 calls from live app (G-7) |
-| GP-34 | Matchmaking (quick match) | 🟠 | `mpServer.quickMatch` + `action:"quickmatch"` ✅; unreachable from UI |
+| GP-33 | **Networked multiplayer (playable)** | ✅ ⚠️ | **Phase 2B**: `game/multiplayer.ts` + `OnlineLobby.tsx` + `game/peers.ts` — two clients exchange positions and combat events at 8 Hz with real ping; verified with two `MultiplayerClient` instances against the live server (peers, positions, `shot`/`hit`, dedupe, clean leave). In-browser visuals not clicked (G-7) |
+| GP-34 | Matchmaking (quick match) | ✅ ⚠️ | **Phase 2B**: ONLINE tab — browse rooms, create (solo/duo/squad), 5-character code join, quick match; the second quick match joins the first room (verified over HTTP) |
 | GP-35 | Spectator mode | ✅ | **Phase 1**: `cycleSpectate()` (Q/E, arrows, HUD buttons), `exitSpectate()`, squad can still win (G-2) |
 | GP-36 | Final match resolution / victory | ✅ | `checkMatchEnd` `game.ts:828-838`, `finishMatch` |
 | GP-37 | **Correct placement value** | ✅ | **Phase 1**: `game/placement.ts` — `enemiesAlive + 1`, defeat floored at #2; proven by `verify:logic` (4 teams → #5, final 2 → #2, win → #1) (G-1) |
@@ -315,7 +378,7 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 | GP-39 | Killstreaks / UAV / airstrike | ⛔ | v2 only (`engine/weapons.ts` BUY_CATALOG, `game.ts` killstreak refs) |
 | GP-40 | Buy stations / cash economy | ⛔ | v2 only (`engine/world.ts BuyStationSpawn`, `BuyStationEntity`) |
 | GP-41 | Gas mask / self-revive / extra lethals | ⛔ | v2 only (`HudState.gasMask`, `hasSelfRevive`) |
-| GP-42 | Perks / operators / camos | 🟡 | **Phase 2A**: 6 weapon finishes with level unlocks, applied in the viewmodel and the armory preview; perks and operators remain v2-only (`engine/weapons.ts`) |
+| GP-42 | Perks / operators / camos | 🟡 | **Phase 2A**: 6 weapon finishes with level unlocks, applied in the viewmodel and the armory preview, now tracked per-account on the BARRACKS screen; perks and operators remain v2-only (`engine/weapons.ts`) |
 
 ---
 
@@ -325,7 +388,7 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 |---|---|---|---|
 | V-1 | Atmospheric lighting / tone mapping / shadows | ✅ | `ACESFilmicToneMapping`, `PCFSoftShadowMap`, quality-scaled `game.ts:99-105` |
 | V-2 | Sky system + 5 weather presets | ✅ | `sky.ts` `WEATHERS`, chosen per match `game.ts:298-311` |
-| V-3 | **Dynamic mid-match weather** | 🟡 | weather resolved once at `startMatch`; no transitions (G-8) |
+| V-3 | **Dynamic mid-match weather** | ✅ ⚠️ | **Phase 2B**: seeded `game/weather.ts` schedule with 20 s blends — sky/fog/light/exposure, rain particle level, window/lamp emissives and rain/wind audio all interpolate; locked presets never drift; legacy `random` still accepted. Visual smoothness not observed in a browser (G-8) |
 | V-4 | Rain / fog / dusk visuals + rain audio loop | ✅ | `fx.setRain`, `audio.startRain`, window emissive shifts |
 | V-5 | Lighting from lamps/windows by weather | ✅ | `world.windowMat/lampMat.emissiveIntensity` `game.ts:308-309` |
 | V-6 | Weapon viewmodel + recoil/reload/sway animation | ✅ | `viewmodel.ts`, `kick`, `startReload`, `ads`; **Phase 2A**: `setWeapon(WeaponInstance)` recolours the gun from the equipped finish (camos are visible in first person) | visual quality ⚠️ |
@@ -333,7 +396,7 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 | V-8 | Procedural sound design (30+ cues) | ✅ | `audio.ts` `gunshot, distantShot, reload, footstep, hitmarker, hurt, armorCrack, pickup, equip, heal, plate, zoneWarn, contractDone, explosion, chuteOpen, jumpPlane, uiClick, stinger, wind, rain, engine, plane, thunder` |
 | V-9 | Recorded/realistic audio assets | ⛔ | **no audio assets in repo** — 100 % synthesis (G-9, D4) |
 | V-10 | Image/model assets | ⛔ | none; all procedural (`world.ts`, `viewmodel.ts`) — intentional and well-executed |
-| V-11 | HUD: health/armor/ammo/compass/zone/teammates/contracts/killfeed | ✅ | `Hud.tsx`; **Phase 2A**: `[I] PACK` hotkey hint next to `[M] MAP`, and a richer spectator bar (callsign, health/armour, weapon, kills, `ALIVE n/m`, Q/E, LEAVE) |
+| V-11 | HUD: health/armor/ammo/compass/zone/teammates/contracts/killfeed | ✅ | `Hud.tsx`; **Phase 2A**: `[I] PACK` hint and a richer spectator bar; **Phase 2B**: online chip (ping / humans / LIVE) and HUMAN tags in the killfeed |
 | V-12 | Damage direction indicator / hitmarkers / kill confirm | ✅ | `damageFlash`, `shotHit`, `killConfirm` events + `Hud` rendering |
 | V-13 | Killfeed | ✅ | `emitKillfeed` `game.ts:795-798`, auto-expiring entries `GameApp.tsx:141-146` |
 | V-14 | Visual/audio polish pass vs brief ("marvel, pinnacle") | ⚠️ | unverifiable without a browser; code is ambitious for the budget |
@@ -344,10 +407,10 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 
 | ID | Screen | Status | Evidence / gap |
 |---|---|---|---|
-| UI-1 | Lobby with mode selection, callsign edit, stats, history | ✅ | `Lobby.tsx`; **Phase 2A**: DEPLOY / ARMORY tabs, active-kit summary on the deploy tab |
+| UI-1 | Lobby with mode selection, callsign edit, stats, history | ✅ | `Lobby.tsx`; **Phase 2A**: DEPLOY / ARMORY tabs, active-kit summary; **Phase 2B**: four tabs (DEPLOY / ARMORY / BARRACKS / ONLINE), rank title in the operator card, `TACTICAL OPERATION // SEASON 01` placeholder replaced |
 | UI-2 | Lobby → Armory / loadout selection | ✅ ⚠️ | **Phase 2A**: `Armory.tsx` — 4 kits, rename, PRIMARY/SECONDARY switch, class-grouped weapons, compatibility-gated mods with live stat deltas, finishes with lock levels, live 3-D preview (own renderer, disposed on unmount/tab switch); kits persist to `profiles.loadouts` and feed `startMatch()`. UI not clicked in this sandbox (no WebGL) (G-6) |
-| UI-3 | Lobby → Career / leaderboard | ⛔ | v2 `Barracks.tsx` orphaned; `engine/types` lacks even `LeaderboardEntry` |
-| UI-4 | Matchmaking UI (browse/join/create rooms) | ⛔ | backend only (GP-34) |
+| UI-3 | Lobby → Career / leaderboard | ✅ ⚠️ | **Phase 2B**: BARRACKS tab (`CareerPanel.tsx`) — rank title, level/XP, 11 career aggregates, finish tracker, history table and a live leaderboard with refresh, viewer highlight and honest live/empty/offline states. Rendering not clicked; the quarantined v2 `Barracks.tsx` was left untouched |
+| UI-4 | Matchmaking UI (browse/join/create rooms) | ✅ ⚠️ | **Phase 2B**: ONLINE tab (`OnlineLobby.tsx`) — room browser with refresh, create, code entry, copy code, quick match, roster with `[HUMAN]`/HOST/READY, AI-backfill count, ready toggle, host START, leave; not clicked in a browser (GP-34) |
 | UI-5 | In-match HUD | ✅ | `Hud.tsx` |
 | UI-6 | Pause / resume / abandon | ✅ | **Phase 1**: engine-emitted pause state; `Escape` works in `infil`/`drop`/`combat`/`spectate` (G-2) |
 | UI-7 | Tactical map overlay | ✅ | `MapOverlay.tsx`, M toggles |
@@ -372,8 +435,8 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 | B-2 | `GET/POST /api/profile` | ✅ | create/update/read + history; offline catch → 200; **Phase 2A**: optional `loadouts` envelope (4 kits + `activeIndex`) validated server-side and round-tripped |
 | B-3 | `POST /api/matches` | ✅ | **Phase 1**: validates, dedupes on `clientMatchId`, stores all per-match stats, `deaths` only on `died`; verified against real PostgreSQL (A-4, A-5) |
 | B-4 | `GET /api/leaderboard` | ✅ | top 20 by level → XP → wins → kills → id; `offline: true` with no DB; verified 200 (A-1) |
-| B-5 | `POST /api/multiplayer` (create/join/sync/leave/ready/config/start/quickmatch) | ✅ | verified end-to-end via curl |
-| B-6 | `GET /api/multiplayer?action=poll` | ✅ | verified: peer positions + event seq |
+| B-5 | `POST /api/multiplayer` (create/join/sync/leave/ready/config/start/quickmatch) | ✅ | verified end-to-end via HTTP **and** through two real `MultiplayerClient` instances; **Phase 2B** hardened the payloads (see B-20) |
+| B-6 | `GET /api/multiplayer?action=poll` | ✅ | verified: peer positions + event seq; **Phase 2B**: `since` is clamped to a finite non-negative integer and the lobby tab polls it every 1.5 s |
 | B-7 | `GET /api/multiplayer?action=list` | ✅ | route supports it (unused by UI) |
 | B-8 | `/api/rooms/[code]/sync` | ✅ | dead empty route deleted (A-2) |
 | B-9 | PostgreSQL schema (profiles, matches) | ✅ | `db/schema.ts`; lazy singleton pool behind `getDb()` |
@@ -387,6 +450,7 @@ attachments as an array               loadouts.0.primary.attachments: must be an
 | B-17 | Duplicate room stores | 🟠 | `lib/rooms.ts` (330) quarantined from TS/ESLint, still superseded by `lib/mpServer.ts` (A-3) |
 | B-18 | Room persistence across restarts | ⛔ | in-memory `globalThis` map (A-10) |
 | B-19 | Loadout storage + offline cache | ✅ ⚠️ | **Phase 2A**: `src/lib/loadouts.ts` — strict API parser, lenient sanitiser for stored/cached data, `localStorage` cache using the **same deterministic precedence as settings** (server wins unless the local copy is newer); API round-trip verified, the browser cache path is code-traced only |
+| B-20 | Multiplayer payload hardening | ✅ | **Phase 2B**: state numbers must be finite and are range-clamped (`hp 0–1000`, `x/z ±4000`, `yaw` bounded), `null`/wrong types never overwrite room state, `weaponId` capped at 24 chars, events are whitelisted (`shot/hit/kill/grenade/chat`) with a 400-character data cap and a 12-per-sync batch limit, codes/callsigns normalised, and invalid JSON earns a 400 instead of a stack trace |
 
 ---
 

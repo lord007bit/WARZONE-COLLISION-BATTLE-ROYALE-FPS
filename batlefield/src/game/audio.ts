@@ -7,6 +7,11 @@ import { clamp } from "./utils";
 interface LoopHandle {
   stop: () => void;
   setParam?: (k: string, v: number) => void;
+  /**
+   * Sets the loop's 0..1 level with a short equal-power-ish ramp. Used by the
+   * dynamic weather scheduler so rain/wind fade instead of clicking.
+   */
+  setLevel?: (level: number) => void;
 }
 
 export class AudioEngine {
@@ -314,13 +319,20 @@ export class AudioEngine {
     f.type = "lowpass";
     f.frequency.value = 300 + intensity * 250;
     const g = c.createGain();
+    const base = 0.06 + intensity * 0.08;
     g.gain.value = 0;
-    g.gain.linearRampToValueAtTime(0.06 + intensity * 0.08, c.currentTime + 2);
+    g.gain.linearRampToValueAtTime(base, c.currentTime + 2);
     src.connect(f); f.connect(g); g.connect(this.sfx!);
     src.start();
     const h: LoopHandle = {
       stop: () => { try { g.gain.linearRampToValueAtTime(0, c.currentTime + 1); src.stop(c.currentTime + 1.2); } catch { /* noop */ } },
-      setParam: (k, v) => { if (k === "gain") g.gain.value = v; },
+      // `setTargetAtTime` is exponential and click-free; a direct `.value`
+      // assignment is what produces the classic audio pop.
+      setParam: (k, v) => { if (k === "gain") g.gain.setTargetAtTime(Math.max(0, v), c.currentTime, 0.25); },
+      setLevel: (level) => {
+        const l = clamp(Number.isFinite(level) ? level : 0, 0, 1);
+        g.gain.setTargetAtTime(base * (0.25 + 0.75 * l), c.currentTime, 0.25);
+      },
     };
     this.startedLoops.push(h);
     return h;
@@ -343,6 +355,11 @@ export class AudioEngine {
     const h: LoopHandle = {
       stop: () => {
         try { g.gain.linearRampToValueAtTime(0, c.currentTime + 1); src.stop(c.currentTime + 1.2); } catch { /* noop */ }
+      },
+      setParam: (k, v) => { if (k === "gain") g.gain.setTargetAtTime(Math.max(0, v), c.currentTime, 0.3); },
+      setLevel: (level) => {
+        const l = clamp(Number.isFinite(level) ? level : 0, 0, 1);
+        g.gain.setTargetAtTime(0.055 * l, c.currentTime, 0.3);
       },
     };
     this.startedLoops.push(h);
