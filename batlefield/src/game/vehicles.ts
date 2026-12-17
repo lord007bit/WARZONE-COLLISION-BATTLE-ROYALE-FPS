@@ -23,14 +23,141 @@
 // implementation leaked nine geometries and four materials per respawn.
 
 import * as THREE from "three";
-import { terrainHeight, type VehicleSpawn } from "./world";
+import { terrainHeight, WATER_Y, type VehicleSpawn } from "./world";
 import { InputState } from "./player";
-import { clamp, damp, type AABB } from "./utils";
+import { angleDamp, clamp, damp, type AABB } from "./utils";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { MaterialLibrary, SurfaceName } from "./materials";
 import { DEFAULT_KEYBINDS, held, type Keybinds } from "@/lib/keybinds";
 
-export type VehicleKind = "truck" | "buggy";
+export type VehicleKind = "truck" | "buggy" | "humvee" | "atv";
+
+/** One vehicle class. Everything that differs between the four lives here. */
+export interface VehicleSpec {
+  /** Shown on the HUD strip. */
+  readonly label: string;
+  /** Top speed on flat ground (m/s), before boost. */
+  readonly maxSpeed: number;
+  /** Acceleration towards `maxSpeed` (m/s²). */
+  readonly accel: number;
+  readonly hp: number;
+  readonly wheelRadius: number;
+  /** Driver + passengers. Seat 0 is the driver. */
+  readonly seats: number;
+  /** Roof / pintle gun. `null` on the unarmed classes. */
+  readonly turret: { readonly rpm: number; readonly damage: number; readonly range: number; readonly spread: number } | null;
+  /** Lateral grip (1/s). Lower slides more. */
+  readonly grip: number;
+  /** Half-extents used for the collision box. */
+  readonly size: { readonly w: number; readonly l: number; readonly h: number };
+  /** Mass scaler: the heavier hull shrugs off a ram it would otherwise take. */
+  readonly mass: number;
+}
+
+export const VEHICLE_SPECS: Record<VehicleKind, VehicleSpec> = {
+  truck: {
+    label: "TACTICAL TRUCK",
+    maxSpeed: 17,
+    accel: 7,
+    hp: 260,
+    wheelRadius: 0.48,
+    seats: 3,
+    turret: null,
+    grip: 5.2,
+    size: { w: 1.2, l: 2.4, h: 2.0 },
+    mass: 1.15,
+  },
+  buggy: {
+    label: "ASSAULT BUGGY",
+    maxSpeed: 24,
+    accel: 11,
+    hp: 150,
+    wheelRadius: 0.5,
+    seats: 2,
+    turret: null,
+    grip: 4.2,
+    size: { w: 0.9, l: 1.6, h: 1.5 },
+    mass: 0.72,
+  },
+  humvee: {
+    label: "HUMVEE",
+    maxSpeed: 15,
+    accel: 6.2,
+    hp: 420,
+    wheelRadius: 0.52,
+    seats: 3,
+    turret: { rpm: 900, damage: 16, range: 140, spread: 0.012 },
+    grip: 5.8,
+    size: { w: 1.28, l: 2.6, h: 2.15 },
+    mass: 1.6,
+  },
+  atv: {
+    label: "ATV",
+    maxSpeed: 30,
+    accel: 13,
+    hp: 90,
+    wheelRadius: 0.34,
+    seats: 2,
+    turret: null,
+    grip: 3.4,
+    size: { w: 0.62, l: 1.15, h: 1.15 },
+    mass: 0.5,
+  },
+};
+
+/** Handling envelope, in one place so the suite and the soak read the same numbers. */
+export const VEHICLE = {
+  /** Fixed physics substep: dt 0.016-0.05 is split into slices this long. */
+  substep: 1 / 120,
+  /** Nothing longer than this is integrated in one call (a stalled tab). */
+  maxStepSeconds: 0.05,
+  /** Boost: 1.6× for 3 s, then 18 s to refill from empty. */
+  boost: { multiplier: 1.6, seconds: 3, regenSeconds: 18 },
+  /** Handbrake drift: grip drops, steering authority rises, slip is capped. */
+  drift: { gripScale: 0.22, steerScale: 1.5, maxSlipDegrees: 28, smokeSlip: 4.5 },
+  /** Damage stages, as fractions of max HP. */
+  stages: { smoke: 0.6, fire: 0.3 },
+  /** Imminent-detonation warning, seconds of tone before the blast. */
+  fuseSeconds: 0.9,
+  /** Land vehicles stop rather than wade past this depth (m). */
+  wadeDepth: 0.55,
+  /** Turret aim slews at this rate (rad/s). */
+  turretSlew: 2.6,
+} as const;
+
+/**
+ * What the vehicle did this frame, for the game to turn into sound and FX.
+ *
+ * One reused object per vehicle, reset every `update`: the engine reads it and
+ * never allocates, and the tests can drive a vehicle with no renderer at all.
+ */
+export interface VehicleEvents {
+  /** Rising edge of the horn key. */
+  horn: boolean;
+  /** The 0.9 s fuse expired: the caller should explode it now. */
+  detonated: boolean;
+  /** The fuse started this frame (play the warning tone). */
+  fuseStarted: boolean;
+  /** Turret rounds fired this frame. */
+  shots: number;
+  /** 0..1 lateral slip, for tyre smoke. */
+  slip: number;
+  /** Damage stage this frame: 0 intact, 1 smoke, 2 fire, 3 critical. */
+  stage: number;
+  /** The stage changed this frame (the HUD flashes it). */
+  stageChanged: boolean;
+  /** Boost is being spent this frame. */
+  boosting: boolean;
+  /** Seconds left on the fuse (0 when not dying). */
+  fuseLeft: number;
+}
+
+/** Seat roles for the HUD and for the "can I shoot this" questions. */
+export function seatLabel(seat: number, spec: VehicleSpec): string {
+  if (seat === 0) return "DRIVER";
+  if (spec.turret !== null && seat === spec.seats - 1) return "GUNNER";
+  return "PASSENGER";
+}
 
 /** Shared up axis (avoids allocating one per physics step). */
 const UP = new THREE.Vector3(0, 1, 0);
@@ -163,21 +290,60 @@ class VehicleKit {
 /** One drivable vehicle: physics state plus a merged, multi-material hull. */
 export class Vehicle {
   kind: VehicleKind;
+  readonly spec: VehicleSpec;
   pos = new THREE.Vector3();
   heading = 0;
+  /** Forward speed (m/s). Negative in reverse: this is the HUD's number. */
   speed = 0;
+  /** World velocity, carried between substeps so a drift can exist. */
+  readonly velocity = new THREE.Vector2();
   steer = 0;
+  /** Lateral slip in m/s (positive = sliding to the right of the nose). */
+  slip = 0;
   hp: number;
   maxHp: number;
   dead = false;
   occupied = false;
+  /** Seat the occupant is in, or -1 when empty. Seat 0 drives. */
+  seat = -1;
+  /** Boost charge 0..1 and whether it is being spent. */
+  boostCharge = 1;
+  boostActive = false;
+  /** Damage stage: 0 intact, 1 smoke, 2 fire, 3 critical. */
+  stage = 0;
+  /** Detonation fuse, seconds. 0 when not dying. */
+  fuse = 0;
   mesh = new THREE.Group();
   wheels: THREE.Group[] = [];
   frontWheels: THREE.Group[] = [];
   smokeAcc = 0;
+  fireAcc = 0;
+  /** Turret state (humvee only; the boat has its own). */
+  turretYaw = 0;
+  turretPitch = 0;
+  private turretTargetYaw = 0;
+  private turretTargetPitch = 0;
+  private gunAccum = 0;
+  private turretGroup: THREE.Group | null = null;
+  private gunGroup: THREE.Group | null = null;
+  private readonly flames: THREE.Mesh[] = [];
   seatOffset = new THREE.Vector3();
   /** Radius used to convert road speed into wheel spin. */
   readonly wheelRadius: number;
+  /** Public, reused: reset at the top of every `update`. */
+  readonly events: VehicleEvents = {
+    horn: false,
+    detonated: false,
+    fuseStarted: false,
+    shots: 0,
+    slip: 0,
+    stage: 0,
+    stageChanged: false,
+    boosting: false,
+    fuseLeft: 0,
+  };
+  /** True while the hull is in water deeper than a wading depth. */
+  wading = false;
   private bodyMats: THREE.MeshStandardMaterial[] = [];
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
@@ -186,16 +352,104 @@ export class Vehicle {
   private readonly nearColliders: number[] = [];
   /** Reused lateral axis for the slope tilt. */
   private readonly sideScratch = new THREE.Vector3();
+  /** Scratch forward/right basis, so the substep allocates nothing. */
+  private readonly fwd = new THREE.Vector2();
+  private readonly right = new THREE.Vector2();
 
   constructor(kind: VehicleKind, x: number, z: number, rot: number, library?: MaterialLibrary) {
     this.kind = kind;
+    this.spec = VEHICLE_SPECS[kind];
     this.pos.set(x, terrainHeight(x, z), z);
     this.heading = rot;
-    this.hp = this.maxHp = kind === "truck" ? 260 : 150;
-    this.wheelRadius = kind === "truck" ? 0.48 : 0.5;
+    this.hp = this.maxHp = this.spec.hp;
+    this.wheelRadius = this.spec.wheelRadius;
     this.build(library);
     this.mesh.position.copy(this.pos);
     this.mesh.rotation.y = rot;
+  }
+
+  // ------------------------------------------------------------------
+  // seats
+  // ------------------------------------------------------------------
+
+  /** Number of seats, driver included. */
+  get seats(): number {
+    return this.spec.seats;
+  }
+
+  /** True when somebody is driving. A hull with no driver does not move. */
+  get driven(): boolean {
+    return this.occupied && this.seat === 0;
+  }
+
+  /** True when the occupied seat can fire the mounted gun. */
+  get onGun(): boolean {
+    return this.spec.turret !== null && this.occupied && this.seat === this.spec.seats - 1 && !this.dead;
+  }
+
+  /** Takes a seat. Refused (and answered `false`) once the hull is out of action. */
+  enter(seat = 0): boolean {
+    if (this.dead) return false;
+    this.seat = clamp(Math.round(seat), 0, this.spec.seats - 1);
+    this.occupied = true;
+    return true;
+  }
+
+  /** Leaves the vehicle. */
+  leave(): void {
+    this.seat = -1;
+    this.occupied = false;
+    this.boostActive = false;
+  }
+
+  /** Steps to the next seat, wrapping. Returns the new seat (-1 if dead). */
+  cycleSeat(): number {
+    if (this.dead || !this.occupied) return -1;
+    this.seat = (this.seat + 1) % this.spec.seats;
+    return this.seat;
+  }
+
+  /** Aims the turret; it slews toward the target rather than snapping. */
+  aimTurret(yaw: number, pitch: number): void {
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
+    this.turretTargetYaw = yaw;
+    this.turretTargetPitch = clamp(pitch, -0.5, 0.35);
+  }
+
+  /**
+   * Steps the mounted gun. Returns the rounds that left the barrel this frame.
+   *
+   * The 900 rpm figure is honoured by an accumulator, so the rate is exact at
+   * any frame rate and a stalled frame cannot dump a magazine in one tick.
+   */
+  stepGun(dt: number, firing: boolean): number {
+    if (this.spec.turret === null || !this.onGun || !firing) {
+      this.gunAccum = 0;
+      return 0;
+    }
+    const interval = 60 / this.spec.turret.rpm;
+    const step = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.05) : 0;
+    this.gunAccum += step;
+    let shots = 0;
+    while (this.gunAccum >= interval && shots < 6) {
+      this.gunAccum -= interval;
+      shots += 1;
+    }
+    return shots;
+  }
+
+  /** Damage with the 60 % / 30 % stage thresholds and the fuse. */
+  damage(amount: number): boolean {
+    if (this.dead || !Number.isFinite(amount) || amount <= 0) return false;
+    this.hp = Math.max(0, this.hp - amount);
+    const frac = this.hp / this.maxHp;
+    const stage = frac <= 0 ? 3 : frac <= VEHICLE.stages.fire ? 2 : frac <= VEHICLE.stages.smoke ? 1 : 0;
+    if (stage !== this.stage) {
+      this.stage = stage;
+      this.events.stageChanged = true;
+    }
+    if (this.hp <= 0) this.kill();
+    return true;
   }
 
   private surface(
@@ -213,10 +467,18 @@ export class Vehicle {
     return material;
   }
 
-  /** Builds the hull, then the four wheels (each its own group so it can spin). */
+  private paintFor(kind: VehicleKind): number {
+    switch (kind) {
+      case "truck": return 0x4a5340;
+      case "buggy": return 0x8a7a52;
+      case "humvee": return 0x5b5f4c;
+      case "atv": return 0x7a3b2a;
+    }
+  }
+
+  /** Builds the hull, the wheels, the turret and the exhaust flames. */
   private build(library?: MaterialLibrary): void {
-    const isTruck = this.kind === "truck";
-    const paint = this.surface(library, "metalPainted", isTruck ? 0x4a5340 : 0x8a7a52, 0.62, 0.22);
+    const paint = this.surface(library, "metalPainted", this.paintFor(this.kind), 0.62, 0.22);
     const dark = this.surface(library, "metalDark", 0x1e2124, 0.68, 0.45);
     const glass = this.surface(library, "glass", 0x1b2a33, 0.14, 0.5);
     glass.transparent = true;
@@ -236,13 +498,179 @@ export class Vehicle {
     this.headlightMats.push(light);
 
     const kit = new VehicleKit();
-    if (isTruck) this.buildTruck(kit);
-    else this.buildBuggy(kit);
+    switch (this.kind) {
+      case "truck": this.buildTruck(kit); break;
+      case "buggy": this.buildBuggy(kit); break;
+      case "humvee": this.buildHumvee(kit); break;
+      case "atv": this.buildAtv(kit); break;
+    }
     this.geometries.push(
       ...kit.finish(this.mesh, { paint, dark, glass, rubber, liner, light, rim }, this.kind),
     );
 
-    this.buildWheels(isTruck ? [[-0.98, 1.32], [0.98, 1.32], [-0.98, -1.5], [0.98, -1.5]] : [[-0.82, 1.02], [0.82, 1.02], [-0.82, -1.06], [0.82, -1.06]], rubber, rim);
+    const wheels: [number, number][] =
+      this.kind === "truck" ? [[-0.98, 1.32], [0.98, 1.32], [-0.98, -1.5], [0.98, -1.5]]
+        : this.kind === "buggy" ? [[-0.82, 1.02], [0.82, 1.02], [-0.82, -1.06], [0.82, -1.06]]
+          : this.kind === "humvee" ? [[-1.0, 1.45], [1.0, 1.45], [-1.0, -1.5], [1.0, -1.5]]
+            : [[-0.56, 0.72], [0.56, 0.72], [-0.56, -0.75], [0.56, -0.75]];
+    this.buildWheels(wheels, rubber, rim);
+    if (this.spec.turret !== null) this.buildTurret(paint, dark);
+    this.buildFlames();
+  }
+
+  /**
+   * The humvee: a 4 200 kg armoured box with a roof ring and a 900 rpm gun.
+   *
+   * Sculpted the same way as the truck — extruded side profiles for the hull and
+   * the armoured doors, a raked windscreen, chamfered fenders, a brush guard,
+   * a snorkel, and a turret ring that the gun actually rotates on.
+   */
+  private buildHumvee(kit: VehicleKit): void {
+    // Chassis and lower hull with chamfered sills.
+    kit.profile("dark", [[-2.9, 0.5], [2.7, 0.5], [2.7, 0.78], [-2.9, 0.78]], 1.9, 0, 0.02);
+    kit.profile("paint", [[-2.95, 0.72], [1.1, 0.72], [1.1, 1.66], [-2.95, 1.72]], 2.16, 0, 0.05);
+    // Sloped hood and the armoured grille block.
+    kit.profile("paint", [[1.05, 0.74], [2.55, 0.9], [2.55, 1.2], [1.05, 1.58]], 2.0, 0, 0.05);
+    kit.profile("dark", [[2.5, 0.86], [2.66, 0.92], [2.66, 1.24], [2.5, 1.2]], 1.86, 0, 0.02);
+    // Raked windscreen and armoured side glass.
+    kit.box("glass", 1.84, 0.72, 0.07, 0, 1.75, 1.02, -0.34);
+    for (const sx of [-1.02, 1.02]) {
+      kit.box("glass", 0.06, 0.5, 0.86, sx, 1.7, -0.15);
+      kit.box("glass", 0.06, 0.44, 0.76, sx, 1.68, -1.32);
+    }
+    kit.box("glass", 1.8, 0.4, 0.06, 0, 1.66, -2.05);
+    // Door seams, hinges and the armoured shoulder line.
+    for (const sx of [-1.11, 1.11]) {
+      kit.box("dark", 0.05, 0.9, 0.05, sx, 1.2, 0.5);
+      kit.box("dark", 0.05, 0.9, 0.05, sx, 1.2, -0.62);
+      kit.box("dark", 0.1, 0.12, 0.22, sx, 1.05, 0.42);
+      kit.box("dark", 0.1, 0.12, 0.22, sx, 1.05, -0.54);
+      // Fender flares over both axles.
+      kit.box("dark", 0.16, 0.14, 1.0, sx + sx * 0.05, 0.92, 1.45);
+      kit.box("dark", 0.16, 0.14, 1.0, sx + sx * 0.05, 0.92, -1.5);
+      // Side steps.
+      kit.box("dark", 0.22, 0.09, 1.7, sx * 1.05, 0.6, -0.1);
+    }
+    // Brush guard, tow hooks, winch and skid plate.
+    for (const sx of [-0.72, -0.24, 0.24, 0.72]) {
+      kit.strut("dark", 0.045, new THREE.Vector3(sx, 0.72, 2.62), new THREE.Vector3(sx, 1.36, 2.5));
+    }
+    kit.strut("dark", 0.05, new THREE.Vector3(-0.78, 1.36, 2.5), new THREE.Vector3(0.78, 1.36, 2.5));
+    kit.strut("dark", 0.05, new THREE.Vector3(-0.78, 0.98, 2.62), new THREE.Vector3(0.78, 0.98, 2.62));
+    kit.cylinder("dark", 0.13, 0.13, 0.5, 0, 0.95, 2.58, "x", 12);
+    kit.box("dark", 1.7, 0.12, 0.62, 0, 0.55, 2.5);
+    // Roof, turret ring and the hatch surround.
+    kit.profile("paint", [[-2.9, 1.64], [-0.25, 1.6], [-0.25, 1.9], [-2.9, 1.94]], 2.1, 0, 0.04);
+    kit.cylinder("dark", 0.62, 0.66, 0.16, 0, 1.96, -0.85, "y", 20);
+    // Snorkel up the A-pillar, antenna, spare, jerry cans, marker bar.
+    kit.box("dark", 0.16, 1.3, 0.16, -1.02, 1.9, 0.82);
+    kit.strut("dark", 0.06, new THREE.Vector3(-1.02, 2.5, 0.86), new THREE.Vector3(-1.02, 2.62, 0.5));
+    kit.strut("dark", 0.012, new THREE.Vector3(1.0, 1.9, -2.4), new THREE.Vector3(1.16, 2.9, -2.5));
+    kit.cylinder("rubber", 0.54, 0.54, 0.28, 0, 1.3, -3.0, "z", 16);
+    kit.cylinder("rim", 0.26, 0.26, 0.3, 0, 1.3, -3.02, "z", 12);
+    for (const jx of [-0.62, 0.62]) {
+      kit.box("dark", 0.34, 0.46, 0.22, jx, 1.14, -2.6);
+    }
+    kit.box("dark", 0.8, 0.06, 0.14, 0, 2.02, -1.6);
+    for (let i = -1; i <= 1; i += 1) kit.box("light", 0.12, 0.05, 0.07, i * 0.2, 2.06, -1.6);
+    // Interior: two seats, dash, wheel.
+    for (const sx of [-0.5, 0.5]) {
+      kit.box("liner", 0.5, 0.16, 0.5, sx, 0.96, -0.5);
+      kit.box("liner", 0.5, 0.56, 0.14, sx, 1.26, -0.78, 0.1);
+      kit.box("liner", 0.22, 0.28, 0.12, sx, 1.44, -0.8);
+    }
+    kit.box("dark", 1.9, 0.2, 0.34, 0, 1.16, 0.62);
+    kit.torus("dark", 0.17, 0.024, -0.5, 1.28, -1.15, -0.12);
+    // Lights.
+    for (const sx of [-0.76, 0.76]) kit.box("light", 0.36, 0.22, 0.07, sx, 1.14, 2.66);
+    for (const sx of [-0.9, 0.9]) kit.box("light", 0.14, 0.1, 0.06, sx, 0.98, 2.64);
+    for (const sx of [-0.74, 0.74]) kit.box("dark", 0.32, 0.24, 0.07, sx, 1.12, -2.94);
+    // Exhaust.
+    kit.strut("dark", 0.055, new THREE.Vector3(0.82, 0.5, -2.7), new THREE.Vector3(0.82, 0.55, -3.08));
+    this.seatOffset.set(-0.5, 1.28, -0.5);
+  }
+
+  /** The ATV: a 90 hp quad that will out-run everything and survive nothing. */
+  private buildAtv(kit: VehicleKit): void {
+    // Tub and seat base.
+    kit.profile("paint", [[-0.85, 0.36], [0.9, 0.36], [0.95, 0.62], [0.55, 0.7], [-0.55, 0.7], [-0.85, 0.6]], 1.05, 0, 0.03);
+    // Nose, mudguards and the front rack.
+    kit.profile("paint", [[0.85, 0.56], [1.2, 0.5], [1.22, 0.72], [0.9, 0.8]], 0.95, 0, 0.02);
+    for (const sx of [-0.5, 0.5]) {
+      kit.box("paint", 0.34, 0.06, 0.5, sx, 0.62, 0.66, 0, 0, sx > 0 ? -0.08 : 0.08);
+      kit.box("paint", 0.34, 0.06, 0.5, sx, 0.62, -0.7, 0, 0, sx > 0 ? 0.08 : -0.08);
+    }
+    kit.box("dark", 0.7, 0.05, 0.28, 0, 0.78, 1.05);
+    kit.box("dark", 0.72, 0.05, 0.26, 0, 0.76, -0.92);
+    // Saddle, bars, headlight pod.
+    kit.box("liner", 0.44, 0.16, 0.66, 0, 0.8, -0.28);
+    kit.box("liner", 0.4, 0.14, 0.24, 0, 0.92, -0.66);
+    kit.strut("dark", 0.03, new THREE.Vector3(-0.42, 0.95, 0.52), new THREE.Vector3(0.42, 0.95, 0.52));
+    kit.strut("dark", 0.03, new THREE.Vector3(-0.42, 0.95, 0.52), new THREE.Vector3(-0.46, 0.86, 0.4));
+    kit.strut("dark", 0.03, new THREE.Vector3(0.42, 0.95, 0.52), new THREE.Vector3(0.46, 0.86, 0.4));
+    kit.box("dark", 0.5, 0.16, 0.14, 0, 0.92, 0.78);
+    kit.box("light", 0.16, 0.1, 0.06, -0.15, 0.92, 0.86);
+    kit.box("light", 0.16, 0.1, 0.06, 0.15, 0.92, 0.86);
+    kit.box("light", 0.1, 0.07, 0.05, 0, 0.82, -0.98);
+    // Engine block, exhaust, foot pegs, rear cargo box.
+    kit.box("dark", 0.6, 0.24, 0.36, 0, 0.56, 0.3);
+    kit.strut("dark", 0.04, new THREE.Vector3(0.34, 0.5, -0.1), new THREE.Vector3(0.5, 0.62, -0.7));
+    kit.box("dark", 0.24, 0.05, 0.1, -0.54, 0.42, -0.1);
+    kit.box("dark", 0.24, 0.05, 0.1, 0.54, 0.42, -0.1);
+    kit.box("liner", 0.5, 0.22, 0.34, 0, 0.82, -0.92);
+    this.seatOffset.set(0, 0.98, -0.3);
+  }
+
+  /**
+   * The roof gun.
+   *
+   * Two nested groups: the ring yaws, the cradle pitches, the merged receiver +
+   * barrel + ammo box ride in the cradle. Three draws for the whole mount, all
+   * disposed with the hull.
+   */
+  private buildTurret(paint: THREE.Material, dark: THREE.Material): void {
+    const ring = new THREE.Group();
+    ring.position.set(0, 2.02, -0.85);
+    const gun = new THREE.Group();
+    ring.add(gun);
+    const kit = new VehicleKit();
+    // Shield and mount.
+    kit.box("paint", 0.9, 0.5, 0.08, 0, 0.28, 0.3);
+    kit.cylinder("dark", 0.16, 0.2, 0.24, 0, 0, 0, "y", 12);
+    // Receiver, barrel shroud, muzzle, ammo box and belt.
+    kit.box("dark", 0.2, 0.22, 0.7, 0, 0.34, -0.16);
+    kit.cylinder("dark", 0.055, 0.06, 0.95, 0, 0.34, -0.9, "z", 12);
+    kit.cylinder("dark", 0.075, 0.075, 0.24, 0, 0.34, -0.52, "z", 12);
+    kit.box("dark", 0.24, 0.26, 0.3, 0.24, 0.26, 0.02);
+    kit.box("liner", 0.06, 0.05, 0.34, 0.24, 0.36, -0.12);
+    kit.strut("dark", 0.03, new THREE.Vector3(-0.26, 0.62, 0.06), new THREE.Vector3(-0.12, 0.34, -0.12));
+    const materials = { paint, dark, glass: dark, rubber: dark, liner: dark, light: dark, rim: dark };
+    this.geometries.push(...kit.finish(gun, materials, "turret"));
+    ring.visible = true;
+    this.mesh.add(ring);
+    this.turretGroup = ring;
+    this.gunGroup = gun;
+  }
+
+  /** Two exhaust flames that only exist while the boost is lit. */
+  private buildFlames(): void {
+    const material = new THREE.MeshBasicMaterial({ color: 0xff8a2a, transparent: true, opacity: 0.9 });
+    this.materials.push(material);
+    const zones: [number, number, number][] = this.kind === "humvee"
+      ? [[0.82, 0.55, -3.1]]
+      : this.kind === "atv" ? [[0.5, 0.62, -0.72]] : [[0.7, 0.5, -2.98]];
+    for (const [x, y, z] of zones) {
+      const geo = new THREE.ConeGeometry(0.09, 0.5, 8, 1, true);
+      geo.rotateX(Math.PI / 2);
+      geo.translate(0, 0, -0.25);
+      this.geometries.push(geo);
+      const flame = new THREE.Mesh(geo, material);
+      flame.position.set(x, y, z);
+      flame.rotation.x = Math.PI;
+      flame.visible = false;
+      this.mesh.add(flame);
+      this.flames.push(flame);
+    }
   }
 
   /** Tactical 4×4: crew cab, cargo bed, bull bar, spare, jerry cans. */
@@ -413,7 +841,7 @@ export class Vehicle {
   }
 
   aabb(out: { min: THREE.Vector3; max: THREE.Vector3 }) {
-    const ext = this.kind === "truck" ? { w: 1.2, l: 2.4, h: 2.0 } : { w: 0.9, l: 1.6, h: 1.5 };
+    const ext = this.spec.size;
     const c = Math.abs(Math.cos(this.heading));
     const s = Math.abs(Math.sin(this.heading));
     const ew = ext.w * c + ext.l * s;
@@ -436,83 +864,216 @@ export class Vehicle {
     return out.copy(this.seatOffset).applyAxisAngle(UP, this.heading).add(this.pos);
   }
 
+  /**
+   * One frame of vehicle physics.
+   *
+   * The frame is split into fixed `1/120 s` substeps, which is what makes the
+   * integration stable at any frame time the browser can hand us: a 16 ms frame
+   * runs two substeps, a 50 ms frame runs six, and a stalled tab is clamped to
+   * 50 ms rather than exploding. The velocity is carried as a world vector, so
+   * the nose can rotate faster than the travel direction — that difference *is*
+   * the drift, and the handbrake is what lets it build.
+   */
   update(dt: number, input: InputState | null, world: VehicleWorld, binds: Keybinds = DEFAULT_KEYBINDS) {
-    if (this.dead) return;
-    const maxSpd = this.kind === "truck" ? 17 : 24;
-    const accel = this.kind === "truck" ? 7 : 11;
-    if (input) {
-      const fwd = (held(input.keys, binds, "forward") ? 1 : 0) - (held(input.keys, binds, "back") ? 1 : 0);
-      const steerIn = (held(input.keys, binds, "left") ? 1 : 0) - (held(input.keys, binds, "right") ? 1 : 0);
-      if (fwd > 0) this.speed = Math.min(this.speed + accel * dt, maxSpd);
-      else if (fwd < 0) this.speed = Math.max(this.speed - accel * 1.2 * dt, -maxSpd * 0.35);
-      else this.speed = damp(this.speed, 0, 0.6, dt);
-      if (held(input.keys, binds, "jump")) this.speed = damp(this.speed, 0, 6, dt);
-      this.steer = damp(this.steer, steerIn, 8, dt);
-      const steerAuthority = clamp(Math.abs(this.speed) / 6, 0, 1) * 1.5;
-      this.heading += this.steer * steerAuthority * dt * Math.sign(this.speed);
+    const e = this.events;
+    e.horn = false;
+    e.detonated = false;
+    e.fuseStarted = false;
+    e.shots = 0;
+    e.slip = 0;
+    e.boosting = false;
+    e.stage = this.stage;
+    e.fuseLeft = this.fuse;
+    if (!Number.isFinite(dt) || dt <= 0) return;
+    const frame = Math.min(dt, VEHICLE.maxStepSeconds);
+
+    // ---- boost meter: 3 s of 1.6×, 18 s to refill ----
+    const wantsBoost =
+      input !== null && !this.dead && this.driven && held(input.keys, binds, "boost") && this.boostCharge > 0;
+    if (wantsBoost) {
+      this.boostCharge = Math.max(0, this.boostCharge - frame / VEHICLE.boost.seconds);
+      this.boostActive = this.boostCharge > 0;
     } else {
-      this.speed = damp(this.speed, 0, 0.8, dt);
-      this.steer = damp(this.steer, 0, 6, dt);
+      this.boostCharge = Math.min(1, this.boostCharge + frame / VEHICLE.boost.regenSeconds);
+      this.boostActive = false;
+    }
+    e.boosting = this.boostActive;
+    for (const flame of this.flames) flame.visible = this.boostActive;
+
+    if (input !== null && !this.dead) e.horn = input.justPressed.has(binds.horn);
+
+    // ---- the fuse: 0.9 s of warning, then the caller blows it up ----
+    if (this.dead) {
+      this.boostActive = false;
+      if (this.fuse > 0) {
+        this.fuse = Math.max(0, this.fuse - frame);
+        e.fuseLeft = this.fuse;
+        if (this.fuse === 0) {
+          e.detonated = true;
+          this.fuse = 0;
+        }
+      }
+      this.speed = damp(this.speed, 0, 2.4, frame);
+      this.velocity.set(this.speed * Math.sin(this.heading), this.speed * Math.cos(this.heading));
     }
 
-    // integrate
+    // ---- fixed substeps ----
+    const steps = Math.max(1, Math.ceil(frame / VEHICLE.substep));
+    const h = frame / steps;
+    for (let i = 0; i < steps; i += 1) this.step(h, input, world, binds);
+
+    // ---- visuals: pose, wheels, lights, turret, damage FX clocks ----
+    this.mesh.position.copy(this.pos);
     const dir = this.forwardDir();
-    const nx = this.pos.x + dir.x * this.speed * dt;
-    const nz = this.pos.z + dir.z * this.speed * dt;
-    // collide with world AABBs
-    let blocked = false;
-    if (Math.abs(this.speed) > 0.1) {
-      const idxs = world.collidersNear(nx, nz, 3, this.nearColliders);
-      for (const i of idxs) {
-        const c = world.colliders[i];
-        if (c.max.y < this.pos.y + 0.4) continue;
-        if (
-          nx + 1.1 > c.min.x && nx - 1.1 < c.max.x &&
-          nz + 1.1 > c.min.z && nz - 1.1 < c.max.z
-        ) { blocked = true; break; }
-      }
-    }
-    if (blocked) {
-      if (Math.abs(this.speed) > 10) this.hp -= Math.abs(this.speed) * 1.2;
-      this.speed *= -0.25;
-    } else {
-      this.pos.x = clamp(nx, -600, 600);
-      this.pos.z = clamp(nz, -600, 600);
-    }
-    // terrain follow + slope tilt
-    const h = terrainHeight(this.pos.x, this.pos.z);
     const aheadH = terrainHeight(this.pos.x + dir.x * 2, this.pos.z + dir.z * 2);
     const side = this.sideScratch.set(-dir.z, 0, dir.x);
     const sideH = terrainHeight(this.pos.x + side.x, this.pos.z + side.z);
     const sideH2 = terrainHeight(this.pos.x - side.x, this.pos.z - side.z);
-    this.pos.y = damp(this.pos.y, h, 12, dt);
-    this.mesh.position.copy(this.pos);
-    // Pitch/roll here is the suspension response to the slope it is sitting on.
+    const groundH = terrainHeight(this.pos.x, this.pos.z);
     this.mesh.rotation.set(
-      clamp((h - aheadH) / 2.4, -0.4, 0.4),
+      clamp((groundH - aheadH) / 2.4, -0.4, 0.4),
       this.heading,
-      clamp((sideH2 - sideH) / 2.2, -0.35, 0.35)
+      clamp((sideH2 - sideH) / 2.2, -0.35, 0.35),
     );
-    // wheels: spin ∝ speed, front pair steers
-    const spin = (this.speed / this.wheelRadius) * dt;
+    const spin = (this.speed / this.wheelRadius) * frame;
     for (const w of this.wheels) w.rotation.x += spin;
     for (const w of this.frontWheels) w.rotation.y = this.steer * 0.45;
-    // Brake lights flare when the driver is on the brakes: the tail-light quads
-    // share the `light` material, so this is one write, not a per-mesh pass.
     const braking = input !== null && this.speed > 0.5 && held(input.keys, binds, "back");
-    for (const material of this.headlightMats) material.emissiveIntensity = braking ? 3.4 : 1.8;
-    // water stall
-    if (h < -0.4) {
-      this.speed = damp(this.speed, 0, 2, dt);
-      this.hp -= dt * 8;
+    for (const material of this.headlightMats) {
+      material.emissiveIntensity = this.dead ? 0 : braking ? 3.4 : this.boostActive ? 3 : 1.8;
     }
-    if (this.hp <= 0) this.kill();
+    // Turret: slew toward the aim, and only visible while somebody can use it.
+    if (this.turretGroup !== null) {
+      const wantRelative = this.turretTargetYaw - this.heading;
+      this.turretYaw = angleDamp(this.turretYaw, wantRelative, VEHICLE.turretSlew, frame);
+      this.turretPitch = damp(this.turretPitch, this.turretTargetPitch, VEHICLE.turretSlew, frame);
+      this.turretGroup.rotation.y = this.turretYaw;
+      if (this.gunGroup !== null) this.gunGroup.rotation.x = -this.turretPitch;
+    }
+    e.slip = Math.abs(this.slip);
+    if (this.smokeAcc > 0) this.smokeAcc = Math.max(0, this.smokeAcc - frame);
+    if (this.fireAcc > 0) this.fireAcc = Math.max(0, this.fireAcc - frame);
   }
 
+  /** One fixed substep: engine, grip, collision, water and contact. */
+  private step(h: number, input: InputState | null, world: VehicleWorld, binds: Keybinds): void {
+    const spec = this.spec;
+    const canDrive = input !== null && this.driven && !this.dead;
+    const maxSpeed = spec.maxSpeed * (this.boostActive ? VEHICLE.boost.multiplier : 1);
+    const forwardHeld = canDrive && held(input.keys, binds, "forward");
+    const backHeld = canDrive && held(input.keys, binds, "back");
+    const steerIn = canDrive
+      ? (held(input.keys, binds, "left") ? 1 : 0) - (held(input.keys, binds, "right") ? 1 : 0)
+      : 0;
+    const handbrake = canDrive && held(input.keys, binds, "handbrake");
+
+    // ---- engine on the forward axis ----
+    if (forwardHeld) {
+      // Never clamp *down*: a hull that just spent its nitro must be allowed to
+      // carry the speed until drag takes it, not snap back the frame it ends.
+      this.speed = Math.min(this.speed + spec.accel * h, Math.max(maxSpeed, this.speed));
+    } else if (backHeld) {
+      this.speed = Math.max(this.speed - spec.accel * 1.2 * h, -spec.maxSpeed * 0.35);
+    } else {
+      this.speed = damp(this.speed, 0, 0.6, h);
+    }
+    // The handbrake scrubs speed slowly on purpose: lock the rears and the car
+    // keeps travelling, which is exactly what a drift needs.
+    if (handbrake) this.speed = damp(this.speed, 0, 0.9, h);
+    if (this.speed > maxSpeed) this.speed = damp(this.speed, maxSpeed, 1.1, h);
+
+    // ---- steering: the nose turns faster than the travel direction ----
+    this.steer = damp(this.steer, steerIn, 8, h);
+    const authority = clamp(Math.abs(this.speed) / 6, 0, 1) * 1.5;
+    const extra = handbrake ? VEHICLE.drift.steerScale : 1;
+    this.heading += this.steer * authority * extra * h * Math.sign(this.speed || 1);
+
+    // ---- grip: world velocity is projected onto the new nose ----
+    this.fwd.set(Math.sin(this.heading), Math.cos(this.heading));
+    this.right.set(this.fwd.y, -this.fwd.x);
+    let vf = this.velocity.x * this.fwd.x + this.velocity.y * this.fwd.y;
+    let vl = this.velocity.x * this.right.x + this.velocity.y * this.right.y;
+    // `this.speed` is the engine's forward speed (and the HUD's number); the
+    // tyres pull the actual velocity toward it, which is what lets a handbrake
+    // slide exist without the throttle being thrown away every substep.
+    vf = damp(vf, this.speed, 8, h);
+    const grip = spec.grip * (handbrake ? VEHICLE.drift.gripScale : 1);
+    vl *= Math.exp(-grip * h);
+    // Slip is capped: past 28° the tyres bite and the slide dies.
+    const maxSlip = Math.tan((VEHICLE.drift.maxSlipDegrees * Math.PI) / 180) * Math.abs(vf) + 0.4;
+    vl = clamp(vl, -maxSlip, maxSlip);
+    this.slip = vl;
+    this.velocity.set(this.fwd.x * vf + this.right.x * vl, this.fwd.y * vf + this.right.y * vl);
+
+    // ---- integrate + collide ----
+    const nx = this.pos.x + this.velocity.x * h;
+    const nz = this.pos.z + this.velocity.y * h;
+    const moving = Math.hypot(this.velocity.x, this.velocity.y) > 0.05;
+    let blocked = false;
+    if (moving) {
+      const idxs = world.collidersNear(nx, nz, 3.4, this.nearColliders);
+      const half = this.footprint();
+      for (const i of idxs) {
+        const c = world.colliders[i];
+        if (c.max.y < this.pos.y + 0.4) continue;
+        if (nx + half.x > c.min.x && nx - half.x < c.max.x && nz + half.z > c.min.z && nz - half.z < c.max.z) {
+          blocked = true;
+          break;
+        }
+      }
+      // Water is a domain bound, not a suggestion: a land vehicle stops at the
+      // wading depth instead of driving to the bottom of the bay.
+      const ground = terrainHeight(nx, nz);
+      this.wading = ground < WATER_Y - 0.05;
+      if (ground < WATER_Y - VEHICLE.wadeDepth) blocked = true;
+    } else {
+      this.wading = terrainHeight(this.pos.x, this.pos.z) < WATER_Y - 0.05;
+    }
+    if (blocked) {
+      if (Math.abs(this.speed) > 10) this.damage(Math.abs(this.speed) * 1.2);
+      this.speed *= -0.25;
+      this.velocity.multiplyScalar(-0.25);
+      this.slip *= -0.25;
+    } else {
+      this.pos.x = clamp(nx, -600, 600);
+      this.pos.z = clamp(nz, -600, 600);
+    }
+    // Contact: damp onto the ground, and slow down fording water.
+    const hGround = terrainHeight(this.pos.x, this.pos.z);
+    this.pos.y = damp(this.pos.y, hGround, 12, h);
+    if (this.wading) this.speed = damp(this.speed, 0, 1.4, h);
+  }
+
+  /** Half extents of the collision footprint, rotated to the current heading. */
+  private footprint(): { x: number; z: number } {
+    const c = Math.abs(Math.cos(this.heading));
+    const s = Math.abs(Math.sin(this.heading));
+    return {
+      x: this.spec.size.w * c + this.spec.size.l * s,
+      z: this.spec.size.w * s + this.spec.size.l * c,
+    };
+  }
+
+  /**
+   * Puts the hull out of action and starts the 0.9 s detonation fuse.
+   *
+   * `dead` is immediate — seats are refused, the gun will not fire, the hull
+   * will not drive — but the *blast* waits for the fuse, which is what the
+   * warning tone and the HUD countdown are timed against.
+   */
   kill() {
     if (this.dead) return;
     this.dead = true;
-    this.speed = 0;
+    this.fuse = VEHICLE.fuseSeconds;
+    this.stage = 3;
+    this.events.fuseStarted = true;
+    this.events.stageChanged = true;
+    this.events.stage = 3;
+    this.events.fuseLeft = this.fuse;
+    this.occupied = false;
+    this.seat = -1;
+    this.boostActive = false;
+    for (const flame of this.flames) flame.visible = false;
     for (const m of this.bodyMats) {
       m.color.set(0x1a1a1a);
       m.emissive.set(0x000000);
@@ -524,6 +1085,10 @@ export class Vehicle {
 
   /** Releases every geometry and material this vehicle created. */
   dispose(): void {
+    this.turretGroup?.removeFromParent();
+    this.turretGroup = null;
+    this.gunGroup = null;
+    this.flames.length = 0;
     this.mesh.removeFromParent();
     for (const geo of this.geometries) geo.dispose();
     this.geometries.length = 0;

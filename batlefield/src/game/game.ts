@@ -2,7 +2,7 @@
 // GAME — match orchestration, combat resolution, all systems
 // ============================================================
 import * as THREE from "three";
-import { MAP_SIZE, World, terrainHeight, POIS, ISLAND_R } from "./world";
+import { MAP_SIZE, World, terrainHeight, POIS, ISLAND_R, WATER_Y } from "./world";
 import { SkyEnv } from "./sky";
 import { AmbientDirector } from "./ambient";
 import { chainDamage, planChain, stepLadder, type LadderState } from "./interiors";
@@ -42,7 +42,9 @@ import { ParticleFX } from "./particles";
 import { LootManager, LootEntity } from "./loot";
 import { Bot, BotManager, BotSensors, BotHooks, TargetInfo, Difficulty, BOT_NAMES } from "./bots";
 import { disposeSoldierLibrary } from "./soldierRig";
-import { VehicleManager, Vehicle } from "./vehicles";
+import { VehicleManager, Vehicle, seatLabel, VEHICLE } from "./vehicles";
+import { BoatManager, Boat, BOAT } from "./boats";
+import { ChaseCamera } from "./vehicleCamera";
 import { Zone } from "./zone";
 import { Player, InputState, PlayerHooks } from "./player";
 import { PerfMonitor } from "./perf";
@@ -203,6 +205,15 @@ export interface MatchStartOptions {
   xp?: number;
 }
 
+/** Damage stage of a hull for the HUD: 0 intact, 1 smoke, 2 fire, 3 critical. */
+export function hullStageOf(hull: { hp: number; maxHp: number; dead: boolean }): number {
+  if (hull.dead || hull.hp <= 0) return 3;
+  const frac = hull.hp / hull.maxHp;
+  if (frac <= 0.3) return 2;
+  if (frac <= 0.6) return 1;
+  return 0;
+}
+
 export class Game {
   canvas: HTMLCanvasElement;
   emit: Emit;
@@ -218,6 +229,19 @@ export class Game {
   loot: LootManager;
   bots: BotManager;
   vehicles: VehicleManager;
+  /** 5J: the coastal patrol boats. */
+  boats: BoatManager;
+  /** The boat the player is in, if any (never both a boat and a vehicle). */
+  drivenBoat: Boat | null = null;
+  /** 5J: the third-person chase rig used while driving. */
+  private readonly chase = new ChaseCamera();
+  /** Hull heading last frame, and the smoothed yaw rate the boom leads with. */
+  private camHullHeading = 0;
+  private camYawRate = 0;
+  /** 5J: procedural radio. 0 = off, 1..2 = station. */
+  private radioStation: 0 | 1 | 2 = 0;
+  /** Rate limit for the tyre-screech cue. */
+  private skidT = 0;
   zone: Zone;
   player: Player;
   vm: ViewModel;
@@ -377,6 +401,8 @@ export class Game {
   lootMessageT = 0;
   skirmishT = 8;
   engineLoop: { stop: () => void; setParam?: (k: string, v: number) => void } | null = null;
+  /** 5J: the procedural radio loop (one of the two stations). */
+  private radioLoop: { stop: () => void; setLevel?: (l: number) => void } | null = null;
   windLoop: { stop: () => void; setParam?: (k: string, v: number) => void; setLevel?: (l: number) => void } | null = null;
   rainLoop: { stop: () => void; setParam?: (k: string, v: number) => void; setLevel?: (l: number) => void } | null = null;
   /** Dynamic weather schedule for this match (pure data — see weather.ts). */
@@ -412,6 +438,8 @@ export class Game {
   private tmpV3 = new THREE.Vector3();
   // Camera-space temporaries: `renderCamera` used to build four `Vector3`s on
   // every frame, which was pure garbage per second (task 3.3).
+  /** Scratch Euler for the mounted-gun aim (5J). */
+  private readonly camAimEuler = new THREE.Euler(0, 0, 0, "YXZ");
   private readonly camA = new THREE.Vector3();
   private readonly camB = new THREE.Vector3();
   private readonly camC = new THREE.Vector3();
@@ -442,6 +470,7 @@ export class Game {
     this.loot = new LootManager(this.scene);
     this.bots = new BotManager(this.scene);
     this.vehicles = new VehicleManager(this.scene, this.world.materials);
+    this.boats = new BoatManager(this.scene, this.world.materials);
     this.zone = new Zone(this.scene, this.rng);
     this.peerNet = new PeerRenderer(this.scene);
     this.player = new Player();
@@ -678,6 +707,20 @@ export class Game {
       e.preventDefault();
       this.togglePingWheel();
       return;
+    }
+    // Phase 5J: the driving context. These three only exist behind the wheel,
+    // so they can never shadow a bind that matters on foot.
+    if (this.phase === "combat" && (this.drivenVehicle !== null || this.drivenBoat !== null)) {
+      if (e.code === this.binds.swapSeat) {
+        e.preventDefault();
+        this.swapSeat();
+        return;
+      }
+      if (e.code === this.binds.radio) {
+        e.preventDefault();
+        this.cycleRadio();
+        return;
+      }
     }
     if (this.pingWheelOpen) {
       const digit = ["Digit1", "Digit2", "Digit3", "Digit4"].indexOf(e.code);
@@ -926,6 +969,11 @@ export class Game {
     this.rng = mulberry32((Date.now() % 1000000) + 7);
     this.loot.spawnAll(this.world, this.rng);
     this.vehicles.spawnAll(this.world);
+    this.boats.spawnAll(this.world.boatSpawns);
+    // 5J: every match starts on foot with the radio off.
+    this.radioStation = 0;
+    this.drivenBoat = null;
+    this.chase.reset();
     // 5I: bake the cover field once per match from the world's own colliders.
     // The world does not move, so this is the only time it costs anything.
     this.cover = CoverField.bake(this.world.colliders);
@@ -1321,6 +1369,10 @@ export class Game {
     this.bots.clear();
     this.loot.clear();
     this.vehicles.clear();
+    this.boats.clear();
+    if (this.radioLoop) { this.radioLoop.stop(); this.radioLoop = null; }
+    this.radioStation = 0;
+    this.drivenBoat = null;
     this.fx.setRain(0, this.settings.quality);
     this.peerNet.setPeers([], "");
     this.zone.wall.visible = false;
@@ -1360,6 +1412,14 @@ export class Game {
   // ============================================================
   private playerHooks: PlayerHooks = {
     fire: (origin, dir, w) => {
+      // 5J: leaning out of a moving hull costs accuracy — a flat 15 % cone
+      // penalty, applied to the shot direction before it is traced.
+      if (this.player.leanOut) {
+        dir.x += (this.rng() - 0.5) * 0.022;
+        dir.y += (this.rng() - 0.5) * 0.022;
+        dir.z += (this.rng() - 0.5) * 0.022;
+        dir.normalize();
+      }
       this.resolveShot(origin, dir, w, { player: true });
       this.netEventSink?.("shot", {
         weaponId: w.defId,
@@ -1650,12 +1710,11 @@ export class Game {
         break;
       }
       case "vehicle": {
+        // 5J: damage goes through the hull's own stage/fuse machine. Reaching
+        // zero does not explode it here — it arms the 0.9 s fuse, and
+        // `updateVehicleEvents` detonates it when the warning runs out.
         this.fx.impactOn(hitPoint, "metal", this.tmpV3.copy(dir).negate());
-        hitVehicle!.hp -= dmg;
-        if (hitVehicle!.hp <= 0 && !hitVehicle!.dead) this.explodeVehicle(hitVehicle!, shooter);
-        else if (hitVehicle!.hp < hitVehicle!.maxHp * 0.35) {
-          if (Math.random() < 0.3) this.fx.dustKick(hitVehicle!.pos);
-        }
+        hitVehicle!.damage(dmg);
         break;
       }
       case "bot": {
@@ -1759,7 +1818,7 @@ export class Game {
   }
 
   private explodeVehicle(v: Vehicle, shooter: { player?: boolean; bot?: Bot }) {
-    v.kill();
+    // The hull is already dead (the fuse ran out); this is the blast itself.
     const p = v.pos.clone();
     p.y += 1;
     this.explosionAt(p, 10, shooter);
@@ -1808,13 +1867,14 @@ export class Game {
         });
       }
     }
-    // chain vehicles
+    // chain vehicles: the damage arms each hull's own fuse
     for (const v of this.vehicles.vehicles) {
       if (v.dead) continue;
-      if (v.pos.distanceTo(pos) < radius) {
-        v.hp -= 140;
-        if (v.hp <= 0) this.explodeVehicle(v, shooter);
-      }
+      if (v.pos.distanceTo(pos) < radius) v.damage(140);
+    }
+    for (const boat of this.boats.boats) {
+      if (boat.dead) continue;
+      if (boat.pos.distanceTo(pos) < radius) boat.damage(140);
     }
     for (const ex of this.world.explosives) {
       if (ex.dead) continue;
@@ -2838,21 +2898,10 @@ export class Game {
   }
 
   private tryUse() {
-    // F key: vehicles + revive
+    // F key: vehicles, boats + revive
     if (this.phase !== "combat") return;
-    if (this.drivenVehicle) {
-      // exit
-      const v = this.drivenVehicle;
-      v.occupied = false;
-      this.drivenVehicle = null;
-      this.player.inVehicle = false;
-      const side = new THREE.Vector3(-1.6, 0, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), v.heading);
-      this.player.pos.set(v.pos.x + side.x, terrainHeight(v.pos.x + side.x, v.pos.z + side.z) + 0.1, v.pos.z + side.z);
-      this.player.vel.set(0, 0, 0);
-      if (this.engineLoop) { this.engineLoop.stop(); this.engineLoop = null; }
-      audio.equip();
-      return;
-    }
+    if (this.drivenVehicle) { this.exitVehicle(); return; }
+    if (this.drivenBoat) { this.exitBoat(); return; }
     // revive downed teammate
     const downed = this.bots.bots.find((b) => b.friendly && b.alive && b.downed && b.pos.distanceTo(this.player.pos) < 2.6);
     if (downed && !this.reviveTarget) {
@@ -2860,15 +2909,119 @@ export class Game {
       this.reviveT = 0;
       return;
     }
-    const v = this.vehicles.nearest(this.player.pos, 3.4);
-    if (v && !this.player.downed) {
-      this.drivenVehicle = v;
-      v.occupied = true;
-      this.player.inVehicle = true;
-      this.player.reloading = 0;
-      this.engineLoop = audio.startEngine();
-      audio.equip();
+    if (this.player.downed || this.player.dead) return;
+    const v = this.vehicles.nearest(this.player.pos, 3.6);
+    if (v !== null) { this.mountVehicle(v); return; }
+    // The boat deck sits above the waterline, so boarding has a longer reach.
+    const boat = this.boats.nearest(this.player.pos, 4.6);
+    if (boat !== null) this.mountBoat(boat);
+  }
+
+  /**
+   * Gets into a vehicle (5J: at the driver's seat, or wherever you left it).
+   *
+   * The engine loop is voiced per class and the chase rig is reset, because a
+   * camera that eases in from the player's old position reads as a bug.
+   */
+  private mountVehicle(v: Vehicle): void {
+    if (!v.enter(0)) return;
+    this.drivenVehicle = v;
+    this.player.inVehicle = true;
+    this.player.reloading = 0;
+    this.engineLoop = audio.startEngine(v.kind);
+    this.chase.reset();
+    audio.equip();
+    this.announce(seatLabel(v.seat, v.spec), v.spec.label, "info");
+  }
+
+  private exitVehicle(): void {
+    const v = this.drivenVehicle;
+    if (v === null) return;
+    v.leave();
+    this.drivenVehicle = null;
+    this.player.inVehicle = false;
+    const side = new THREE.Vector3(-1.6, 0, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), v.heading);
+    this.player.pos.set(v.pos.x + side.x, terrainHeight(v.pos.x + side.x, v.pos.z + side.z) + 0.1, v.pos.z + side.z);
+    this.player.vel.set(0, 0, 0);
+    if (this.engineLoop) { this.engineLoop.stop(); this.engineLoop = null; }
+    this.chase.reset();
+    audio.equip();
+  }
+
+  private mountBoat(boat: Boat): void {
+    if (!boat.enter(0)) return;
+    this.drivenBoat = boat;
+    this.player.inVehicle = true;
+    this.player.reloading = 0;
+    this.engineLoop = audio.startEngine("boat");
+    this.chase.reset();
+    audio.equip();
+    this.announce("HELM", "COASTAL PATROL BOAT", "info");
+  }
+
+  private exitBoat(): void {
+    const boat = this.drivenBoat;
+    if (boat === null) return;
+    boat.leave();
+    this.drivenBoat = null;
+    this.player.inVehicle = false;
+    // Step off onto the nearest beach within swimming reach; if there is none,
+    // the player treads water where the hull is (the swim system handles it).
+    const shore = this.nearestShore(boat.pos.x, boat.pos.z, 26);
+    this.player.pos.set(shore.x, shore.y, shore.z);
+    this.player.vel.set(0, 0, 0);
+    if (this.engineLoop) { this.engineLoop.stop(); this.engineLoop = null; }
+    this.chase.reset();
+    audio.equip();
+  }
+
+  /** Nearest dry-ish point to (x, z), searched on rings out to `range`. */
+  private nearestShore(x: number, z: number, range: number): { x: number; y: number; z: number } {
+    for (let r = 4; r <= range; r += 4) {
+      for (let i = 0; i < 12; i += 1) {
+        const a = (i / 12) * Math.PI * 2;
+        const px = x + Math.cos(a) * r;
+        const pz = z + Math.sin(a) * r;
+        const h = terrainHeight(px, pz);
+        if (h > WATER_Y + 0.15) return { x: px, y: h + 0.1, z: pz };
+      }
     }
+    return { x, y: WATER_Y + 0.4, z };
+  }
+
+  /** 5J: cycles the occupied seat. Driver → passenger(s) → gunner → driver. */
+  private swapSeat(): void {
+    const v = this.drivenVehicle;
+    if (v !== null) {
+      const seat = v.cycleSeat();
+      if (seat < 0) return;
+      audio.uiClick();
+      this.announce(seatLabel(seat, v.spec), v.spec.label, "info");
+      return;
+    }
+    const boat = this.drivenBoat;
+    if (boat !== null) {
+      const seat = boat.cycleSeat();
+      if (seat < 0) return;
+      audio.uiClick();
+      this.announce(seat === 0 ? "HELM" : seat === 1 ? "THWART" : "PINTLE GUN", "COASTAL PATROL BOAT", "info");
+    }
+  }
+
+  /** 5J: radio off → station 1 → station 2 → off. */
+  private cycleRadio(): void {
+    this.radioStation = (this.radioStation + 1) % 3 === 0 ? 0 : ((this.radioStation + 1) % 3) as 0 | 1 | 2;
+    if (this.radioLoop) { this.radioLoop.stop(); this.radioLoop = null; }
+    if (this.radioStation === 0) {
+      this.announce("RADIO OFF", "", "info");
+      return;
+    }
+    this.radioLoop = audio.startRadio(this.radioStation === 1 ? 1 : 2);
+    this.announce(
+      this.radioStation === 1 ? "FIELD RADIO 88.3" : "IRON HOUR 102.9",
+      this.radioStation === 1 ? "lo-fi field broadcast" : "distorted power chords",
+      "info",
+    );
   }
 
   private showLootMsg(m: string) {
@@ -3360,30 +3513,66 @@ export class Game {
       this.vm.setWeapon(this.player.weapon);
     }
 
-    // vehicles
+    // ---------- vehicles and boats (5J) ----------
     this.vehicles.update(dt, this.input, this.drivenVehicle, this.world, this.binds);
+    this.boats.update(dt, this.input, this.drivenBoat, this.world, this.binds);
+    this.updateVehicleEvents(dt);
+
+    // 5J: only a passenger may lean out and shoot; the driver keeps both hands
+    // on the wheel (and, on the humvee, the gunner has the roof mount).
+    this.player.leanOut =
+      (this.drivenVehicle !== null && this.drivenVehicle.seat > 0 && !this.drivenVehicle.onGun) ||
+      (this.drivenBoat !== null && this.drivenBoat.seat > 0 && !this.drivenBoat.onGun);
+
     if (this.drivenVehicle) {
       const v = this.drivenVehicle;
       this.player.pos.copy(v.pos);
-      this.player.pos.y = v.pos.y;
       this.player.vel.copy(v.forwardDir()).multiplyScalar(v.speed);
-      this.engineLoop?.setParam?.("rpm", Math.abs(v.speed) / 20);
+      this.engineLoop?.setParam?.("rpm", clamp(Math.abs(v.speed) / v.spec.maxSpeed, 0, 1));
+      this.engineLoop?.setParam?.("boost", v.boostActive ? 1 : 0);
       // run over bots
       if (Math.abs(v.speed) > 5) {
         for (const b of this.bots.bots) {
           if (!b.alive || b.downed) continue;
           if (b.pos.distanceTo(v.pos) < 2.0) {
             const res = b.takeDamage(Math.abs(v.speed) * 9);
-            this.fx.blood(b.pos.clone().setY(b.pos.y + 1));
+            this.fx.blood(this.tmpV.copy(b.pos).setY(b.pos.y + 1));
             audio.hurt();
             v.speed *= 0.7;
             if (res.died) this.onBotKilled(b, { player: true }, false);
           }
         }
       }
+      // 5J: the roof gun aims where the player looks and fires on the trigger.
+      v.aimTurret(this.player.yaw + Math.PI, this.player.pitch);
+      const turret = v.spec.turret;
+      const firing = this.input.lmb && v.onGun;
+      const shots = v.stepGun(dt, firing);
+      if (shots > 0 && turret !== null) this.fireMountedGun(v.pos, v, shots, turret);
       if (v.dead) {
-        this.drivenVehicle = null;
         this.player.inVehicle = false;
+        this.drivenVehicle = null;
+        v.leave();
+        if (this.engineLoop) { this.engineLoop.stop(); this.engineLoop = null; }
+      }
+    }
+
+    if (this.drivenBoat) {
+      const boat = this.drivenBoat;
+      this.player.pos.copy(boat.pos);
+      this.player.vel.set(
+        Math.sin(boat.heading) * boat.speed,
+        0,
+        Math.cos(boat.heading) * boat.speed,
+      );
+      this.engineLoop?.setParam?.("rpm", clamp(Math.abs(boat.speed) / BOAT.maxSpeed, 0, 1));
+      boat.aimTurret(this.player.yaw + Math.PI, this.player.pitch);
+      const shots = boat.stepGun(dt, this.input.lmb);
+      if (shots > 0) this.fireMountedGun(boat.pos, boat, shots, BOAT.gun);
+      if (boat.dead) {
+        this.player.inVehicle = false;
+        this.drivenBoat = null;
+        boat.leave();
         if (this.engineLoop) { this.engineLoop.stop(); this.engineLoop = null; }
       }
     }
@@ -3604,6 +3793,152 @@ export class Game {
         audio.distantShot(new THREE.Vector3(x, 200, z));
       }
     }
+  }
+
+  /**
+   * 5J: turns the per-frame vehicle events into sound and particles.
+   *
+   * The vehicles themselves never touch audio or the FX pool — they publish what
+   * happened (`VehicleEvents`) and this translates it. That is what lets the
+   * head-less soak drive a hull through a whole drift without a browser.
+   */
+  private updateVehicleEvents(dt: number): void {
+    this.skidT = Math.max(0, this.skidT - dt);
+    for (const v of this.vehicles.vehicles) {
+      const e = v.events;
+      if (e.horn) audio.horn();
+      if (e.fuseStarted) audio.detonationWarning();
+      if (e.detonated) this.explodeVehicle(v, { player: false });
+      if (v.stage === 1 && !v.dead) {
+        if (this.rng() < dt * 6) this.fx.vehicleSmoke(v.pos, 0.5);
+      } else if (v.stage >= 2 && !v.dead) {
+        if (this.rng() < dt * 14) this.fx.vehicleFire(v.pos);
+      }
+      if (e.slip > VEHICLE.drift.smokeSlip) {
+        const right = this.tmpV3.set(Math.cos(v.heading), 0, -Math.sin(v.heading));
+        this.fx.tyreSmoke(v.pos, e.slip, right);
+        if (this.skidT === 0) {
+          audio.skid(clamp(e.slip / 10, 0.2, 1));
+          this.skidT = 0.16;
+        }
+      }
+      if (e.boosting && this.rng() < dt * 30) {
+        const back = this.tmpV3.set(-Math.sin(v.heading), 0.04, -Math.cos(v.heading));
+        this.fx.boostFlame(this.tmpV.copy(v.pos).setY(v.pos.y + 0.55), back);
+      }
+    }
+    for (const boat of this.boats.boats) {
+      const e = boat.events;
+      if (e.horn) audio.horn();
+      if (e.detonated) this.explodeBoat(boat);
+    }
+  }
+
+  /** A destroyed boat's blast: same shape as a vehicle's, on the waterline. */
+  private explodeBoat(boat: Boat): void {
+    const at = this.tmpV.copy(boat.pos).setY(boat.pos.y + 0.8);
+    this.explosionAt(at, 9, { player: false });
+    if (this.drivenBoat === boat) {
+      const res = this.player.applyDamage(110);
+      this.recordDamage("BOAT EXPLOSION", 110);
+      if (res.died) this.onPlayerDeath({ killer: "YOUR BOAT", weapon: null, headshot: false });
+    }
+  }
+
+  /**
+   * Fires a mounted gun.
+   *
+   * `shots` comes from the hull's own accumulator, so the rate is exactly the
+   * spec's rpm at any frame rate. Aim is the player's camera with the gun's
+   * spread, and damage is flat with no range falloff inside `gun.range`.
+   */
+  private fireMountedGun(
+    origin: THREE.Vector3,
+    hull: Vehicle | Boat,
+    shots: number,
+    gun: { readonly rpm: number; readonly damage: number; readonly range: number; readonly spread: number },
+  ): void {
+    if (shots <= 0) return;
+    const start = this.tmpV.set(origin.x, origin.y + 2.35, origin.z);
+    const base = this.tmpV2
+      .set(0, 0, -1)
+      .applyEuler(this.camAimEuler.set(this.player.pitch, this.player.yaw, 0, "YXZ"));
+    for (let i = 0; i < shots; i += 1) {
+      const dir = this.tmpV3.copy(base);
+      dir.x += (this.rng() - 0.5) * gun.spread * 2;
+      dir.y += (this.rng() - 0.5) * gun.spread * 2;
+      dir.z += (this.rng() - 0.5) * gun.spread * 2;
+      dir.normalize();
+      this.mountedRound(start, dir, gun.damage, gun.range);
+    }
+    this.fx.muzzle(start, true, false);
+    audio.gunshot("lmg", hull.pos);
+    this.suppressAlongRay(start, base, null);
+    this.bots.hearGunshot(origin.x, origin.z, PERCEPTION.heavyGunshotRadius);
+  }
+
+  /** One mounted-gun round: world, bots, and the explosive chain. */
+  private mountedRound(origin: THREE.Vector3, dir: THREE.Vector3, damage: number, range: number): void {
+    const wHit = this.world.raycast(origin, dir, range);
+    let bestT = wHit.t;
+    let hitBot: Bot | null = null;
+    let hitVehicle: Vehicle | null = null;
+    let explosive: { hp: number; dead: boolean; pos: THREE.Vector3; aabb: { min: THREE.Vector3; max: THREE.Vector3 } } | null = null;
+    for (const b of this.bots.nearby(origin.x, origin.z, Math.min(bestT, range), this.botQueryScratch)) {
+      if (!b.alive || b.downed) continue;
+      const head = this.tmpV.set(b.pos.x, b.pos.y + 1.52, b.pos.z);
+      const th = raySphere(origin, dir, head, 0.24, bestT);
+      if (th < bestT) {
+        bestT = th;
+        hitBot = b;
+        continue;
+      }
+      const chest = this.tmpV.set(b.pos.x, b.pos.y + 1.05, b.pos.z);
+      const tc = raySphere(origin, dir, chest, 0.42, bestT);
+      if (tc < bestT) {
+        bestT = tc;
+        hitBot = b;
+      }
+    }
+    for (const v of this.vehicles.vehicles) {
+      if (v.dead) continue;
+      const hit = raySphere(origin, dir, this.tmpV.copy(v.pos).setY(v.pos.y + 1), 1.6, bestT);
+      if (hit < bestT) {
+        bestT = hit;
+        hitVehicle = v;
+        hitBot = null;
+      }
+    }
+    for (const ex of this.world.explosives) {
+      if (ex.dead) continue;
+      const hit = raySphere(origin, dir, ex.pos, 0.6, bestT);
+      if (hit < bestT) {
+        bestT = hit;
+        explosive = ex;
+        hitBot = null;
+        hitVehicle = null;
+      }
+    }
+    const point = this.tmpV2.copy(origin).addScaledVector(dir, bestT);
+    if (hitBot !== null) {
+      this.fx.impactOn(point, hitBot.armor > 0 ? "armor" : "flesh");
+      const res = hitBot.takeDamage(damage);
+      if (res.died) this.onBotKilled(hitBot, { player: true }, false);
+      this.stats.shotsHit += 1;
+      return;
+    }
+    if (hitVehicle !== null) {
+      this.fx.impactOn(point, "metal");
+      hitVehicle.damage(damage);
+      return;
+    }
+    if (explosive !== null) {
+      this.fx.impactOn(point, "metal");
+      explosive.hp -= damage;
+      if (explosive.hp <= 0) this.detonateBarrel(explosive, { player: true });
+      return;
+    }
+    if (bestT < range) this.fx.impactOn(point, wHit.aabb !== undefined ? "concrete" : "dirt");
   }
 
   private updateSupply(dt: number) {
@@ -3831,18 +4166,41 @@ export class Game {
       return;
     }
 
-    // driving
-    if (this.drivenVehicle) {
-      const v = this.drivenVehicle;
+    // driving (5J): the third-person chase rig
+    if (this.drivenVehicle !== null || this.drivenBoat !== null) {
       p.yaw -= this.input.lookDX * 0.0021;
       p.pitch = clamp(p.pitch - this.input.lookDY * 0.0021, -0.8, 0.6);
-      const seat = v.seatWorld(this.camC);
-      this.camera.position.copy(seat);
-      this.camera.rotation.set(p.pitch, p.yaw, 0, "YXZ");
-      this.camera.rotation.x += shakeX;
-      this.camera.rotation.y += shakeY;
-      const targetFov = this.settings.fov + Math.abs(v.speed) * 0.35;
-      this.camera.fov = damp(this.camera.fov, targetFov, 6, dt);
+      const hull = this.drivenVehicle ?? this.drivenBoat!;
+      const water = this.drivenBoat !== null;
+      // Turn look-ahead: the boom leads by the *hull's* yaw rate, smoothed, so
+      // a corner opens before the vehicle reaches it and a jink does not whip.
+      // Shortest signed arc, so a wrap from π to -π is not a spike.
+      let delta = (hull.heading - this.camHullHeading) % (Math.PI * 2);
+      if (delta > Math.PI) delta -= Math.PI * 2;
+      if (delta < -Math.PI) delta += Math.PI * 2;
+      const rate = dt > 1e-4 ? delta / dt : 0;
+      this.camHullHeading = hull.heading;
+      this.camYawRate = damp(this.camYawRate, rate, 10, dt);
+      const targetYaw = hull.heading + Math.PI;
+      const fov = this.chase.update(
+        dt,
+        {
+          x: hull.pos.x,
+          y: hull.pos.y,
+          z: hull.pos.z,
+          heading: hull.heading,
+          speed: hull.speed,
+          yawRate: this.camYawRate,
+          boosting: this.drivenVehicle !== null && this.drivenVehicle.boostActive,
+          water,
+        },
+        this.camera,
+        this.world,
+        this.settings.fov,
+        clamp(p.yaw - targetYaw, -2.2, 2.2) * 0.35,
+        p.pitch,
+      );
+      this.camera.fov = damp(this.camera.fov, fov, 6, dt);
       this.camera.updateProjectionMatrix();
       audio.setListener(this.camera.position, p.yaw);
       return;
@@ -3930,7 +4288,8 @@ export class Game {
     if (!p.dead) teams.add(0);
     const it = this.phase === "combat" ? this.loot.findNearest(p.eyePos, 2.6) : null;
     const crate = this.phase === "combat" ? this.loot.findCrate(p.pos, 3.2) : null;
-    const nearV = this.phase === "combat" ? this.vehicles.nearest(p.pos, 3.4) : null;
+    const nearV = this.phase === "combat" ? this.vehicles.nearest(p.pos, 3.6) : null;
+    const nearBoat = this.phase === "combat" ? this.boats.nearest(p.pos, 4.6) : null;
     const downedMate = this.phase === "combat"
       ? this.bots.bots.find((b) => b.friendly && b.alive && b.downed && b.pos.distanceTo(p.pos) < 2.6)
       : null;
@@ -3941,13 +4300,27 @@ export class Game {
     if (station) interacting = "E — BUY STATION";
     else if (crate) interacting = "E — OPEN SUPPLY DROP";
     else if (it) interacting = `E — TAKE ${it.label}`;
-    if (this.drivenVehicle) interacting = "F — EXIT VEHICLE";
+    if (this.drivenVehicle !== null) interacting = "F — EXIT VEHICLE";
+    else if (this.drivenBoat !== null) interacting = "F — LEAVE THE HELM";
     else if (downedMate) interacting = this.reviveTarget ? `REVIVING… ${Math.round((this.reviveT / 3.5) * 100)}%` : "F — REVIVE SQUADMATE";
-    else if (nearV) interacting = `F — DRIVE ${nearV.kind.toUpperCase()}`;
+    else if (nearV) interacting = `F — DRIVE ${nearV.spec.label}`;
+    else if (nearBoat) interacting = "F — BOARD PATROL BOAT";
 
     // The ring, the fuse text and the over-cook warning are all driven by this
     // one readout, so the HUD cannot disagree with the throwable.
     const readout = throwReadout(this.grenadeKind, this.cooking, this.cookT);
+    // 5J: one hull to describe, whichever kind it is.
+    const hull = this.drivenVehicle ?? this.drivenBoat;
+    const hullStage = hull ? hullStageOf(hull) : 0;
+    const hullSeatIndex = hull ? hull.seat : 0;
+    const hullSeat = hull
+      ? this.drivenVehicle !== null
+        ? seatLabel(hullSeatIndex, this.drivenVehicle.spec)
+        : hullSeatIndex === 0 ? "HELM" : hullSeatIndex === 1 ? "THWART" : "PINTLE GUN"
+      : "";
+    const hullLabel = this.drivenVehicle !== null
+      ? this.drivenVehicle.spec.label
+      : this.drivenBoat !== null ? "COASTAL PATROL BOAT" : "";
     const hud: HudState = {
       phase: this.phase,
       hp: Math.max(0, Math.round(p.hp)),
@@ -3986,9 +4359,21 @@ export class Game {
         : p.healKind
           ? 1 - p.healTimer / p.healTotal
           : 0,
-      inVehicle: !!this.drivenVehicle,
-      vehicleHp: this.drivenVehicle ? Math.max(0, Math.round((this.drivenVehicle.hp / this.drivenVehicle.maxHp) * 100)) : 0,
-      speed: this.drivenVehicle ? Math.abs(this.drivenVehicle.speed) * 3.6 : Math.hypot(p.vel.x, p.vel.z) * 3.6,
+      inVehicle: this.drivenVehicle !== null || this.drivenBoat !== null,
+      vehicleHp: hull
+        ? Math.max(0, Math.round((hull.hp / hull.maxHp) * 100))
+        : 0,
+      vehicleKind: this.drivenVehicle !== null ? this.drivenVehicle.kind : this.drivenBoat !== null ? "boat" : "",
+      vehicleLabel: hull ? hullLabel : "",
+      boost: this.drivenVehicle !== null ? this.drivenVehicle.boostCharge : 0,
+      boostActive: this.drivenVehicle !== null && this.drivenVehicle.boostActive,
+      vehicleStage: hull ? hullStage : 0,
+      seat: hull ? hullSeat : "",
+      seatIndex: hull ? hullSeatIndex : 0,
+      onGun: this.drivenVehicle !== null ? this.drivenVehicle.onGun : this.drivenBoat !== null ? this.drivenBoat.onGun : false,
+      fuseLeft: hull ? hull.fuse : 0,
+      radioStation: this.radioStation,
+      speed: hull ? Math.abs(hull.speed) * 3.6 : Math.hypot(p.vel.x, p.vel.z) * 3.6,
       altitude: Math.round(p.pos.y - terrainHeight(p.pos.x, p.pos.z)),
       canJump: this.canJump && this.phase === "infil",
       parachute: p.chute !== "off" && this.phase === "drop",
@@ -4196,7 +4581,15 @@ export class Game {
       ctx.fillStyle = "#ff7a2e";
       ctx.fillRect(cx - 3, cy - 3, 6, 6);
     }
-    // vehicles
+    // vehicles and boats
+    for (const boat of this.boats.boats) {
+      if (boat.dead) continue;
+      const [bx, bz] = toPx(boat.pos.x, boat.pos.z);
+      ctx.fillStyle = "#6fd8e8";
+      ctx.beginPath();
+      ctx.arc(bx, bz, big ? 3.5 : 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
     for (const v of this.vehicles.vehicles) {
       if (v.dead) continue;
       const [vx, vy] = toPx(v.pos.x, v.pos.z);
@@ -4529,6 +4922,14 @@ export class Game {
       code === this.binds.crouch ||
       code === this.binds.map ||
       code === this.binds.inventory ||
+      // 5J: the driving keys are ours only while driving; owning them always is
+      // harmless (none of them has a browser default in a canvas game) and it
+      // keeps the horn from opening a browser menu on a rebound key.
+      code === this.binds.handbrake ||
+      code === this.binds.boost ||
+      code === this.binds.horn ||
+      code === this.binds.swapSeat ||
+      code === this.binds.radio ||
       code === "Tab"
     );
   }

@@ -25,6 +25,10 @@ import { terrainHeight } from "../src/game/world";
 import { SpatialHash, linearQueryRadius } from "../src/game/spatial";
 import { CoverField } from "../src/game/ai/cover";
 import { mulberry32 } from "../src/game/utils";
+import { Vehicle, type VehicleWorld } from "../src/game/vehicles";
+import { BoatManager } from "../src/game/boats";
+import { ChaseCamera, type ChaseTarget } from "../src/game/vehicleCamera";
+import type { InputState } from "../src/game/player";
 
 const BOT_COUNT = 60;
 const TICKS = 900; // 15 s at 60 Hz
@@ -392,6 +396,120 @@ console.log("\n=== allocation pressure (approximate, GC-dependent) ===");
   const deltaPerTick = (process.memoryUsage().heapUsed - before) / measuredTicks;
   console.log(`  heap delta ${(deltaPerTick / 1024).toFixed(2)} KiB/tick (${measuredTicks} ticks, 60 bots)`);
   console.log("  (a negative or ~0 number means the per-frame path is not allocating)");
+}
+
+// ------------------------------------------------------------------
+// 6. 5J: hulls on the tick — physics, the chase rig and the wake
+// ------------------------------------------------------------------
+console.log("\n=== 5J vehicles: cost of one frame on the tick ===");
+{
+  const rngV = mulberry32(23);
+  const flat: { colliders: { min: THREE.Vector3; max: THREE.Vector3 }[]; collidersNear: (x: number, z: number, r: number, out: number[]) => number[] } = {
+    colliders: [],
+    collidersNear: () => ([] as number[]).slice(),
+  };
+  // A handful of static boxes so the collision broad-phase has something to do.
+  for (let i = 0; i < 40; i++) {
+    const x = 200 + (rngV() - 0.5) * 160;
+    const z = 200 + (rngV() - 0.5) * 160;
+    flat.colliders.push({
+      min: new THREE.Vector3(x - 2, 380, z - 2),
+      max: new THREE.Vector3(x + 2, 386, z + 2),
+    });
+  }
+  const near = (x: number, z: number, r: number, out: number[]): number[] => {
+    out.length = 0;
+    for (let i = 0; i < flat.colliders.length; i++) {
+      const b = flat.colliders[i]!;
+      if (x >= b.min.x - r && x <= b.max.x + r && z >= b.min.z - r && z <= b.max.z + r) out.push(i);
+    }
+    return out;
+  };
+  const worldV: VehicleWorld = { colliders: flat.colliders, collidersNear: near, vehicleSpawns: [] };
+  const input: InputState = {
+    keys: new Set(["KeyW", "ShiftLeft"]),
+    lmb: false,
+    rmb: false,
+    lookDX: 0,
+    lookDY: 0,
+    wheel: 0,
+    justPressed: new Set<string>(),
+  };
+
+  const drive = new Vehicle("humvee", 200, 200, 0);
+  drive.enter(0);
+  const idle = [new Vehicle("truck", 240, 240, 1), new Vehicle("buggy", 260, 260, 2), new Vehicle("atv", 280, 280, 3)];
+  for (const hull of idle) hull.enter(0);
+  const VEHICLE_FRAMES = 1200;
+  const vehicleFrame = measure(
+    "5J vehicle frame (1 driven + 3 idle hulls)",
+    VEHICLE_FRAMES,
+    () => {
+      for (let tick = 0; tick < VEHICLE_FRAMES; tick++) {
+        drive.update(DT, input, worldV);
+        for (const hull of idle) hull.update(DT, null, worldV);
+      }
+      sink += drive.pos.x + drive.speed;
+    },
+    "substepped physics, tyre filter and tyre smoke for four hulls",
+  );
+  const addBudgetUs = 350; // the 5J promise: hulls + rig + boats cost under 0.35 ms/frame
+
+  const chase = new ChaseCamera();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 2000);
+  const target: ChaseTarget = {
+    x: drive.pos.x,
+    y: drive.pos.y,
+    z: drive.pos.z,
+    heading: drive.heading,
+    speed: drive.speed,
+    yawRate: 0.3,
+    boosting: true,
+    water: false,
+  };
+  const chaseFrame = measure(
+    "5J chase camera (with pull-in query)",
+    2400,
+    () => {
+      for (let tick = 0; tick < 2400; tick++) {
+        target.heading += 0.002;
+        camera.fov = chase.update(DT, target, camera, worldV, 70, 0, 0);
+      }
+      sink += camera.fov;
+    },
+    "boom damping, look-ahead, shake and the FOV push",
+  );
+
+
+  const boats = new BoatManager(new THREE.Scene());
+  boats.spawnAll([
+    { x: -520, z: 120, rot: 1.2 },
+    { x: -120, z: 520, rot: 3.4 },
+    { x: 100, z: -540, rot: 0.4 },
+    { x: 540, z: -120, rot: 2.3 },
+  ]);
+  const helmsman = boats.boats[0]!;
+  helmsman.enter(0);
+  const BOAT_FRAMES = 1200;
+  const boatFrame = measure(
+    "5J boat frame (1 driven + 3 moored, incl. wake)",
+    BOAT_FRAMES,
+    () => {
+      for (let tick = 0; tick < BOAT_FRAMES; tick++) boats.update(DT, input, helmsman, worldV);
+      sink += helmsman.wake.size;
+    },
+    "buoyancy, pintle slew, wake ribbon rebuild for four hulls",
+  );
+  // The gate is the *sum*: four hulls, the chase rig and four boats on one tick.
+  const addUs = (vehicleFrame + chaseFrame + boatFrame) * 1000;
+  budgets.push({ label: "5J frame add (hulls + rig + boats)", actualUs: addUs, limitUs: addBudgetUs });
+  console.log(
+    `  four hulls cost ${fmt(vehicleFrame)}/frame, the chase rig ${fmt(chaseFrame)}, ` +
+      `four boats ${fmt(boatFrame)} — and the promise is under 0.35 ms`,
+  );
+
+  boats.clear();
+  for (const hull of [drive, ...idle]) hull.dispose();
 }
 
 // ------------------------------------------------------------------

@@ -288,6 +288,14 @@ export class Player {
   // parachute: off | freefall | chute
   chute: "off" | "freefall" | "chute" = "off";
   inVehicle = false;
+  /**
+   * Leaning out of a moving vehicle (task 5J).
+   *
+   * Only ever set by the game, and only while the player rides in a passenger or
+   * gunner seat: it re-enables the weapon from inside a hull. The driver cannot
+   * do it — that is the trade for having the wheel.
+   */
+  leanOut = false;
   lastGroundY = 0;
   fallPeak = 0;
   stepAcc = 0;
@@ -729,7 +737,7 @@ export class Player {
     }
     if (
       locked && pressed(input.justPressed, this.binds, "reload") && this.weapon && this.reloading <= 0 &&
-      !this.inVehicle && this.chute === "off"
+      (!this.inVehicle || this.leanOut) && this.chute === "off"
     ) {
       const d = WEAPONS[this.weapon.defId];
       const cap = magSizeWith(d, this.weapon.attachments.mag);
@@ -744,7 +752,7 @@ export class Player {
     if (this.fireCooldown > 0) this.fireCooldown -= dt;
     this.spreadBloom = damp(this.spreadBloom, 0, 3.5, dt);
     const canFire =
-      locked && !this.downed && this.chute === "off" && !this.inVehicle &&
+      locked && !this.downed && this.chute === "off" && (!this.inVehicle || this.leanOut) &&
       this.reloading <= 0 && this.switchTimer <= 0 && !!this.weapon && this.healKind === "";
     // ---- fire mode ----
     // Additive convenience: automatic weapons can be toggled to one shot per

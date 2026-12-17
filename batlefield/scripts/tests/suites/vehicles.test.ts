@@ -92,9 +92,12 @@ section("motion");
 
 test("wheel spin is proportional to speed and steering turns the front pair", () => {
   const vehicle = new Vehicle("buggy", 0, 0, 0);
+  // 5J: a hull only drives with a hand on the wheel.
+  vehicle.enter(0);
   const input = {
     keys: new Set(["KeyW"]),
     pressed: new Set<string>(),
+    justPressed: new Set<string>(),
     mouseDown: false,
     rightDown: false,
     dx: 0,

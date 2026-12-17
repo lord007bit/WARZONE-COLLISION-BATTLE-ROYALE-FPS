@@ -178,7 +178,7 @@ test("findConflicts reports every shared code in action order", () => {
   assert.equal(conflicts[0].code, "ShiftLeft");
   assert.deepEqual(
     conflicts[0].actions,
-    ["sprint", "crouch", "holdBreath"],
+    ["sprint", "crouch", "holdBreath", "boost"],
     "actions are in KEY_ACTIONS order; a group only excuses its own members",
   );
 

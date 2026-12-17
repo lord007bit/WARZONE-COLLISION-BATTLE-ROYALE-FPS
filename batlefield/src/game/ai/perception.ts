@@ -84,6 +84,8 @@ export const PERCEPTION = {
   /** Gunshot audibility (m) — full and suppressed. */
   gunshotRadius: 180,
   suppressedGunshotRadius: 60,
+  /** A mounted gun (5J) is louder than a rifle and carries further. */
+  heavyGunshotRadius: 240,
   footstepRadius: 26,
   /** A target closer than this is heard even without line of sight. */
   closeAwareness: 12,

@@ -55,6 +55,8 @@ import "./suites/lighting.test";
 import "./suites/weapons-viewmodel.test";
 import "./suites/soldier-rig.test";
 import "./suites/vehicles.test";
+import "./suites/vehicles2.test";
+import "./suites/boats.test";
 import "./suites/vfx-pooling.test";
 
 // ---- Phase 5A: feel, optics, the frame budget ----

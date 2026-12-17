@@ -169,7 +169,10 @@ export interface LootSpawn {
   indoor: boolean;
 }
 
-export interface VehicleSpawn { x: number; z: number; rot: number; kind: "truck" | "buggy"; }
+export interface VehicleSpawn { x: number; z: number; rot: number; kind: "truck" | "buggy" | "humvee" | "atv"; }
+
+/** A boat moored at a dock (task 5J). Boats only ever spawn on water. */
+export interface BoatSpawn { x: number; z: number; rot: number; }
 
 export interface Explosive { aabb: AABB; hp: number; pos: THREE.Vector3; mesh?: THREE.Object3D; dead: boolean; }
 
@@ -180,6 +183,8 @@ export class World {
   grid = new Map<string, number[]>();
   lootSpawns: LootSpawn[] = [];
   vehicleSpawns: VehicleSpawn[] = [];
+  /** Coastal patrol boats, moored at the four docks (task 5J). */
+  boatSpawns: BoatSpawn[] = [];
   explosives: Explosive[] = [];
   mapCanvas: HTMLCanvasElement;
   windowMat!: THREE.MeshStandardMaterial;
@@ -1032,7 +1037,7 @@ export class World {
         });
     }
 
-    // vehicle spawns
+    // vehicle spawns (5J: the humvee and the ATV join the truck and buggy)
     this.vehicleSpawns = [
       { x: -230, z: -120, rot: 0.4, kind: "truck" },
       { x: 250, z: -50, rot: 2.2, kind: "buggy" },
@@ -1042,6 +1047,20 @@ export class World {
       { x: -390, z: -290, rot: 0.8, kind: "buggy" },
       { x: -460, z: 80, rot: 2.6, kind: "truck" },
       { x: 100, z: -300, rot: 1.9, kind: "buggy" },
+      { x: 60, z: -160, rot: 0.9, kind: "humvee" },
+      { x: -90, z: 200, rot: 2.1, kind: "atv" },
+      { x: 150, z: 120, rot: 0.2, kind: "atv" },
+      { x: 380, z: 60, rot: 2.8, kind: "humvee" },
+    ];
+
+    // ---- boat docks (5J) ----
+    // Four hulls moored in water deep enough to float, each a short swim from a
+    // beach: the patrol boat is the only way to cross the bay without drowning.
+    this.boatSpawns = [
+      { x: -520, z: 120, rot: 1.2 },
+      { x: -120, z: 520, rot: 3.4 },
+      { x: 100, z: -540, rot: 0.4 },
+      { x: 540, z: -120, rot: 2.3 },
     ];
 
     // ---- the ten landmark silhouettes (task 5G) ----
