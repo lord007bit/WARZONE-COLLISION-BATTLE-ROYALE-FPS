@@ -288,6 +288,7 @@ batlefield/
   src/db/                  Drizzle schema and lazy PostgreSQL access
   public/fonts/            Self-hosted WOFF2 fonts + licences
   public/audio/            Optional recorded cues + manifest (empty by default)
+  public/assets/           Self-hosted PBR maps + HDRIs (+ CREDITS.md: source and licence per file)
   scripts/                 Test suite, soak, bench, e2e
   src/engine/              QUARANTINED second-generation rewrite (never imported)
 docs/
@@ -300,6 +301,10 @@ docs/
 |---|---|
 | `game.ts` | Match orchestration, phases, combat resolution, HUD emission, callouts, tactical map |
 | `world.ts` | Island terrain, POIs, merged/instanced geometry, collider broadphase, spawn tables |
+| `assets.ts`, `materials.ts` | Cached, strictly typed texture/HDRI/model loading, and the 22-surface PBR material library |
+| `terrain.ts`, `water.ts`, `foliage.ts` | Splatted terrain shader, reflective animated sea, instanced trees/rocks/grass |
+| `pipeline.ts` | Renderer, PMREM image-based lighting, quality-gated post-processing (bloom + vignette + ACES) |
+| `props.ts`, `structures.ts` | Tactical cover props and POI architecture (towers, hangars, warehouses, lighthouse, window bays) |
 | `player.ts` | Movement, collision, weapon state machine, recoil, heals, bleedout, ADS |
 | `bots.ts` | AI states (loot/rotate/engage/flee/heal/revive), three difficulty tiers, distance LOD |
 | `spatial.ts` | Typed uniform hash grid for proximity queries (+ the linear reference implementation) |
@@ -316,6 +321,22 @@ Shared, framework-free logic used by both the client and the API lives in `src/l
 `settings.ts` (strict/lenient settings), `keybinds.ts`, `accessibility.ts` (palettes,
 callouts), `loadouts.ts`, `netcode.ts` (wire types + parsers), `matchQueue.ts`,
 `leaderboard.ts`, `matches.ts` / `profile.ts`.
+
+### Visual pipeline (Phase 4A)
+
+Every surface in the game is a real PBR material — weathered asphalt, poured concrete, brick,
+corrugated steel, wet sand, plank wood, camo fabric — sampled from 45 self-hosted maps under
+`public/assets/textures/` (albedo sRGB, normal/roughness/AO linear). Lighting is image-based:
+one of three CC0 HDRIs is pre-filtered once with `PMREMGenerator` and swapped per weather
+condition, so clear/fog/rain/dusk each get a matching sky, horizon and bounce light. The ground
+is a five-layer splat (grass, dirt, cliff rock, tideline sand, road) driven by per-vertex
+weights, the sea scrolls two ripple normal maps with a Fresnel sky reflection and a foam mask
+baked from the heightfield, and buildings carry recessed glass window bays, parapets, HVAC,
+antennae and barrel-vault hangars instead of flat boxes. Medium and high quality add a
+post-processing chain (subtle bloom + vignette + ACES output); low renders straight to the
+canvas. The whole asset budget is ≈9.4 MB, and
+[`batlefield/public/assets/CREDITS.md`](batlefield/public/assets/CREDITS.md) records the source
+and licence of every file.
 
 Rendering follows the performance conventions established by the original author and
 enforced since: merged geometries and `InstancedMesh` for world props, distance-culled loot

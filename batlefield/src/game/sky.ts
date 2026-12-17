@@ -110,19 +110,9 @@ export class SkyEnv {
 
     this.sun = new THREE.DirectionalLight(0xfff2d8, 2.6);
     this.sun.castShadow = quality !== "low";
-    const size = quality === "high" ? 2048 : 1024;
-    this.sun.shadow.mapSize.set(size, size);
-    this.sun.shadow.camera.near = 10;
-    this.sun.shadow.camera.far = 400;
-    const ext = 90;
-    this.sun.shadow.camera.left = -ext;
-    this.sun.shadow.camera.right = ext;
-    this.sun.shadow.camera.top = ext;
-    this.sun.shadow.camera.bottom = -ext;
-    this.sun.shadow.bias = -0.0006;
-    this.sun.shadow.normalBias = 0.02;
     scene.add(this.sun);
     scene.add(this.sun.target);
+    this.applyShadowQuality(quality);
 
     this.hemi = new THREE.HemisphereLight(0x9fc4e8, 0x54604a, 0.85);
     scene.add(this.hemi);
@@ -131,6 +121,43 @@ export class SkyEnv {
 
     scene.fog = new THREE.FogExp2(0xc3d8e2, 0.00085);
   }
+
+  /**
+   * Fits the sun's shadow frustum around the player.
+   *
+   * The cascade is a single tight orthographic box that follows the camera: the
+   * extent is kept as small as the quality allows (60 m on low, 110 m on high)
+   * and the focus is snapped to whole shadow texels, which is what removes the
+   * shimmer on thin geometry like railings and window frames.
+   */
+  applyShadowQuality(quality: string) {
+    const q = quality === "high" ? "high" : quality === "medium" ? "medium" : "low";
+    const size = q === "high" ? 2048 : q === "medium" ? 1536 : 1024;
+    this.shadowExtent = q === "high" ? 110 : q === "medium" ? 85 : 60;
+    this.sun.castShadow = q !== "low";
+    this.sun.shadow.mapSize.set(size, size);
+    if (this.sun.shadow.map !== null) {
+      this.sun.shadow.map.dispose();
+      this.sun.shadow.map = null;
+    }
+    const cam = this.sun.shadow.camera;
+    cam.near = 1;
+    cam.far = this.shadowExtent * 4;
+    cam.left = -this.shadowExtent;
+    cam.right = this.shadowExtent;
+    cam.top = this.shadowExtent;
+    cam.bottom = -this.shadowExtent;
+    cam.updateProjectionMatrix();
+    // Bias is a function of texel size: finer maps need less of it.
+    this.sun.shadow.bias = -0.00035 * (this.shadowExtent / 90);
+    this.sun.shadow.normalBias = 0.018 + this.shadowExtent * 0.00012;
+    this.sun.shadow.radius = 2.4;
+    this.shadowTexel = (this.shadowExtent * 2) / size;
+  }
+
+  /** World-space extent of the fitted shadow frustum (metres). */
+  shadowExtent = 90;
+  private shadowTexel = 0.09;
 
   /**
    * Applies a locked preset immediately (match start, locked weather).
@@ -174,8 +201,13 @@ export class SkyEnv {
       Math.cos(elev) * Math.cos(azim)
     );
     this.mat.uniforms.sunDir.value.copy(dir);
-    this.sun.position.copy(focus).addScaledVector(dir, 220);
-    this.sun.target.position.copy(focus);
+    // Snap to the shadow texel grid so the shadow map does not crawl.
+    const texel = this.shadowTexel;
+    const snapX = Math.round(focus.x / texel) * texel;
+    const snapZ = Math.round(focus.z / texel) * texel;
+    this.sun.position.set(snapX, 0, snapZ).addScaledVector(dir, 220);
+    this.sun.target.position.set(snapX, 0, snapZ);
+    this.sun.target.updateMatrixWorld();
     const horizon = clamp(dir.y * 3, 0.15, 1);
     this.sun.intensity = p.sunIntensity * horizon + this.lightning * 6;
   }

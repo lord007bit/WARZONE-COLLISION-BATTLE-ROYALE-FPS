@@ -361,6 +361,75 @@ coverage was dropped: `scripts/verify-logic.ts` → the `scripts/tests/` suite, 
   this file so "done" cannot quietly mean "written".
 
 ---
+## 0.5 Phase 4A — visual overhaul — COMPLETE (2026-12-17)
+
+Scope: the part of the Phase 4 visual overhaul that is not a new gameplay asset —
+asset pipeline, image-based lighting, post-processing, terrain/water/foliage and detailed
+architecture/cover. Hero weapons, arms, rigged soldiers, vehicles and VFX are **Phase 4B** and
+were deliberately not started.
+
+### Verification (every command below was executed)
+
+| Gate | Result |
+|---|---|
+| `npx tsc --noEmit` | **0 errors** |
+| `npx eslint .` | **0 errors, 0 warnings** |
+| `npm test` | **230/230 checks, 23 suites** (was 199/21; +31 from `world-visual` and `structures`) |
+| `npm run test:soak` | **10,920/10,920 checks, 5 lifecycles**, heap 42.3 → 59.9 MB, **2 scene objects after dispose** in every cycle |
+| `npx next build` (`DATABASE_URL` unset) | **exit 0**, 7 routes (5 static/dynamic pages + API), TypeScript clean |
+| `next dev -H 0.0.0.0 -p 3000` | `GET /` **200**; `GET /api/leaderboard` **200**; `GET /api/health` **503 by design** (`{"ok":false,"configured":false,"error":"DATABASE_URL is not set (offline mode)"}`) |
+| Asset sweep | **49/49** files under `public/assets/` return **200**; **0** 404s |
+| Bundle (production, raw) | 3.07 MB JS total; largest chunk 1,016 KB (three.js + engine); CSS 9 KB |
+| Asset payload | 9.43 MB — 45 PBR maps + 3 HDRIs of 1024×512 |
+
+### Tasks delivered
+
+* **4A.1 Asset pipeline** — `src/game/assets.ts`: `AssetManager` with `TextureLoader` +
+  `RGBELoader` + `GLTFLoader`, per-`(family, channel)` and per-path caching, anisotropy, sRGB
+  albedo vs linear data maps, and a hard fallback: `enabled === false` off-DOM, `null` textures,
+  no crash. 45 self-hosted PBR maps (7 real ambientCG families + 5 procedural families) and 3
+  CC0 HDRIs, all documented per file in `batlefield/public/assets/CREDITS.md`.
+* **4A.2 Rendering** — `src/game/pipeline.ts` + `src/game/sky.ts`: real IBL (`PMREMGenerator`,
+  one pre-filtered environment cached per sky kind, swapped by `skyKindFor(weather)`), sun shadow
+  frustum fitted per quality (60/85/110 m, 1024/1536/2048) with texel snapping, variance-free
+  `PCFSoftShadowMap` bias/normalBias, exponential fog + horizon haze retained, and a
+  quality-gated `EffectComposer` (low: none; medium: vignette; high: subtle bloom 0.32 +
+  vignette 0.32, `OutputPass` ACES + sRGB). `game.ts` renders only through `pipeline.render()`.
+* **4A.3 Terrain/water/foliage** — `terrain.ts` (5-layer splat via `onBeforeCompile`, per-vertex
+  `aLayer`/`aSand`/`aRoad`, pure `terrainWeights`), `water.ts` (two scrolling ripple normals,
+  Fresnel sky reflection, depth-graded colour, baked shoreline foam), `foliage.ts` (instanced
+  conifers from tapered trunks + alpha bough cards, sculpted boulders, wind-swayed grass tufts).
+* **4A.4 Architecture** — `structures.ts` (tower, warehouse, house, barrel-vault hangar, radar,
+  lighthouse, recessed window bays) and `props.ts` (containers, Jersey barriers, sandbag walls,
+  drums, crates, pallets, HVAC, masts, lamps, railings, external stairs), plus
+  `World.buildCoverProps()` seeding ~20 cover pieces per POI with matching colliders.
+* **4A.5 Tests and docs** — two new suites (`world-visual`, `structures`), refreshed README,
+  `docs/ARCHITECTURE.md` §12, and `public/assets/CREDITS.md`.
+
+### Notes, limits and deliberate choices
+
+* **No downloaded `.glb` environment models.** The reachable CC0 model packs are stylised
+  low-poly Kenney-style kits; using them would have reproduced the toy-box look Phase 4A exists
+  to remove. Every visible prop, building, tree and rock is therefore high-detail procedural
+  geometry (bevelled profiles, lathed drums, chord-aligned vaults, sculpted icosahedra).
+  `AssetManager.loadModel()` is implemented and tested so Phase 4B can drop real glTF hero assets
+  in without touching the load path.
+* **`polyhaven.com` / `ambientcg.com` / `raw.githubusercontent.com` were unreachable** (HTTP 000)
+  from this environment. Maps and HDRIs were read from the CC0 GitHub mirror
+  `petroulacl/fps-buildings-env-kit` through the git-blob API; upstream asset names are recorded
+  in `CREDITS.md`.
+* **`metal_normal.webp` was flat in the mirror** (1.9 KB of uniform data) and `camo_normal` /
+  `sand_normal` / `water_normal` were too weak to read, so those four were regenerated as
+  procedural detail maps (brushed sheet metal, twill weave, blown ripples, wind waves).
+* **Rendering itself is still unverified by automation** — this sandbox has no browser or WebGL,
+  so `npm run test:e2e` skips by design. The build, the type checker, the suites, the soak and
+  the HTTP sweep prove the code runs and every asset resolves; whether the scene *looks* like a
+  modern tactical shooter is a human judgement and is being handed over as a live preview.
+* Known open items carried from Phase 3 (not regressions): muzzle-flash `flashLight.intensity`
+  clamp, `Bot.eyePos` allocating per call, no CI workflow.
+
+---
+
 ## 1. Build, tooling, repository
 
 | ID | Item | Status | Evidence | Notes |

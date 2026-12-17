@@ -4,6 +4,31 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { AABB, clamp, lerp, fbm2, rayAABB, mulberry32 } from "./utils";
+import { AssetManager } from "./assets";
+import { MaterialLibrary, type SurfaceName } from "./materials";
+import { bakeTerrainAttributes, createTerrainMaterial, type TerrainSurface } from "./terrain";
+import { createWater, type WaterSurface } from "./water";
+import { FoliageSystem } from "./foliage";
+import {
+  buildHangar,
+  buildHouse,
+  buildLighthouse,
+  buildRadar,
+  buildTower,
+  buildWarehouse,
+} from "./structures";
+import {
+  antennaMast,
+  container,
+  crate,
+  drum,
+  hvacUnit,
+  jerseyBarrier,
+  pallet,
+  railing,
+  sandbagWall,
+  streetLamp,
+} from "./props";
 
 export const MAP_SIZE = 1200;
 export const ISLAND_R = 555;
@@ -158,10 +183,74 @@ export class World {
   lampMat!: THREE.MeshStandardMaterial;
   waterMat!: THREE.MeshStandardMaterial;
   treeMeshes: THREE.InstancedMesh[] = [];
+  /** Shared PBR asset cache (textures + HDRIs). */
+  readonly assets = new AssetManager();
+  /** Surface library every builder draws from. */
+  readonly materials: MaterialLibrary = new MaterialLibrary(this.assets);
+  /** Terrain splat material (kept so the game can refresh/update it). */
+  terrainSurface: TerrainSurface | null = null;
+  waterSurface: WaterSurface | null = null;
+  foliage: FoliageSystem | null = null;
   private rng = mulberry32(1337);
 
   constructor() {
     this.mapCanvas = document.createElement("canvas");
+  }
+
+  // -------- SceneBuilder adapter (structures.ts / props.ts) --------
+  /** Adds raw geometry to the merge bag for a material. */
+  add(material: THREE.Material, geometry: THREE.BufferGeometry) {
+    let arr = this.bag.get(material);
+    if (!arr) { arr = []; this.bag.set(material, arr); }
+    arr.push(geometry);
+  }
+
+  /** Registers a collider by bounds (railings, glass, thin frames). */
+  collider(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, tag?: string) {
+    this.addCollider({
+      min: new THREE.Vector3(minX, minY, minZ),
+      max: new THREE.Vector3(maxX, maxY, maxZ),
+      tag,
+    });
+  }
+
+  /** Material by semantic surface name. */
+  material(name: SurfaceName, scale = 1, tint?: number): THREE.Material {
+    return this.materials.get(name, scale, tint);
+  }
+
+  /** Advances animated surfaces (water ripples, foliage wind). */
+  update(dt: number) {
+    this.waterSurface?.update(dt);
+    this.foliage?.update(dt);
+    this.terrainSurface?.refresh();
+  }
+
+  /** Releases every GPU resource the world owns. */
+  dispose() {
+    this.terrainSurface?.dispose();
+    this.terrainSurface = null;
+    this.waterSurface?.dispose();
+    this.waterSurface = null;
+    this.foliage?.dispose();
+    this.foliage = null;
+    for (const mesh of this.treeMeshes) mesh.dispose();
+    this.treeMeshes.length = 0;
+    this.group.traverse((child) => {
+      if (child instanceof THREE.Mesh || child instanceof THREE.InstancedMesh) {
+        child.geometry.dispose();
+        const material = child.material;
+        const list = Array.isArray(material) ? material : [material];
+        for (const entry of list) entry.dispose();
+      }
+    });
+    this.group.clear();
+    this.matCache.clear();
+    this.bag.clear();
+    this.colliders.length = 0;
+    this.grid.clear();
+    this.materials.dispose();
+    this.assets.dispose();
   }
 
   // -------- collider broadphase --------
@@ -288,9 +377,13 @@ export class World {
 
   // ================= BUILD =================
   build(quality: string) {
+    // Textures and HDRIs stream in while the map is built; every material
+    // upgrades itself in place when its maps land, so nothing blocks.
+    this.assets.preload();
     this.buildTerrain();
     this.buildWater();
     this.buildDistricts();
+    this.buildCoverProps();
     this.buildForest(quality);
     this.paintMapCanvas();
   }
@@ -309,13 +402,15 @@ export class World {
       pos.setY(i, terrainHeight(x, z));
     }
     geo.computeVertexNormals();
+    // Layer weights are baked from the heightfield: slope + altitude decide the
+    // grass/dirt/rock split, the road network paints asphalt, and the beach band
+    // fades in near sea level. The shader then blends five real PBR layers.
+    bakeTerrainAttributes(geo, terrainHeight, distToRoad, 6.5);
     this.terrainCache = this.renderTerrainTexture(1024);
-    const tex = new THREE.CanvasTexture(this.terrainCache);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = 4;
-    const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95, metalness: 0 });
-    const mesh = new THREE.Mesh(geo, mat);
+    this.terrainSurface = createTerrainMaterial(this.assets);
+    const mesh = new THREE.Mesh(geo, this.terrainSurface.material);
     mesh.receiveShadow = true;
+    mesh.castShadow = false;
     this.group.add(mesh);
   }
 
@@ -394,18 +489,15 @@ export class World {
   }
 
   private buildWater() {
-    const geo = new THREE.PlaneGeometry(3600, 3600, 1, 1);
-    geo.rotateX(-Math.PI / 2);
-    this.waterMat = new THREE.MeshStandardMaterial({
-      color: 0x1b4d66,
-      roughness: 0.25,
-      metalness: 0.35,
-      transparent: true,
-      opacity: 0.92,
+    this.waterSurface = createWater({
+      assets: this.assets,
+      seaLevel: WATER_Y,
+      size: 3600,
+      heightAt: terrainHeight,
+      mapSize: MAP_SIZE,
     });
-    const mesh = new THREE.Mesh(geo, this.waterMat);
-    mesh.position.y = WATER_Y - 0.05;
-    this.group.add(mesh);
+    this.waterMat = this.waterSurface.mesh.material;
+    this.group.add(this.waterSurface.mesh);
   }
 
   // ---------- shared builder ----------
@@ -424,7 +516,7 @@ export class World {
   }
 
   private bag = new Map<THREE.Material, THREE.BufferGeometry[]>();
-  private box(mat: THREE.Material, x: number, y: number, z: number, w: number, h: number, d: number, ry = 0, collide = true, tag?: string) {
+  box(mat: THREE.Material, x: number, y: number, z: number, w: number, h: number, d: number, ry = 0, collide = true, tag?: string) {
     const g = new THREE.BoxGeometry(w, h, d);
     if (ry) g.rotateY(ry);
     g.translate(x, y + h / 2, z);
@@ -513,19 +605,22 @@ export class World {
     this.lampMat = new THREE.MeshStandardMaterial({
       color: 0x222222, emissive: 0xffe6b0, emissiveIntensity: 0.1,
     });
-    const concrete = this.mat(0x8a8d90, 0.95);
-    const concreteDark = this.mat(0x5c6064, 0.95);
-    const brickRed = this.mat(0x7d4a3a, 0.95);
-    const paintBlue = this.mat(0x3f5e78, 0.9);
-    const paintTan = this.mat(0xa08b62, 0.92);
-    const paintWhite = this.mat(0xb9bcbe, 0.9);
-    const metalDark = this.mat(0x3a3f45, 0.6, 0.6);
-    const roofDark = this.mat(0x2c2f33, 0.9);
-    const rust = this.mat(0x74503a, 0.95);
-    const wood = this.mat(0x6e5638, 0.95);
-    const armyGreen = this.mat(0x4a5340, 0.9);
-    const tent = this.mat(0x5b6248, 1);
-    const contColors = [0x9c3d31, 0x2e5d8a, 0x3f7a4f, 0xb0873a, 0x6b6f75].map((c) => this.mat(c, 0.8, 0.3));
+    // Every wall, roof and prop now shares the PBR surface library, so a
+    // concrete tower, a corrugated warehouse and a wooden crate all respond to
+    // the sun and the IBL differently instead of being flat coloured blocks.
+    const concrete = this.materials.get("concrete");
+    const concreteDark = this.materials.get("concreteDark");
+    const brickRed = this.materials.get("brick");
+    const paintBlue = this.materials.get("metalPainted", 1, 0x44708f);
+    const paintTan = this.materials.get("concreteDark", 0.8, 0x9c8a63);
+    const paintWhite = this.materials.get("concrete", 1.2, 0xd6d7d2);
+    const metalDark = this.materials.get("metalDark");
+    const roofDark = this.materials.get("metalDark", 2.2, 0x4a4e52);
+    const rust = this.materials.get("steelRust");
+    const wood = this.materials.get("wood");
+    const armyGreen = this.materials.get("camo", 1.6, 0x8f9a78);
+    const tent = this.materials.get("camo", 1.2, 0x9aa383);
+    const containerTints = [0x3f6f9e, 0x9c4b3d, 0x4c7c56, 0xb08a3a, 0x6b6f75];
 
     const gY = (x: number, z: number) => terrainHeight(x, z);
 
@@ -533,7 +628,6 @@ export class World {
     {
       const cx = -250;
       const cz = -150;
-      const winGeos: THREE.BufferGeometry[] = [];
       const block = 44;
       for (let bx = -2; bx <= 2; bx++) {
         for (let bz = -2; bz <= 2; bz++) {
@@ -544,30 +638,11 @@ export class World {
           const d = 16 + rng() * 14;
           const h = 12 + rng() * rng() * 55;
           const y = gY(x, z);
-          const m = [concrete, concreteDark, brickRed, paintBlue][Math.floor(rng() * 4)];
-          this.box(m, x, y - 0.5, z, w, h, d);
-          this.box(roofDark, x, y + h - 0.5, z, w + 0.6, 0.8, d + 0.6, 0, false);
-          // windows
-          const floors = Math.floor(h / 3.6);
-          const cols = Math.max(2, Math.floor(w / 3.2));
-          for (let f = 0; f < floors; f++) {
-            for (let c = 0; c < cols; c++) {
-              if (rng() < 0.25) continue;
-              const wx = x - w / 2 + (c + 0.5) * (w / cols);
-              const wy = y + 1.6 + f * 3.6;
-              const wz = z + d / 2 + 0.03;
-              const g1 = new THREE.PlaneGeometry(1.5, 1.9);
-              g1.translate(wx, wy, wz);
-              winGeos.push(g1);
-              const g2 = new THREE.PlaneGeometry(1.5, 1.9);
-              g2.rotateY(Math.PI);
-              g2.translate(wx, wy, z - d / 2 - 0.03);
-              winGeos.push(g2);
-            }
-          }
-          // rooftop details on some
-          if (rng() < 0.5) this.box(metalDark, x + w / 4, y + h - 0.4, z, 3, 2, 3, 0, false);
-          if (rng() < 0.3) this.cyl(metalDark, x - w / 4, y + h - 0.4, z - d / 4, 1.2, 2.5, false);
+          const wallNames = ["concrete", "concreteDark", "brick", "metalPainted"] as const;
+          const wall = wallNames[Math.floor(rng() * wallNames.length)] ?? "concrete";
+          // Cornice, parapet, recessed window bays, roof plant, entrance
+          // canopy and (on the tall ones) a fire escape.
+          buildTower(this, { x, z, y: y - 0.5, w, d, h, wall, seed: bx * 131 + bz * 17, roll: rng });
           // ground loot around building
           this.addLoot(x + w / 2 + 2, z + (rng() - 0.5) * d, rng() < 0.3 ? 2 : 1);
           if (rng() < 0.6) this.addLoot(x - w / 2 - 2, z + (rng() - 0.5) * d, 1);
@@ -576,8 +651,6 @@ export class World {
       // plaza loot cluster
       for (let i = 0; i < 6; i++)
         this.addLoot(cx + (rng() - 0.5) * 40, cz + (rng() - 0.5) * 40, 2);
-      const winMesh = new THREE.Mesh(mergeGeometries(winGeos, false)!, this.windowMat);
-      this.group.add(winMesh);
     }
 
     // ============ INDUSTRIAL PORT ============
@@ -603,15 +676,18 @@ export class World {
         for (let k = 0; k < 4; k++)
           this.addLoot(x + (rng() - 0.5) * (w - 6), z + (rng() - 0.5) * (d - 4), rng() < 0.5 ? 2 : 1, true);
       }
-      // container yard
+      // container yard: ribbed steel, corner castings and locking bars
       for (let i = 0; i < 26; i++) {
         const x = cx + (rng() - 0.5) * 180;
         const z = cz + 30 + (rng() - 0.5) * 80;
         const y = gY(x, z);
-        const m = contColors[Math.floor(rng() * contColors.length)];
+        const tint = containerTints[Math.floor(rng() * containerTints.length)] ?? 0x3f6f9e;
         const ry = rng() < 0.7 ? 0 : Math.PI / 2;
-        this.box(m, x, y - 0.2, z, 6.2, 2.6, 2.5, ry);
-        if (rng() < 0.35) this.box(contColors[Math.floor(rng() * contColors.length)], x, y + 2.4, z, 6.2, 2.6, 2.5, ry);
+        container(this, x, y - 0.2, z, ry, tint, 6.2);
+        if (rng() < 0.35) {
+          const upper = containerTints[Math.floor(rng() * containerTints.length)] ?? 0x9c4b3d;
+          container(this, x, y + 2.42, z, ry, upper, 6.2);
+        }
         if (rng() < 0.3) this.addLoot(x + 4, z + 1, 2);
       }
       // cranes
@@ -656,12 +732,16 @@ export class World {
         const d = Math.max(Math.abs(z2 - z1), 1.2);
         this.box(wallM, (x1 + x2) / 2, y0 - 0.5, (z1 + z2) / 2, w, 3.4, d);
       }
-      // barracks
+      // barracks: steel huts with window bays, door canopies and racks
       for (let i = 0; i < 4; i++) {
         const x = cx - 70 + (i % 2) * 46;
         const z = cz - 60 + Math.floor(i / 2) * 40;
-        this.box(armyGreen, x, y0 - 0.3, z, 26, 4.5, 10);
-        this.box(roofDark, x, y0 + 4.2, z, 27, 0.6, 11, 0, false);
+        buildWarehouse(this, { x, z, y: y0, w: 26, d: 10, h: 4.5, roll: rng });
+        for (let w = 0; w < 4; w++) {
+          const wx = x - 9 + w * 6;
+          this.box(this.materials.get("glass"), wx, y0 + 1.5, z + 5.02, 1.4, 1.1, 0.08, 0, false);
+          this.box(metalDark, wx, y0 + 2.55, z + 5.08, 1.7, 0.12, 0.2, 0, false);
+        }
         this.addLoot(x + 14, z, 2);
         this.addLoot(x - 14, z, 2);
       }
@@ -683,18 +763,16 @@ export class World {
         this.box(wood, x, y0 + 9, z, 5, 0.4, 5, 0, true);
         this.box(armyGreen, x, y0 + 9.4, z, 5, 1.1, 0.3, 0, false);
         this.box(roofDark, x, y0 + 12, z, 5.6, 0.3, 5.6, 0, false);
-        this.box(wood, x, y0 + 9.4, z - 2.4, 5, 1.1, 0.3, 0, false);
+        railing(this, x, y0 + 9.4, z + 2.4, 0, 5, 1.05);
+        railing(this, x + 2.4, y0 + 9.4, z, Math.PI / 2, 5, 1.05);
+        railing(this, x - 2.4, y0 + 9.4, z, Math.PI / 2, 5, 1.05);
       }
-      // hangar (enterable)
+      // hangar (enterable): barrel vault, interior lighting, hangar floor
       {
         const x = cx + 60;
         const z = cz + 55;
-        const w = 30, d = 24, h = 9;
-        this.box(metalDark, x, y0 - 0.3, z - d / 2 + 0.3, w, h, 0.6);
-        this.box(metalDark, x - w / 2 + 0.3, y0 - 0.3, z, 0.6, h, d);
-        this.box(metalDark, x + w / 2 - 0.3, y0 - 0.3, z, 0.6, h, d);
-        this.box(roofDark, x, y0 + h - 0.4, z, w + 1, 0.7, d + 1, 0, true);
-        // helicopter inside
+        buildHangar(this, { x, z, y: y0, w: 30, d: 24, h: 9 });
+        // parked helicopter (hero vehicle work lands in Phase 4B)
         this.box(armyGreen, x, y0, z + 2, 4, 3, 9);
         this.box(armyGreen, x, y0 + 1, z + 9, 1, 1.4, 8, 0, false);
         this.box(metalDark, x, y0 + 3.4, z + 2, 14, 0.15, 0.6, 0, false);
@@ -702,11 +780,16 @@ export class World {
         for (let k = 0; k < 4; k++)
           this.addLoot(x + (rng() - 0.5) * 22, z + (rng() - 0.5) * 16, 3, true);
       }
-      // sandbags & barriers
-      for (let i = 0; i < 10; i++) {
+      // sandbag emplacements and concrete anti-vehicle barriers
+      for (let i = 0; i < 8; i++) {
         const x = cx + (rng() - 0.5) * 180;
         const z = cz + (rng() - 0.5) * 150;
-        this.box(paintTan, x, y0 - 0.1, z, 3.4, 1.1, 1.1, rng() * Math.PI);
+        sandbagWall(this, x, y0 - 0.05, z, rng() * Math.PI, 5 + rng() * 3, 3);
+      }
+      for (let i = 0; i < 6; i++) {
+        const x = cx + (rng() - 0.5) * 170;
+        const z = cz + (rng() - 0.5) * 140;
+        jerseyBarrier(this, x, y0 - 0.05, z, rng() * Math.PI);
       }
       // helipad
       this.cyl(concreteDark, cx - 60, y0 - 0.1, cz + 60, 12, 0.25, false);
@@ -750,7 +833,7 @@ export class World {
     {
       const cx = 0;
       const cz = 300;
-      const houseM = [paintWhite, paintTan, brickRed, paintBlue];
+      const houseWalls = ["concrete", "concreteDark", "brick", "metalPainted"] as const;
       for (let i = 0; i < 14; i++) {
         const gx2 = i % 5;
         const gz2 = Math.floor(i / 5);
@@ -760,43 +843,11 @@ export class World {
         const w = 9 + rng() * 3;
         const d = 7 + rng() * 2;
         const h = 3.6 + rng() * 1.6;
-        const m = houseM[Math.floor(rng() * houseM.length)];
+        const wall = houseWalls[Math.floor(rng() * houseWalls.length)] ?? "concrete";
         const ry = (rng() < 0.5 ? 0 : Math.PI / 2) + (rng() - 0.5) * 0.2;
-        // walls with front door gap
-        const c = Math.cos(ry);
-        const s = Math.sin(ry);
-        const place = (lx: number, lz: number, bw: number, bh: number, bd: number) => {
-          const wx = x + lx * c - lz * s;
-          const wz = z + lx * s + lz * c;
-          this.box(m, wx, y - 0.3, wz, bw, bh, bd, ry);
-        };
-        place(0, -d / 2 + 0.2, w, h, 0.4);                    // back
-        place(-w / 2 + 0.2, 0, 0.4, h, d);                    // left
-        place(w / 2 - 0.2, 0, 0.4, h, d);                     // right
-        place(-w / 4 - 0.9, d / 2 - 0.2, w / 2 - 1.4, h, 0.4); // front left
-        place(w / 4 + 0.9, d / 2 - 0.2, w / 2 - 1.4, h, 0.4);  // front right
-        place(0, d / 2 - 0.2, w, h - 2.4, 0.4);               // lintel above door
-        // roof (two slabs)
-        const roofG = new THREE.BoxGeometry(w + 1, 0.25, d / 2 + 0.8);
-        const r1 = roofG.clone();
-        r1.rotateX(0.5);
-        r1.rotateY(ry);
-        r1.translate(x, y + h + 0.7, z);
-        let arr = this.bag.get(roofDark);
-        if (!arr) { arr = []; this.bag.set(roofDark, arr); }
-        arr.push(r1);
-        const r2 = roofG.clone();
-        r2.rotateX(-0.5);
-        r2.rotateY(ry);
-        const off = new THREE.Vector3(0, 0, -((d / 4)));
-        off.applyAxisAngle(new THREE.Vector3(0, 1, 0), ry);
-        r2.translate(x + off.x, y + h + 0.7, z + off.z);
-        arr.push(r2);
-        // loot inside + porch
-        this.addLoot(x, z, rng() < 0.35 ? 2 : 1, true);
-        if (rng() < 0.5) this.addLoot(x + (rng() - 0.5) * 14, z + d / 2 + 3, 1);
-        // fence bits
-        if (rng() < 0.6) this.box(wood, x + w / 2 + 3, y - 0.1, z, 0.25, 1.1, 8, ry);
+        // Wall bays with a real door opening, window bays, a pitched roof and a
+        // chimney — the house is enterable, and every wall is its own collider.
+        buildHouse(this, { x, z, y, w, d, h, ry, wall, roll: rng });
       }
     }
 
@@ -833,15 +884,11 @@ export class World {
         this.box(roofDark, x, y + 20.9, z, 8.6, 0.4, 8.6, 0, false);
         this.addLoot(x + 6, z + 2, 3);
       }
-      // hangars
+      // hangars: barrel-vault steel sheds with a wide door either end
       for (let i = 0; i < 2; i++) {
         const x = cx - 90 + i * 40;
         const z = cz - 58;
-        const w = 26, d = 20, h = 8;
-        this.box(metalDark, x, y - 0.3, z - d / 2 + 0.3, w, h, 0.6);
-        this.box(metalDark, x - w / 2 + 0.3, y - 0.3, z, 0.6, h, d);
-        this.box(metalDark, x + w / 2 - 0.3, y - 0.3, z, 0.6, h, d);
-        this.box(roofDark, x, y + h - 0.4, z, w + 1, 0.7, d + 1, 0, true);
+        buildHangar(this, { x, z, y, w: 26, d: 20, h: 8 });
         for (let k = 0; k < 3; k++)
           this.addLoot(x + (rng() - 0.5) * 18, z + (rng() - 0.5) * 14, rng() < 0.6 ? 3 : 2, true);
       }
@@ -879,14 +926,10 @@ export class World {
       const cx = -400;
       const cz = -320;
       const y = 20;
-      this.box(concreteDark, cx, y - 0.5, cz, 14, 4, 10);
-      const domeG = new THREE.SphereGeometry(5, 14, 10);
-      domeG.translate(cx + 16, y + 5.5, cz);
-      let arr = this.bag.get(paintWhite);
-      if (!arr) { arr = []; this.bag.set(paintWhite, arr); }
-      arr.push(domeG);
-      this.cyl(concrete, cx + 16, y - 0.5, cz, 2, 6);
+      // Equipment hut, lattice mast, dish and roof railing.
+      buildRadar(this, cx, y - 0.5, cz);
       this.box(armyGreen, cx - 14, y - 0.4, cz + 8, 8, 3, 6);
+      antennaMast(this, cx + 5, y + 3.4, cz - 5, 7);
       this.addLoot(cx - 14, cz + 12, 3);
       this.addLoot(cx + 6, cz - 8, 2);
       this.addLoot(cx - 4, cz + 3, 2);
@@ -920,13 +963,11 @@ export class World {
       const cx = -500;
       const cz = 60;
       const y = gY(cx, cz);
-      this.cyl(paintWhite, cx, y - 0.4, cz, 2.2, 14);
-      this.cyl(brickRed, cx, y + 4, cz, 2.25, 1.2, false);
-      this.cyl(brickRed, cx, y + 8, cz, 2.25, 1.2, false);
-      this.box(this.lampMat, cx, y + 13.6, cz, 2.6, 1.8, 2.6, 0, false);
-      this.box(brickRed, cx, y + 15.4, cz, 3, 0.5, 3, 0, false);
+      // Lathed tapered tower with red bands, a gallery deck and a lantern room.
+      buildLighthouse(this, cx, y - 0.4, cz);
       this.box(wood, cx + 8, y - 0.2, cz + 4, 5, 2.6, 4, 0.4);
       this.addLoot(cx + 8, cz + 8, 2);
+      this.addLoot(cx - 6, cz - 6, 2);
     }
 
     // ============ PIER (south of residential) ============
@@ -981,38 +1022,16 @@ export class World {
   // ---------- forest ----------
   private buildForest(quality: string) {
     const rng = mulberry32(777);
-    const count = quality === "low" ? 260 : quality === "medium" ? 420 : 560;
-    const trunkGeo = new THREE.CylinderGeometry(0.22, 0.34, 3.4, 6);
-    trunkGeo.translate(0, 1.7, 0);
-    const coneGeo = new THREE.ConeGeometry(1.9, 5.2, 7);
-    coneGeo.translate(0, 5.6, 0);
-    const cone2Geo = new THREE.ConeGeometry(1.4, 3.6, 7);
-    cone2Geo.translate(0, 8, 0);
-    const oakGeo = new THREE.IcosahedronGeometry(2.4, 0);
-    oakGeo.translate(0, 4.6, 0);
-    const bushGeo = new THREE.IcosahedronGeometry(1.1, 0);
-    bushGeo.scale(1, 0.7, 1);
-    bushGeo.translate(0, 0.6, 0);
-
-    const trunkM = this.mat(0x4a3826, 1);
-    const pineM = new THREE.MeshStandardMaterial({ color: 0x2d4a2a, roughness: 1 });
-    const oakM = new THREE.MeshStandardMaterial({ color: 0x3e5c2c, roughness: 1 });
-    const bushM = new THREE.MeshStandardMaterial({ color: 0x2f4a26, roughness: 1 });
-
-    const pines: THREE.Matrix4[] = [];
-    const oaks: THREE.Matrix4[] = [];
-    const bushes: THREE.Matrix4[] = [];
-    const m4 = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const eu = new THREE.Euler();
+    const trees = quality === "low" ? 240 : quality === "medium" ? 420 : 560;
+    const foliage = new FoliageSystem({ assets: this.assets, materials: this.materials });
+    this.foliage = foliage;
 
     let placed = 0;
     let guard = 0;
-    while (placed < count && guard++ < count * 12) {
-      guard;
+    while (placed < trees && guard++ < trees * 12) {
       let x: number, z: number;
       if (rng() < 0.55) {
-        // dense forest band north
+        // dense pine band across the north of the island
         x = (rng() - 0.5) * 560;
         z = -320 + (rng() - 0.5) * 260;
       } else {
@@ -1023,68 +1042,140 @@ export class World {
       }
       const h = terrainHeight(x, z);
       if (h < 2.5) continue;
-      // keep out of districts & roads
       let inDistrict = false;
       for (const f of FLATS) {
         if (Math.abs(x - f.cx) < f.hw + 8 && Math.abs(z - f.cz) < f.hd + 8) { inDistrict = true; break; }
       }
       if (inDistrict || distToRoad(x, z) < 7) continue;
-      if (Math.hypot(x - 300, z + 350) < 30) continue; // tower clearing
-      const s = 0.8 + rng() * 0.9;
-      eu.set(0, rng() * Math.PI * 2, 0);
-      q.setFromEuler(eu);
-      m4.compose(new THREE.Vector3(x, h - 0.1, z), q, new THREE.Vector3(s, s, s));
-      if (rng() < 0.72) {
-        pines.push(m4.clone());
-        if (s > 1.1)
-          this.addCollider({
-            min: new THREE.Vector3(x - 0.3, h - 0.1, z - 0.3),
-            max: new THREE.Vector3(x + 0.3, h + 3.4 * s, z + 0.3),
-          });
-      } else {
-        oaks.push(m4.clone());
-        if (s > 1.1)
-          this.addCollider({
-            min: new THREE.Vector3(x - 0.3, h - 0.1, z - 0.3),
-            max: new THREE.Vector3(x + 0.3, h + 3.4 * s, z + 0.3),
-          });
-      }
+      if (Math.hypot(x - 300, z + 350) < 30) continue; // comm-tower clearing
+      const height = (5.5 + rng() * 6) * (quality === "low" ? 1.1 : 1);
+      foliage.addPine(x, z, h - 0.1, height, placed * 7919 + 13);
+      // Trunks are solid: shoulder-width colliders, tall enough to matter.
+      this.addCollider({
+        min: new THREE.Vector3(x - 0.42, h - 0.2, z - 0.42),
+        max: new THREE.Vector3(x + 0.42, h + height * 0.35, z + 0.42),
+      });
       placed++;
     }
-    // bushes
-    for (let i = 0; i < 220; i++) {
+
+    // Sculpted boulders: shoreline, heights and forest floor.
+    for (let i = 0; i < 90; i++) {
       const a = rng() * Math.PI * 2;
-      const r = 50 + rng() * 440;
+      const r = 70 + rng() * 470;
       const x = Math.cos(a) * r;
       const z = Math.sin(a) * r;
       const h = terrainHeight(x, z);
-      if (h < 2.2) continue;
-      const s = 0.7 + rng() * 1.3;
-      eu.set(0, rng() * Math.PI, 0);
-      q.setFromEuler(eu);
-      m4.compose(new THREE.Vector3(x, h, z), q, new THREE.Vector3(s, s, s));
-      bushes.push(m4.clone());
+      if (h < 1.2) continue;
+      const scale = 1.1 + rng() * 3.4;
+      foliage.addRock(x, z, h + scale * 0.12, scale, i * 131 + 7);
+      if (scale > 2) {
+        this.addCollider({
+          min: new THREE.Vector3(x - scale * 0.5, h - 0.6, z - scale * 0.5),
+          max: new THREE.Vector3(x + scale * 0.5, h + scale * 0.62, z + scale * 0.5),
+        });
+      }
     }
 
-    const mk = (geos: THREE.BufferGeometry[], mats: THREE.Material[], mats4: THREE.Matrix4[]) => {
-      // merge geos (non-indexed for compatibility) with material groups
-      const norm = geos.map((g) => (g.index ? g.toNonIndexed() : g));
-      const merged = mergeGeometries(norm, true);
-      if (!merged) return;
-      const im = new THREE.InstancedMesh(merged, mats as unknown as THREE.Material, mats4.length);
-      for (let i = 0; i < mats4.length; i++) im.setMatrixAt(i, mats4[i]);
-      im.instanceMatrix.needsUpdate = true;
-      im.castShadow = true;
-      this.group.add(im);
-      this.treeMeshes.push(im);
-    };
-    // pines = trunk + 2 cones as groups
-    mk([trunkGeo.clone(), coneGeo.clone(), cone2Geo.clone()], [trunkM, pineM, pineM], pines);
-    mk([trunkGeo.clone(), oakGeo.clone()], [trunkM, oakM], oaks);
-    const bushIM = new THREE.InstancedMesh(bushGeo, bushM, bushes.length);
-    for (let i = 0; i < bushes.length; i++) bushIM.setMatrixAt(i, bushes[i]);
-    bushIM.instanceMatrix.needsUpdate = true;
-    this.group.add(bushIM);
+    // Wind-swept grass tufts, concentrated where players actually walk.
+    const tuftCount = quality === "low" ? 500 : quality === "medium" ? 900 : 1300;
+    for (let i = 0; i < tuftCount; i++) {
+      let x: number, z: number;
+      if (rng() < 0.6) {
+        const poi = POIS[Math.floor(rng() * POIS.length)];
+        if (poi === undefined) continue;
+        const a = rng() * Math.PI * 2;
+        const r = 18 + rng() * 90;
+        x = poi.x + Math.cos(a) * r;
+        z = poi.z + Math.sin(a) * r;
+      } else {
+        const a = rng() * Math.PI * 2;
+        const r = 60 + rng() * 430;
+        x = Math.cos(a) * r;
+        z = Math.sin(a) * r;
+      }
+      const h = terrainHeight(x, z);
+      if (h < 2.6) continue;
+      foliage.addGrass(x, z, h - 0.05, 0.5 + rng() * 0.85, i * 977 + 3);
+    }
+
+    foliage.build(this.group);
+  }
+
+  // ---------- tactical cover ----------
+  /**
+   * Micro-cover around every POI: the things a real firefight uses. Each prop
+   * registers its own collider, so what you can hide behind is exactly what the
+   * collision system thinks is solid.
+   */
+  private buildCoverProps() {
+    const rng = mulberry32(424242);
+    const tints = [0x3f6f9e, 0x9c4b3d, 0x4c7c56, 0xb08a3a, 0x6b6f75];
+    const pickup = (): number => tints[Math.floor(rng() * tints.length)] ?? 0x3f6f9e;
+
+    for (const poi of POIS) {
+      // Barrier lines and sandbag nests.
+      for (let i = 0; i < 6; i++) {
+        const a = rng() * Math.PI * 2;
+        const r = 22 + rng() * 95;
+        const x = poi.x + Math.cos(a) * r;
+        const z = poi.z + Math.sin(a) * r;
+        const y = terrainHeight(x, z);
+        if (y < 1.5) continue;
+        jerseyBarrier(this, x, y - 0.05, z, rng() * Math.PI);
+      }
+      for (let i = 0; i < 4; i++) {
+        const a = rng() * Math.PI * 2;
+        const r = 30 + rng() * 90;
+        const x = poi.x + Math.cos(a) * r;
+        const z = poi.z + Math.sin(a) * r;
+        const y = terrainHeight(x, z);
+        if (y < 1.5) continue;
+        sandbagWall(this, x, y - 0.05, z, rng() * Math.PI, 4 + rng() * 3, 2 + Math.floor(rng() * 2));
+      }
+      // Shipping containers as flanking cover.
+      for (let i = 0; i < 3; i++) {
+        const a = rng() * Math.PI * 2;
+        const r = 45 + rng() * 80;
+        const x = poi.x + Math.cos(a) * r;
+        const z = poi.z + Math.sin(a) * r;
+        const y = terrainHeight(x, z);
+        if (y < 2) continue;
+        container(this, x, y - 0.2, z, rng() < 0.5 ? 0 : Math.PI / 2, pickup(), 6.2);
+      }
+      // Fuel drums, crates and pallets.
+      for (let i = 0; i < 5; i++) {
+        const a = rng() * Math.PI * 2;
+        const r = 18 + rng() * 85;
+        const x = poi.x + Math.cos(a) * r;
+        const z = poi.z + Math.sin(a) * r;
+        const y = terrainHeight(x, z);
+        if (y < 1.5) continue;
+        drum(this, x, y - 0.02, z, pickup());
+      }
+      for (let i = 0; i < 5; i++) {
+        const a = rng() * Math.PI * 2;
+        const r = 14 + rng() * 80;
+        const x = poi.x + Math.cos(a) * r;
+        const z = poi.z + Math.sin(a) * r;
+        const y = terrainHeight(x, z);
+        if (y < 1.5) continue;
+        if (rng() < 0.55) crate(this, x, y - 0.05, z, rng() * Math.PI, 1 + rng() * 0.5);
+        else pallet(this, x, y, z, rng() * Math.PI);
+      }
+      // Street furniture along the approach.
+      for (let i = 0; i < 2; i++) {
+        const a = rng() * Math.PI * 2;
+        const r = 40 + rng() * 70;
+        const x = poi.x + Math.cos(a) * r;
+        const z = poi.z + Math.sin(a) * r;
+        const y = terrainHeight(x, z);
+        if (y < 1.5) continue;
+        streetLamp(this, x, y, z, rng() * Math.PI, 6 + rng() * 2);
+      }
+    }
+
+    // Rooftop plant on the POI fringes where no tower builder ran.
+    hvacUnit(this, 350 + 30, 5, 300 - 70, 0, 2);
   }
 
   // ---------- tactical map ----------
