@@ -11,6 +11,12 @@ import {
   sanitizeSettings,
 } from "@/lib/settings";
 import {
+  DEFAULT_LOADOUTS,
+  parseLoadouts,
+  sanitizeLoadouts,
+  type Loadouts,
+} from "@/lib/loadouts";
+import {
   CALLSIGN_PATTERN,
   ID_PATTERN,
   MAX_CALLSIGN_LENGTH,
@@ -52,8 +58,25 @@ function toWire(row: typeof profiles.$inferSelect): ProfileWire {
     id: row.id,
     callsign: row.callsign,
     settings: row.settings ?? null,
+    loadouts: row.loadouts ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/**
+ * `jsonb` again: rebuild the envelope explicitly so the stored blob is exactly
+ * `{ loadouts, activeIndex }` and carries no extra keys from the client.
+ */
+function toLoadoutJson(state: Loadouts): Record<string, unknown> {
+  return {
+    activeIndex: state.activeIndex,
+    loadouts: state.loadouts.map((lo) => ({
+      id: lo.id,
+      name: lo.name,
+      primary: { defId: lo.primary.defId, camo: lo.primary.camo, attachments: { ...lo.primary.attachments } },
+      secondary: { defId: lo.secondary.defId, camo: lo.secondary.camo, attachments: { ...lo.secondary.attachments } },
+    })),
   };
 }
 
@@ -194,6 +217,16 @@ export async function POST(req: NextRequest) {
     if (!settingsPatch.ok) reader.add("settings", settingsPatch.error);
   }
 
+  // Loadouts are validated as a whole kit: unknown weapons, mods that do not fit
+  // the weapon class, unknown finishes and a bad active index are all reported.
+  const loadoutsRaw = reader.object("loadouts");
+  let loadoutsPatch: Loadouts | null = null;
+  if (loadoutsRaw !== null) {
+    const parsed = parseLoadouts(loadoutsRaw);
+    if (parsed.ok) loadoutsPatch = parsed.value;
+    else for (const issue of parsed.fields) reader.add(issue.field, issue.message);
+  }
+
   if (id === null || !reader.valid) {
     const body: ProfilePostResponse = {
       ok: false,
@@ -222,6 +255,7 @@ export async function POST(req: NextRequest) {
         id,
         callsign: callsign ?? "OPERATOR",
         settings: toJson(initialSettings),
+        loadouts: toLoadoutJson(loadoutsPatch ?? sanitizeLoadouts(DEFAULT_LOADOUTS)),
       });
     } else {
       const current = existing[0];
@@ -234,6 +268,7 @@ export async function POST(req: NextRequest) {
         .set({
           ...(callsign !== null ? { callsign } : {}),
           ...(mergedSettings !== undefined ? { settings: toJson(mergedSettings) } : {}),
+          ...(loadoutsPatch !== null ? { loadouts: toLoadoutJson(loadoutsPatch) } : {}),
           updatedAt: new Date(),
         })
         .where(eq(profiles.id, id));

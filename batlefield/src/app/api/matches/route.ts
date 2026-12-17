@@ -51,6 +51,7 @@ function toWire(row: typeof profiles.$inferSelect): ProfileWire {
     id: row.id,
     callsign: row.callsign,
     settings: row.settings ?? null,
+    loadouts: row.loadouts ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };

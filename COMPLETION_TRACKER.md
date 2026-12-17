@@ -4,7 +4,7 @@ Legend: ✅ **Complete** (implemented + reachable; code-traced, runtime unverifi
 
 "Live" = reachable from `src/app/page.tsx`. "Dead" = unreachable code (see audit §3.2).
 Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-royal`.
-**Phase 0 and Phase 1 remediation are applied on top of that baseline — see §0 and §0.1.** Statuses below are updated accordingly.
+**Phase 0, Phase 1 and Phase 2A remediation are applied on top of that baseline — see §0, §0.1 and §0.2.** Statuses below are updated accordingly.
 
 ---
 
@@ -146,6 +146,92 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 
 ---
 
+## 0.2 Phase 2A remediation — COMPLETE (2026-12-17)
+
+Scope approved by the owner: **Phase 2A only — tasks 2.1, 2.2, 2.5, 2.6**. Tasks **2.4** (Barracks /
+Leaderboard UI), **2.3** (online multiplayer client) and **2.7** (dynamic weather) were **not
+started** and remain open by explicit instruction. The v2 quarantine is unchanged (excluded from
+`tsconfig.json`/`eslint.config.mjs`, not deleted) and `allowedDevOrigins` is intact.
+
+### Verification (exact commands; every row below was executed)
+
+| Command / probe | Environment | Result |
+|---|---|---|
+| `npx tsc --noEmit` | — | **exit 0**, zero output |
+| `npx eslint .` | — | **exit 0**, zero output (**0 errors, 0 warnings**) |
+| `npm run verify:logic` | no browser, no DB | **51/51 checks passed** (`scripts/verify-logic.ts`, +20 for 2.1/2.2/2.5/2.6) |
+| `npm run build` | `DATABASE_URL` **unset**, clean `.next` | **exit 0** — Compiled successfully, `Finished TypeScript in 6.9s`, `Generating static pages (5/5)`, 7 routes (`/`, `/_not-found`, health, leaderboard, matches, multiplayer, profile) |
+| `npm run db:generate` | offline | `drizzle/0001_clammy_excalibur.sql` = `ALTER TABLE "profiles" ADD COLUMN "loadouts" jsonb;` + `meta/0001_snapshot.json` + journal entry |
+| `npx drizzle-kit push --force` | **real PostgreSQL 19**, schema already holding 1 profile + 2 matches | exactly one statement applied (`ADD COLUMN "loadouts" jsonb`); the existing profile row and both match rows survived; `loadouts` is `NULL` on the pre-existing row |
+| `npx drizzle-kit migrate` | **real PostgreSQL**, empty scratch database `phase2a_migrate` | `[✓] migrations applied successfully!` — `profiles` **18 columns**, `matches` **17 columns**, indexes `matches_pkey` + `matches_client_match_id_unique` (identical to `db:push`) |
+| `POST /api/profile` with a full 4-kit loadout envelope | DB up | **200** `{"ok":true}` |
+| `GET /api/profile?id=…` | DB up | **200** — the 4 kits + `activeIndex` round-trip byte-identically |
+| `POST /api/profile` changing `activeIndex` 0→2 and one camo→`desert` | DB up | **200**, re-read confirms both |
+| **11** malformed loadout payloads | DB up | **all HTTP 400** with a precise field path (list below); the stored kit was unchanged afterwards |
+| `POST /api/profile` **without** `loadouts` | DB up | **200** — default 4 kits persisted (`OVERWATCH`…`JUGGERNAUT`), so a fresh profile is never kit-less |
+| `POST /api/profile` settings-only update | DB up | **200** — stored kits untouched |
+| `POST /api/matches` after the loadout work | DB up | **200**, career rollup unchanged (level/wins/deaths/aggregates from §0.1 still correct) |
+| `GET /api/leaderboard` | DB up | **200**, `offline:false`, 4 entries |
+| database **stopped** mid-run | `DATABASE_URL` set | `/api/health` **503** `database unreachable`; `GET /api/profile` **200** `offline:true`; `GET /api/leaderboard` **200** `offline:true`; `POST /api/profile` with a valid loadout **200** `{"ok":false,"offline":true}`; `POST` with an invalid `activeIndex` still **400** (validation is local, not DB-dependent); `/` **200** |
+| database **restarted** | `DATABASE_URL` set | `/api/health` **200** and all reads succeed **without restarting Next** (pool self-heals; the new column is read immediately) |
+| dev server (`-H 0.0.0.0`, `DATABASE_URL` unset) | offline | `/` **200**, `/api/health` **503** `{"ok":false,"configured":false}`, `/api/profile?id=…` **200** `offline:true`, `/api/leaderboard` **200** `offline:true`, `/api/multiplayer` **200** `{"rooms":[]}`; 20 `/_next/static/*.js` assets fetched, **7.27 MB** scanned, all five new UI markers present (`ARMORY`, `BACKPACK`, `K.I.A.`, `SPECTATING`, `LOADOUT`) |
+| head-less engine harness (`tsx`, real `Player` + `inventory` + `loadouts`, no WebGL) | no browser | `player.reset(kit)` for the BREACHER kit deploys `m870(6/common/desert)` primary, `ak(30/common/desert)` secondary, `p9` sidearm, `slot 0`, reserve `{12g:18, 762:60, 9mm:15}`; an incompatible `scope4x` pickup is stowed in the backpack (`+4X ACOG (BACKPACK)`) instead of mounting; the backpack snapshot reports mags, mounted mods, empty slots and loose mods as expected |
+
+Field-level rejections actually observed on `POST /api/profile` (all **400**, stored kit unchanged):
+
+```
+4x scope on a shotgun primary         loadouts.0.primary.attachments.optic: not compatible with this weapon class
+unknown weapon id                     loadouts.0.primary.defId: must be a known weapon
+unknown camo                          loadouts.0.primary.camo: must be a known finish
+3 kits                                loadouts.loadouts: must be between 4 and 4
+activeIndex 9                         loadouts.activeIndex: must be between 0 and 3
+muzzle in the mag slot                loadouts.1.secondary.attachments.mag: not compatible …
+two primaries                         loadouts.2: primary and secondary must differ
+unknown attachment                    loadouts.0.secondary.attachments.muzzle: must be a known attachment
+empty kit name                        loadouts.3.name: must be 1–14 characters
+numeric defId                         loadouts.0.primary.defId: must be a string
+loadouts as a JSON string             loadouts: must be an object
+attachments as an array               loadouts.0.primary.attachments: must be an object
+```
+
+### Tasks delivered
+
+| Task | Change | Files |
+|---|---|---|
+| **2.1** Inventory / backpack | The already-declared-but-unused `inventory` UI event is now a real snapshot: `InventorySnapshot` (`weapons[]` with rarity, name, mag/reserve, mounted mods and empty mount slots, `ammo[]` per caliber, `consumables` with carry limits, `loose[]` backpack mods, `activeSlot`). `inventory.ts` is a pure rules module (`canMount`, `attachToWeapon`, `detachFromWeapon`, `moveAttachment`, `stowAttachment`, `takeLoose`, `clearWeaponSlot`, `swapWeaponSlots`, `freeAttachmentSlots`, `weaponView`, `looseViews`, `snapshotInventory`, `CARRY_LIMITS`). `Game` exposes `equipSlot`, `useItem("plate"/"bandage"/"medkit")`, `dropWeapon`, `dropCarry`, `mountLoose`, `unmountAttachment`, `transferAttachment`, `dropLoose`, `attachmentSlotsFor`, `setInventoryOpen`, `dismissDeath`. Dropped items become **real** `LootManager` pickups (weapons keep their rarity, camo and mounted mods; consumables stack into a crate-style pickup), so the backpack interacts with the world instead of deleting items. `Player` carries `weapons: (WeaponInstance \| null)[]` + `looseAttachments` and `giveLoot()` returns a message, stowing what does not fit. `I`/`Tab` toggles the panel mid-match; opening it releases pointer lock through the existing `PointerControl` (which also keeps the drag-to-look fallback intact) and blocks fire/look input through the same `setUiBlocking` path the map overlay already used. | `src/game/{types,inventory,player,game}.ts`, `src/components/{InventoryOverlay,GameApp,Hud}.tsx` (new `InventoryOverlay`, new `inventory`, new `Hud` `[I] PACK` hint) |
+| **2.2** Loadouts / Armory | Strictly typed loadout model in `src/lib/loadouts.ts`: `LOADOUT_SLOT_COUNT = 4` kits of `{id, name, primary, secondary}` with per-weapon `{defId, attachments, camo}`, sensible defaults (`OVERWATCH` m4+vector, `BREACHER` m870+ak, `LONGSHOT` svd+p9, `JUGGERNAUT` m249+m4), `weaponStats(defId, attachments)` + `STAT_ROWS` (damage, RPM, mag, ADS zoom, recoil V/H, hip/ADS spread, reload, range) driving **live stat deltas**, `toggleAttachment`/`withWeapon`/`pruneAttachments` compatibility rules, six finishes (`carbon`, `desert`, `woodland`, `arctic`@2, `crimson`@4, `gold`@6) and `camosUnlockedBetween` for the level-up milestone. Persisted through a **new `profiles.loadouts` jsonb column** (additive migration `0001`) holding `{loadouts, activeIndex}` — the active index lives inside the envelope instead of a second column, so there is one validation path. `parseLoadouts` (strict, via `PayloadReader`) guards `POST /api/profile`; `sanitizeLoadouts`/`parseLoadouts` also run on read and on the `localStorage` cache, so a corrupt row or an old profile degrades to the defaults. The client mirrors the **settings precedence rule exactly** (`resolveLoadouts`: no cache → server, cache older than `updatedAt` → server, cache newer → cache wins and is pushed back). `Lobby` gains a **DEPLOY / ARMORY** tab switch; `Armory` renders slot pickers (3 kits + rename), PRIMARY/SECONDARY switch, class-grouped weapon list, a mount matrix with live stat deltas, finish swatches with lock levels, and a **live 3-D preview** (`weaponPreview.ts`, its own canvas/renderer, disposed on unmount *and* on tab switch — `renderer.dispose()` + `forceContextLoss()` + geometry/material disposal) that previews the same `WeaponInstance` the match will spawn. `startMatch(mode, {loadout, level, xp})` → `Game.deployKit()` → `player.reset(kit)`: full mags, reserve = 3/2/1 mags by role (capped at 600 rounds per caliber), 1 plate / 1 bandage, and the chosen camo is applied in the first-person `viewmodel.ts` (`setWeapon(WeaponInstance)` now recolours the gun from the finish). Kits always deploy at **common** rarity so ground loot and crates stay worth chasing. | `src/lib/loadouts.ts` (new), `src/game/weaponPreview.ts` (new), `src/db/schema.ts`, `src/lib/profile.ts`, `src/app/api/profile/route.ts`, `src/game/{types,weaponsData,viewmodel,player,game}.ts`, `src/components/{Armory,Armory 3-D preview,Lobby,GameApp}.tsx`, `drizzle/0001_clammy_excalibur.sql` (new), `drizzle/meta/0001_snapshot.json` (new), `drizzle/meta/_journal.json` |
+| **2.5** K.I.A. card + spectator HUD | The engine emits a structured `{type:"death", info: DeathInfo}` event carrying killer callsign, `killerIsAI`, weapon name + rarity (+ finished name), elimination distance in metres, headshot flag, a **damage recap** (last hits, merged within the window by `deathRecap.ts`: `recordRecap`, `recapEntries`, `eliminationDistance`, `RECAP_LIMIT`, `RECAP_MERGE_WINDOW`) and `squadmatesAlive`. The new phase `"dead"` freezes player input and look but keeps the world simulating; `GameApp` renders `DeathCard` (military K.I.A. screen) with **SPECTATE SQUAD** (only when teammates are alive) and **LEAVE MATCH**; `Space`/`Enter` dismiss the card, `Escape` closes it. Solo or a wiped squad goes straight to the Defeat `EndScreen`; `dismissDeath()` decides which. The spectator bar (`Hud.SpectatorBar`) shows the spectated teammate's callsign, health/armour, active weapon, kills, `ALIVE n/m`, `Q`/`E` + arrow-key cycling and an explicit **LEAVE MATCH** button, all fed by `HudState.spectate: SpectateInfo \| null` (`spectateInfo()`). | `src/game/deathRecap.ts` (new), `src/components/DeathCard.tsx` (new), `src/game/{types,game}.ts`, `src/components/{GameApp,Hud}.tsx` |
+| **2.6** Match-end depth | `EndScreen` now prints the full Phase 1 stat set — `#X OF Y`, eliminations, damage, survival time (`m:ss`), headshots, accuracy %, contracts, revives — above the existing XP breakdown, plus a previous→new level bar with a real `LEVEL UP` callout on threshold crossing (from `rolled.leveledUp`, not guessed) and a **finish-unlock milestone** (`camosUnlockedBetween(prevLevel, newLevel)`, with the next locked finish named when nothing unlocked). The new phase `"defeat"` exists so a K.I.A. loss and a squad-wipe win render different screens. | `src/components/{EndScreen,GameApp}.tsx`, `src/game/types.ts` |
+| — | 20 new head-less assertions for 2.1/2.2/2.5/2.6: default kits valid and deployable, attachment deltas == engine effects, strict parser rejects incompatible/unknown data, sanitiser always yields a playable set, finishes gate by level, deploy kit mags/reserve, mod pruning on weapon switch, loadout equality, attach/detach ammo legality, incompatible mount refused without mutation, atomic transfer, slot clearing falls back, slot swap keeps the active weapon, stow → backpack → refuse, loose mod bookkeeping, snapshot contents, recap merging, distance rounding/bounds, level-up crossing, active kit always indexable. | `scripts/verify-logic.ts` |
+
+### Notes, limits and deliberate choices
+
+- **Still no browser, no WebGL and no Chromium in this sandbox.** The 3-D armory preview, the
+  backpack panel's hit-testing, the K.I.A. card and the spectator bar were verified by
+  type-checking, linting, the head-less `Player`/`inventory` harness, HTTP route checks and the
+  presence of their code in the compiled client bundles — **not** by clicking them. Every row they
+  affect carries a ⚠️ next to its status in §3–§6.
+- **"Real PostgreSQL"** was again `PGlite` (Postgres 19/WASM) on the wire protocol at
+  `127.0.0.1:55432`, installed **outside** the repo. `pg`, `drizzle-kit push` and `drizzle-kit
+  migrate` talked to it unmodified; nothing about it is committed.
+- **The migration is strictly additive.** `profiles.loadouts` is nullable; pre-existing rows keep
+  `NULL` and are reported to the client as the default 4 kits (same policy as settings), so no data
+  backfill is needed. `active_loadout` was **not** added as a column — the index lives in the jsonb
+  envelope, one validation path, one migration.
+- **One mount rule.** `Player.giveLoot` mounts an attachment on the **active** weapon when the slot
+  is free and compatible, otherwise stows it (backpack capacity `CARRY_LIMITS.loose = 6`, refusing
+  beyond that). World pickups and the backpack panel now share it — the duplicated slot-guessing
+  branch in `tryPickup` is gone.
+- **Balance:** loadout weapons are always `common` rarity, reserve is 3/2/1 magazines by role, and
+  carry caps are 5 plates / 8 bandages / 3 medkits / 4 grenades — ground loot, crates and rarities
+  are still the only way to get better guns.
+- **`POST /api/profile` contract is unchanged** except for the optional `loadouts` field; a client
+  that omits it keeps whatever it had (and a brand-new profile gets the defaults).
+- **Still open after Phase 2A** (by scope): Barracks/Leaderboard UI (**2.4**), online multiplayer
+  client (**2.3**), dynamic weather (**2.7**), keybinding remap, audio pass, browser e2e.
+
+---
+
 ## 1. Build, tooling, repository
 
 | ID | Item | Status | Evidence | Notes |
@@ -196,15 +282,15 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 | GP-6 | Reload with staged animation + reserve ammo | ✅ | `reloadTime`, `audio.reload(stage)`, `player.ts:274` |
 | GP-7 | Plane insertion | ✅ | `startMatch` plane path `game.ts:325-356`, `infil` phase |
 | GP-8 | Parachute deployment (freefall, manual + auto at altitude) | ✅ | `player.chute` states, `updateDrop()` `game.ts:1215+` | feel ⚠️ |
-| GP-9 | Loot collection | ✅ | `loot.ts` `LootManager`, `tryPickup()` `game.ts:887+` |
+| GP-9 | Loot collection | ✅ | `loot.ts` `LootManager`, `tryPickup()`; **Phase 2A**: pickups go through the shared mount rule — a mod that fits the active weapon mounts, anything else is stowed in the backpack |
 | GP-10 | Weapon rarity (5 tiers) | ✅ | `RARITY_ORDER`, `rarityDmgBonus` 1.0–1.3 (executed) |
 | GP-11 | Attachments (8) with real stat effects | ✅ | extmag +50 % (executed), suppressor/compensator/grip/laser/optics |
-| GP-12 | **Player-chosen attachment customisation** | ⛔ | attachments auto-assigned `loot.ts:150-160`; no UI in live app (G-6) |
+| GP-12 | **Player-chosen attachment customisation** | ✅ ⚠️ | **Phase 2A**: loadout attachments chosen in the ARMORY tab (compatibility-gated, with live stat deltas) **and** attached / detached / moved / stowed mid-match in the backpack; verified by `verify:logic` + head-less `Player` harness, UI not clicked (no browser) (G-6) |
 | GP-13 | Armor plates (up to 5) + armor bar | ✅ | `plates`, `applyDamage`, HUD pips `Hud.tsx:274` |
 | GP-14 | Healing: bandage / medkit / plate with channel time | ✅ | `player.ts:184-193,344-350` |
 | GP-15 | Grenades (frag) throw + explosion damage | ✅ | `player.ts:332`, `updateGrenades` `game.ts:714+` |
 | GP-16 | Smoke grenades | ⛔ | only `frag` in v1 (`Grenade` interface) — engine planned smokes |
-| GP-17 | **Inventory management** | 🟠 | `UIEvent "inventory"` + `UiInventoryItem` declared (`types.ts:241-250`) but **never emitted and never handled** (G-4) |
+| GP-17 | **Inventory management** | ✅ ⚠️ | **Phase 2A**: `inventory` event now carries a real `InventorySnapshot`; `I`/`Tab` opens the backpack (`InventoryOverlay.tsx`) — equip/swap, heals/plates, attach/detach/move mods, drop weapons/consumables/mods into the world as real loot; carried state lives in `game/inventory.ts` (proven head-lessly, panel not clicked) (G-4) |
 | GP-18 | Dynamic safe zone (7 phases, shrink, gas DPS) | ✅ | executed: 54 s → 99 s r432 … 374 s r=2 m, dps 1→30 |
 | GP-19 | Zone wall visual + damage out of zone | ✅ | `zone.wall`, `zoneDps`, `inZone` HUD |
 | GP-20 | Final-circle resolution | 🟡 | zone bottoms out at r=2 m; most endings are gas deaths (G-13) |
@@ -229,7 +315,7 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 | GP-39 | Killstreaks / UAV / airstrike | ⛔ | v2 only (`engine/weapons.ts` BUY_CATALOG, `game.ts` killstreak refs) |
 | GP-40 | Buy stations / cash economy | ⛔ | v2 only (`engine/world.ts BuyStationSpawn`, `BuyStationEntity`) |
 | GP-41 | Gas mask / self-revive / extra lethals | ⛔ | v2 only (`HudState.gasMask`, `hasSelfRevive`) |
-| GP-42 | Perks / operators / camos | ⛔ | v2 data only (`PERKS`, `OPERATORS`, `CAMOS` in `engine/weapons.ts`) |
+| GP-42 | Perks / operators / camos | 🟡 | **Phase 2A**: 6 weapon finishes with level unlocks, applied in the viewmodel and the armory preview; perks and operators remain v2-only (`engine/weapons.ts`) |
 
 ---
 
@@ -242,12 +328,12 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 | V-3 | **Dynamic mid-match weather** | 🟡 | weather resolved once at `startMatch`; no transitions (G-8) |
 | V-4 | Rain / fog / dusk visuals + rain audio loop | ✅ | `fx.setRain`, `audio.startRain`, window emissive shifts |
 | V-5 | Lighting from lamps/windows by weather | ✅ | `world.windowMat/lampMat.emissiveIntensity` `game.ts:308-309` |
-| V-6 | Weapon viewmodel + recoil/reload/sway animation | ✅ | `viewmodel.ts` 285 lines, `kick`, `startReload`, `ads` | visual quality ⚠️ |
+| V-6 | Weapon viewmodel + recoil/reload/sway animation | ✅ | `viewmodel.ts`, `kick`, `startReload`, `ads`; **Phase 2A**: `setWeapon(WeaponInstance)` recolours the gun from the equipped finish (camos are visible in first person) | visual quality ⚠️ |
 | V-7 | Muzzle flash / tracers / blood / impact particles | ✅ | `particles.ts` 412 lines, hitmarkers, cam shake |
 | V-8 | Procedural sound design (30+ cues) | ✅ | `audio.ts` `gunshot, distantShot, reload, footstep, hitmarker, hurt, armorCrack, pickup, equip, heal, plate, zoneWarn, contractDone, explosion, chuteOpen, jumpPlane, uiClick, stinger, wind, rain, engine, plane, thunder` |
 | V-9 | Recorded/realistic audio assets | ⛔ | **no audio assets in repo** — 100 % synthesis (G-9, D4) |
 | V-10 | Image/model assets | ⛔ | none; all procedural (`world.ts`, `viewmodel.ts`) — intentional and well-executed |
-| V-11 | HUD: health/armor/ammo/compass/zone/teammates/contracts/killfeed | ✅ | `Hud.tsx` 358 lines |
+| V-11 | HUD: health/armor/ammo/compass/zone/teammates/contracts/killfeed | ✅ | `Hud.tsx`; **Phase 2A**: `[I] PACK` hotkey hint next to `[M] MAP`, and a richer spectator bar (callsign, health/armour, weapon, kills, `ALIVE n/m`, Q/E, LEAVE) |
 | V-12 | Damage direction indicator / hitmarkers / kill confirm | ✅ | `damageFlash`, `shotHit`, `killConfirm` events + `Hud` rendering |
 | V-13 | Killfeed | ✅ | `emitKillfeed` `game.ts:795-798`, auto-expiring entries `GameApp.tsx:141-146` |
 | V-14 | Visual/audio polish pass vs brief ("marvel, pinnacle") | ⚠️ | unverifiable without a browser; code is ambitious for the budget |
@@ -258,21 +344,21 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 
 | ID | Screen | Status | Evidence / gap |
 |---|---|---|---|
-| UI-1 | Lobby with mode selection, callsign edit, stats, history | ✅ | `Lobby.tsx` 237 lines |
-| UI-2 | Lobby → Armory / loadout selection | ⛔ | no tab; v2 `Gunsmith.tsx` orphaned (G-6) |
+| UI-1 | Lobby with mode selection, callsign edit, stats, history | ✅ | `Lobby.tsx`; **Phase 2A**: DEPLOY / ARMORY tabs, active-kit summary on the deploy tab |
+| UI-2 | Lobby → Armory / loadout selection | ✅ ⚠️ | **Phase 2A**: `Armory.tsx` — 4 kits, rename, PRIMARY/SECONDARY switch, class-grouped weapons, compatibility-gated mods with live stat deltas, finishes with lock levels, live 3-D preview (own renderer, disposed on unmount/tab switch); kits persist to `profiles.loadouts` and feed `startMatch()`. UI not clicked in this sandbox (no WebGL) (G-6) |
 | UI-3 | Lobby → Career / leaderboard | ⛔ | v2 `Barracks.tsx` orphaned; `engine/types` lacks even `LeaderboardEntry` |
 | UI-4 | Matchmaking UI (browse/join/create rooms) | ⛔ | backend only (GP-34) |
 | UI-5 | In-match HUD | ✅ | `Hud.tsx` |
 | UI-6 | Pause / resume / abandon | ✅ | **Phase 1**: engine-emitted pause state; `Escape` works in `infil`/`drop`/`combat`/`spectate` (G-2) |
 | UI-7 | Tactical map overlay | ✅ | `MapOverlay.tsx`, M toggles |
 | UI-8 | Settings (sensitivity/FOV/volumes/quality/weather/invert) | 🟡 | **Phase 1** fixed the round-trip (server hydration + push, verified through the API); keybind remap and an audio test remain (Phase 3.5) (A-7, U-5) |
-| UI-9 | Death screen | 🟡 | defeat `EndScreen` only; no killer card/damage recap (U-8) |
-| UI-10 | Spectator UI | ✅ | **Phase 1**: live target name + PREV / NEXT / LEAVE controls and a key hint (G-2, GP-35) |
+| UI-9 | Death screen | ✅ ⚠️ | **Phase 2A**: military K.I.A. card (`DeathCard.tsx`) — killer + AI flag, weapon + rarity, distance in metres, headshot, damage recap, squadmates-alive; SPECTATE / LEAVE; new `dead` phase keeps the world running. Render not clicked (no browser) (U-8) |
+| UI-10 | Spectator UI | ✅ | **Phase 1**: live target name + PREV / NEXT / LEAVE controls and a key hint; **Phase 2A**: health/armour, active weapon, kills, `ALIVE n/m` and an explicit LEAVE MATCH button from `HudState.spectate` (G-2, GP-35) |
 | UI-11 | Victory screen | ✅ | `EndScreen.tsx` trophy + "LAST SQUAD STANDING" |
-| UI-12 | End-of-match stats | ✅ | **Phase 1**: second stat row — headshots / contracts / revives / accuracy (A-5) |
+| UI-12 | End-of-match stats | ✅ | **Phase 1**: second stat row — headshots / contracts / revives / accuracy; **Phase 2A**: `#X OF Y`, damage, survival time, XP breakdown, previous→new level bar with a real LEVEL UP callout and the finish-unlock milestone (A-5) |
 | UI-13 | Progression display (level ring, XP bar, stats grid) | ✅ | `Lobby.tsx` level panel + stat grid |
 | UI-14 | Match history | ✅ | last 8 from `/api/profile` + optimistic insert |
-| UI-15 | Inventory screen | ⛔ | GP-17 |
+| UI-15 | Inventory screen | ✅ ⚠️ | **Phase 2A**: `InventoryOverlay.tsx` (backpack) — weapons with rarity/mag/reserve/mods, loose mods with move/attach/drop, armour plates, bandages, medkits, grenades, ammo reserves; every action mutates live engine state. Not clicked (no browser) |
 | UI-16 | Error/boot screens (WebGL failure, API down) | ✅ ⚠️ | **Phase 1**: WebGL 2 probe + `GameInitError` + `ErrorBoundary` + `FatalScreen`; verified by type/lint/build only (no GPU in sandbox) (G-11) |
 | UI-17 | 404 / favicon / metadata polish | 🟡 | metadata ✅; no `public/`, no not-found page (U-10) |
 
@@ -283,7 +369,7 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 | ID | Item | Status | Evidence |
 |---|---|---|---|
 | B-1 | `GET /api/health` | ✅ | returns `{ok}`; 500 when DB absent (correct) |
-| B-2 | `GET/POST /api/profile` | ✅ | create/update/read + history; offline catch → 200 |
+| B-2 | `GET/POST /api/profile` | ✅ | create/update/read + history; offline catch → 200; **Phase 2A**: optional `loadouts` envelope (4 kits + `activeIndex`) validated server-side and round-tripped |
 | B-3 | `POST /api/matches` | ✅ | **Phase 1**: validates, dedupes on `clientMatchId`, stores all per-match stats, `deaths` only on `died`; verified against real PostgreSQL (A-4, A-5) |
 | B-4 | `GET /api/leaderboard` | ✅ | top 20 by level → XP → wins → kills → id; `offline: true` with no DB; verified 200 (A-1) |
 | B-5 | `POST /api/multiplayer` (create/join/sync/leave/ready/config/start/quickmatch) | ✅ | verified end-to-end via curl |
@@ -291,15 +377,16 @@ mode: "trios"              400  mode: must be one of solo, duo, squad
 | B-7 | `GET /api/multiplayer?action=list` | ✅ | route supports it (unused by UI) |
 | B-8 | `/api/rooms/[code]/sync` | ✅ | dead empty route deleted (A-2) |
 | B-9 | PostgreSQL schema (profiles, matches) | ✅ | `db/schema.ts`; lazy singleton pool behind `getDb()` |
-| B-10 | Schema completeness (headshots/contracts/revives/accuracy) | ✅ | **Phase 1**: additive columns on both tables + migration (A-5) |
-| B-11 | Migrations | ✅ | **Phase 1**: `drizzle/0000_tranquil_speed.sql` + `meta/` committed; `db:migrate` verified on an empty database, `db:push` on an existing one |
+| B-10 | Schema completeness (headshots/contracts/revives/accuracy/loadouts) | ✅ | **Phase 1**: additive columns on both tables + migration; **Phase 2A**: nullable `profiles.loadouts jsonb` (existing rows stay `NULL` → defaults) (A-5) |
+| B-11 | Migrations | ✅ | **Phase 1**: `0000_tranquil_speed.sql`; **Phase 2A**: `0001_clammy_excalibur.sql` (`ADD COLUMN "loadouts" jsonb`) — `db:push --force` on a populated database preserved every row, `db:migrate` on an empty one produced the identical 18/17-column schema |
 | B-12 | Settings persistence round-trip | ✅ ⚠️ | **Phase 1**: deterministic precedence + API round-trip proven by curl; the browser-side hydration path is code-traced only (A-7) |
 | B-13 | Offline progression | ✅ ⚠️ | **Phase 1**: shared `rollUpCareer` on both offline paths + idempotent `localStorage` queue with automatic replay; unit-verified, replay not exercised in a browser (A-8) |
 | B-14 | Authentication / session | ⛔ | none; client UUID identity (S-1) |
-| B-15 | Server-side stat validation | ✅ | **Phase 1**: `PayloadReader` — type/finite/integer/range checks, cross-field rules, `MAX_XP_GAIN` ceiling, bounded level loop; 10 malformed payloads → 400 (S-2, S-6) |
+| B-15 | Server-side stat validation | ✅ | **Phase 1**: `PayloadReader` — type/finite/integer/range checks, cross-field rules, `MAX_XP_GAIN` ceiling, bounded level loop; 10 malformed payloads → 400. **Phase 2A**: `parseLoadouts` reuses the same reader — 11 malformed loadout payloads → 400 with exact field paths, rejected payloads never touch the stored row (S-2, S-6) |
 | B-16 | Rate limiting | ⛔ | none (S-7) |
 | B-17 | Duplicate room stores | 🟠 | `lib/rooms.ts` (330) quarantined from TS/ESLint, still superseded by `lib/mpServer.ts` (A-3) |
 | B-18 | Room persistence across restarts | ⛔ | in-memory `globalThis` map (A-10) |
+| B-19 | Loadout storage + offline cache | ✅ ⚠️ | **Phase 2A**: `src/lib/loadouts.ts` — strict API parser, lenient sanitiser for stored/cached data, `localStorage` cache using the **same deterministic precedence as settings** (server wins unless the local copy is newer); API round-trip verified, the browser cache path is code-traced only |
 
 ---
 

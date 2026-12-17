@@ -29,6 +29,24 @@ export const RARITY_ORDER: Rarity[] = ["common", "uncommon", "rare", "epic", "le
 
 export type Caliber = "9mm" | "556" | "762" | "12g" | "338";
 
+/** Weapon finishes. Ids are stable: they are persisted in loadouts. */
+export type CamoId = "carbon" | "desert" | "woodland" | "arctic" | "crimson" | "gold";
+
+export interface CamoDef {
+  id: CamoId;
+  name: string;
+  /** Body / receiver colour. */
+  primary: string;
+  /** Secondary panels (grips, handguard). */
+  secondary: string;
+  /** Rail / trim highlight. */
+  accent: string;
+  metallic: number;
+  roughness: number;
+  /** Career level required before the camo may be equipped. */
+  unlockLevel: number;
+}
+
 export type WeaponClass = "pistol" | "smg" | "ar" | "dmr" | "sniper" | "shotgun" | "lmg";
 
 export type AttachSlot = "optic" | "muzzle" | "mag" | "under";
@@ -76,6 +94,8 @@ export interface WeaponInstance {
   rarity: Rarity;
   attachments: Attachments;
   magAmmo: number;
+  /** Cosmetic finish; `undefined` means the bare factory look. */
+  camo?: CamoId;
 }
 
 export type ItemKind =
@@ -167,6 +187,8 @@ export interface HudState {
   bleedout: number;
   beingRevived: boolean;
   spectating: string | null;
+  /** Detailed spectator target (null outside the spectate phase). */
+  spectate: SpectateInfo | null;
   contracts: ContractState[];
   teammates: { name: string; hp: number; alive: boolean; downed: boolean }[];
   hitmark: number; // timestamp of last hitmarker
@@ -195,6 +217,53 @@ export interface MatchEndStats {
   durationSec: number;
   xpBreakdown: { label: string; xp: number }[];
   totalXp: number;
+  /** Career level at deploy time, so the end screen can animate the crossing. */
+  levelBefore: number;
+  /** Xp that was banked towards the next level when the match started. */
+  xpBefore: number;
+}
+
+/**
+ * One line of the K.I.A. damage recap: who hurt the player and for how much.
+ * Only the last few hits are kept — it is a death summary, not a combat log.
+ */
+export interface DamageRecapEntry {
+  source: string;
+  amount: number;
+}
+
+/**
+ * Everything the death card needs, emitted once when the player is eliminated.
+ * `distance` is in metres and is 0 for environmental causes (zone, gravity,
+ * bleed-out) where there is no shooter position to measure from.
+ */
+export interface DeathInfo {
+  killer: string;
+  killerIsAi: boolean;
+  weapon: string;
+  weaponRarity: Rarity;
+  distance: number;
+  headshot: boolean;
+  recap: DamageRecapEntry[];
+  squadmatesAlive: number;
+  /** True when there is a squadmate left to spectate. */
+  canSpectate: boolean;
+}
+
+/** Live read-out for the spectator HUD bar. */
+export interface SpectateInfo {
+  name: string;
+  hp: number;
+  maxHp: number;
+  armor: number;
+  weaponName: string;
+  weaponRarity: Rarity;
+  kills: number;
+  downed: boolean;
+  /** 1-based position in the living-squadmate roster, and the roster size. */
+  index: number;
+  total: number;
+  teamsAlive: number;
 }
 
 /**
@@ -264,14 +333,56 @@ export type UIEvent =
   | { type: "announce"; title: string; sub?: string; tone?: "info" | "warn" | "good" }
   | { type: "killConfirm"; victim: string; headshot: boolean }
   | { type: "contract"; contracts: ContractState[] }
-  | { type: "inventory"; items: UiInventoryItem[] }
+  | { type: "inventory"; snapshot: InventorySnapshot }
+  | { type: "death"; info: DeathInfo }
   | { type: "shotHit"; headshot: boolean; killed: boolean };
 
-export interface UiInventoryItem {
-  id: string; // instance id
-  label: string;
-  sub: string;
-  color: string;
-  action: "equip" | "use" | "attach";
-  slotIndex?: number;
+/** One attached mod, as the backpack lists it. */
+export interface InventoryAttachmentView {
+  slot: AttachSlot;
+  id: string;
+  name: string;
+}
+
+/** One carried weapon, as the backpack lists it. */
+export interface InventoryWeaponView {
+  slotIndex: number;
+  defId: string;
+  name: string;
+  cls: WeaponClass;
+  rarity: Rarity;
+  camo: CamoId | null;
+  magAmmo: number;
+  magSize: number;
+  reserve: number;
+  caliber: Caliber;
+  caliberLabel: string;
+  attachments: InventoryAttachmentView[];
+  /** Attachment slots still free on this weapon. */
+  emptySlots: AttachSlot[];
+  active: boolean;
+}
+
+/** A loose mod in the backpack, waiting to be fitted to a weapon. */
+export interface LooseAttachmentView {
+  index: number;
+  id: string;
+  name: string;
+  slot: AttachSlot;
+  desc: string;
+}
+
+/**
+ * The payload of the `inventory` UI event: everything the backpack panel needs
+ * to render, without handing React live engine objects.
+ */
+export interface InventorySnapshot {
+  weapons: InventoryWeaponView[];
+  loose: LooseAttachmentView[];
+  carry: { plates: number; bandages: number; medkits: number; grenades: number };
+  limits: { plates: number; bandages: number; medkits: number; grenades: number; loose: number };
+  ammo: { caliber: Caliber; label: string; count: number }[];
+  /** Whether a heal/plate is currently valid (drives the button states). */
+  canHeal: boolean;
+  canPlate: boolean;
 }

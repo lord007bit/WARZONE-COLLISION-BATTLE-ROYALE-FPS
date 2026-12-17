@@ -1,7 +1,9 @@
 // ============================================================
 // Weapon arsenal, attachments, rarity scaling
 // ============================================================
-import { WeaponDef, AttachmentDef, Rarity, RARITY_ORDER } from "./types";
+import {
+  WeaponDef, AttachmentDef, Rarity, RARITY_ORDER, CamoDef, CamoId, AttachSlot, WeaponClass,
+} from "./types";
 
 export const WEAPONS: Record<string, WeaponDef> = {
   p9: {
@@ -267,3 +269,94 @@ export const AMMO_STACK: Record<string, number> = {
   "12g": 16,
   "338": 10,
 };
+
+/* ============================================================
+   CLASSES, ATTACHMENT COMPATIBILITY, CAMOS
+   ============================================================ */
+
+export const CLASS_ORDER: WeaponClass[] = ["ar", "smg", "shotgun", "dmr", "sniper", "lmg", "pistol"];
+
+export const CLASS_LABELS: Record<WeaponClass, string> = {
+  ar: "ASSAULT RIFLE",
+  smg: "SUBMACHINE GUN",
+  shotgun: "SHOTGUN",
+  dmr: "MARKSMAN RIFLE",
+  sniper: "SNIPER RIFLE",
+  lmg: "LIGHT MACHINE GUN",
+  pistol: "SIDEARM",
+};
+
+/** Every weapon id, in arsenal order. Used by the loadout validator. */
+export const WEAPON_IDS: string[] = Object.keys(WEAPONS);
+
+/**
+ * Which weapon classes an attachment can actually be mounted on.
+ *
+ * The rules are explicit rather than derived from arithmetic so the armory, the
+ * API validator and the engine share one table and can never disagree: a 4x
+ * optic on a sidearm or a compensator on a muzzle-braked sniper is not a
+ * "balance" question, it is a mounting question.
+ */
+export const ATTACHMENT_CLASSES: Record<string, WeaponClass[]> = {
+  reflex: ["pistol", "smg", "ar", "dmr", "sniper", "shotgun", "lmg"],
+  holo2x: ["smg", "ar", "dmr", "sniper", "lmg"],
+  scope4x: ["ar", "dmr", "sniper", "lmg"],
+  suppressor: ["pistol", "smg", "ar", "dmr", "sniper", "lmg"],
+  compensator: ["pistol", "smg", "ar", "lmg"],
+  extmag: ["pistol", "smg", "ar", "dmr", "lmg"],
+  grip: ["smg", "ar", "dmr", "sniper", "lmg"],
+  laser: ["pistol", "smg", "ar", "dmr", "sniper", "shotgun", "lmg"],
+};
+
+export const ATTACH_SLOTS: { slot: AttachSlot; label: string }[] = [
+  { slot: "optic", label: "OPTIC" },
+  { slot: "muzzle", label: "MUZZLE" },
+  { slot: "mag", label: "MAGAZINE" },
+  { slot: "under", label: "UNDERBARREL" },
+];
+
+/** Attachment id → its mounting slot, or `null` if the id is unknown. */
+export function attachmentSlot(id: string): AttachSlot | null {
+  return ATTACHMENTS[id]?.slot ?? null;
+}
+
+/** True when `attachmentId` can be mounted on a weapon of class `cls`. */
+export function attachmentFits(cls: WeaponClass, attachmentId: string): boolean {
+  return ATTACHMENT_CLASSES[attachmentId]?.includes(cls) ?? false;
+}
+
+/** Attachments that fit a given weapon class, in slot order. */
+export function compatibleAttachments(cls: WeaponClass): AttachmentDef[] {
+  return ATTACH_SLOTS.flatMap(({ slot }) =>
+    Object.values(ATTACHMENTS).filter((a) => a.slot === slot && attachmentFits(cls, a.id)),
+  );
+}
+
+/* ------------------------------- camos -------------------------------- */
+
+/**
+ * Weapon finishes. The colours feed both the first-person view model and the
+ * armory preview, so a camo looks identical wherever it is seen.
+ * `unlockLevel` ties progression to cosmetics without gating gameplay.
+ */
+export const CAMOS: CamoDef[] = [
+  { id: "carbon", name: "GUNMETAL", primary: "#2c3138", secondary: "#1a1d22", accent: "#4b5563", metallic: 0.72, roughness: 0.36, unlockLevel: 1 },
+  { id: "desert", name: "FDE COYOTE", primary: "#9c8259", secondary: "#5e4e36", accent: "#c7ab7c", metallic: 0.28, roughness: 0.62, unlockLevel: 1 },
+  { id: "woodland", name: "BLACKPINE", primary: "#3f5238", secondary: "#263022", accent: "#6d654a", metallic: 0.24, roughness: 0.68, unlockLevel: 1 },
+  { id: "arctic", name: "ALPINE DIGI", primary: "#b7c2cc", secondary: "#596775", accent: "#2d3742", metallic: 0.38, roughness: 0.5, unlockLevel: 2 },
+  { id: "crimson", name: "REDLINE", primary: "#5c1f24", secondary: "#1c1e24", accent: "#dc2626", metallic: 0.55, roughness: 0.4, unlockLevel: 4 },
+  { id: "gold", name: "OBSIDIAN GOLD", primary: "#1b1d22", secondary: "#c9972c", accent: "#f5c84c", metallic: 0.88, roughness: 0.22, unlockLevel: 6 },
+];
+
+export const CAMO_IDS: CamoId[] = CAMOS.map((c) => c.id);
+
+export const DEFAULT_CAMO: CamoId = "carbon";
+
+export function camoDef(id: CamoId | string | undefined): CamoDef {
+  return CAMOS.find((c) => c.id === id) ?? CAMOS[0];
+}
+
+/** Camos unlocked at (or before) a level. */
+export function camosUnlockedAt(level: number): CamoDef[] {
+  return CAMOS.filter((c) => c.unlockLevel <= level);
+}

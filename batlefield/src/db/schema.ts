@@ -21,6 +21,9 @@ import {
  *  - Accuracy is stored per match in whole percent; summing percentages across
  *    matches is meaningless, so the career table deliberately has no `accuracy`
  *    column (a career hit rate is derived from kills/damage in Phase 2 UI).
+ *  - `profiles.loadouts` (Phase 2A) is a second nullable `jsonb` blob holding
+ *    `{ loadouts: [...], activeIndex }`. It is additive and optional: a row
+ *    without it simply uses the defaults in `src/lib/loadouts.ts`.
  */
 export const profiles = pgTable("profiles", {
   id: text("id").primaryKey(),
@@ -38,6 +41,8 @@ export const profiles = pgTable("profiles", {
   revives: integer("revives").notNull().default(0),
   bestPlacement: integer("best_placement"),
   settings: jsonb("settings").$type<Record<string, unknown>>(),
+  /** Chosen kits + active slot; validated by `parseLoadouts` before it is written. */
+  loadouts: jsonb("loadouts").$type<Record<string, unknown>>(),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
