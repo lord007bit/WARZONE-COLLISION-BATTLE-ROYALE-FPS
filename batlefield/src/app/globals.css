@@ -393,3 +393,13 @@ input[type="range"]::-moz-range-thumb {
 .text-stroke {
   -webkit-text-stroke: 1px rgba(0, 0, 0, 0.6);
 }
+
+/* Accessibility subtitle strip (task 3.5): a short, quiet slide-in per line. */
+.subtitle-in {
+  animation: subtitle-in 0.18s ease-out;
+  backdrop-filter: blur(4px);
+}
+@keyframes subtitle-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}

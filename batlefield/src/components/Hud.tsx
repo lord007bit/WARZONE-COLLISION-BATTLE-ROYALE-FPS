@@ -5,10 +5,21 @@ import {
   Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot, ShieldHalf, LogOut,
   ChevronLeft, ChevronRight, Backpack, Wifi,
 } from "lucide-react";
-import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS } from "@/game/types";
+import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS, CalloutLine } from "@/game/types";
 import { Game } from "@/game/game";
 import { fmtTime } from "@/game/utils";
 import { formatContractTime } from "@/game/contracts";
+import type { HudPalette } from "@/lib/accessibility";
+import { bindingHint, type Keybinds } from "@/lib/keybinds";
+
+/** Player-facing presentation options that are not engine state (task 3.5). */
+export interface HudAccessibility {
+  palette: HudPalette;
+  /** Show the engine's callouts as a text strip. */
+  subtitles: boolean;
+  /** Live key map, so every on-screen hint matches the player's bindings. */
+  binds: Keybinds;
+}
 
 interface Props {
   hud: HudState;
@@ -21,6 +32,7 @@ interface Props {
   gameRef: React.RefObject<Game | null>;
   mode: SquadMode;
   callsign?: string;
+  accessibility: HudAccessibility;
 }
 
 const CARDINALS: { deg: number; label: string }[] = [
@@ -125,6 +137,22 @@ function SpectatorBar(props: {
   );
 }
 
+/** Colour for a subtitle line: warnings read as danger, the rest as info. */
+function calloutTone(kind: CalloutLine["kind"]): string {
+  switch (kind) {
+    case "zone-closing":
+    case "down":
+    case "explosion":
+      return "text-[var(--danger)] font-bold";
+    case "supply":
+      return "text-[var(--good)] font-bold";
+    case "thunder":
+      return "text-[var(--info)]";
+    default:
+      return "text-[var(--hazard)] font-bold";
+  }
+}
+
 function wrapDeg(d: number) {
   let x = d % 360;
   if (x > 180) x -= 360;
@@ -133,7 +161,19 @@ function wrapDeg(d: number) {
 }
 
 export default function Hud(props: Props) {
-  const { hud, killfeed, announce, flashes, hitmark, killConfirm, contracts, gameRef, callsign } = props;
+  const { hud, killfeed, announce, flashes, hitmark, killConfirm, contracts, gameRef, callsign, accessibility } = props;
+  const { palette, subtitles, binds } = accessibility;
+  /**
+   * The whole HUD is themed through four CSS custom properties, so a
+   * colour-blind preset repaints panels, bars, contract rows and warnings by
+   * overriding them here instead of touching every className.
+   */
+  const paletteVars = {
+    "--danger": palette.danger,
+    "--good": palette.good,
+    "--hazard": palette.hazard,
+    "--info": palette.info,
+  } as React.CSSProperties;
   const mapRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -152,7 +192,7 @@ export default function Hud(props: Props) {
   const lowHp = hud.hp <= 30 && !hud.downed;
 
   return (
-    <div className="absolute inset-0 z-20 pointer-events-none">
+    <div className="absolute inset-0 z-20 pointer-events-none" style={paletteVars}>
       {lowHp && <div className="lowhp" />}
       {hud.downed && <div className="downed-overlay" />}
       {hud.adsZoom >= 3.5 && (
@@ -258,7 +298,7 @@ export default function Hud(props: Props) {
           <div key={k.id} className="killfeed-in panel px-2.5 py-1 text-[11px] flex items-center gap-1.5 max-w-full">
             <span className={k.killer === callsign ? "text-[var(--hazard)] font-bold" : "text-white/85"}>{k.killer}</span>
             <span className="text-white/35 text-[10px]">[{k.weapon}{k.headshot ? " • HEADSHOT" : ""}]</span>
-            <span className="text-red-400">{k.victim}</span>
+            <span style={{ color: palette.victim }}>{k.victim}</span>
             {k.human ? (
               <span className="text-[8px] tracking-widest px-1 bg-[var(--hazard)] text-black font-bold shrink-0">HUMAN</span>
             ) : (
@@ -286,14 +326,29 @@ export default function Hud(props: Props) {
         )}
       </div>
 
+      {/* ============ SUBTITLES: audio callouts as text (task 3.5) ============ */}
+      {subtitles && hud.callouts.length > 0 && (
+        <div className="absolute left-1/2 bottom-[30%] -translate-x-1/2 flex flex-col items-center gap-1">
+          {hud.callouts.map((c: CalloutLine) => (
+            <div
+              key={c.id}
+              className="panel px-2.5 py-1 text-[11px] tracking-wider flex items-center gap-2 subtitle-in"
+            >
+              <span className={calloutTone(c.kind)}>[{c.text}]</span>
+              {c.detail && <span className="text-white/60 text-[10px]">{c.detail}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* ============ CENTER: crosshair + hitmarker + damage arcs ============ */}
       {!hud.downed && hud.adsZoom < 3.5 && hud.phase === "combat" && (
         <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
-          <div className="crosshair-dot w-[3px] h-[3px] bg-white rounded-full absolute -translate-x-1/2 -translate-y-1/2 left-0 top-0" />
-          <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[-14px]" />
-          <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[7px]" />
-          <div className="crosshair-line absolute h-[2px] w-[7px] top-[-1px] left-[-14px]" />
-          <div className="crosshair-line absolute h-[2px] w-[7px] top-[-1px] left-[7px]" />
+          <div className="crosshair-dot w-[3px] h-[3px] rounded-full absolute -translate-x-1/2 -translate-y-1/2 left-0 top-0" style={{ background: palette.crosshair }} />
+          <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[-14px]" style={{ background: palette.crosshair }} />
+          <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[7px]" style={{ background: palette.crosshair }} />
+          <div className="crosshair-line absolute h-[2px] w-[7px] top-[-1px] left-[-14px]" style={{ background: palette.crosshair }} />
+          <div className="crosshair-line absolute h-[2px] w-[7px] top-[-1px] left-[7px]" style={{ background: palette.crosshair }} />
         </div>
       )}
       {hitmark && (
@@ -301,7 +356,7 @@ export default function Hud(props: Props) {
           <svg width="34" height="34" viewBox="0 0 34 34">
             {[[8, 8, 2, 2], [26, 8, 32, 2], [8, 26, 2, 32], [26, 26, 32, 32]].map(([x1, y1, x2, y2], i) => (
               <line key={i} x1={x1} y1={y1} x2={x2} y2={y2}
-                stroke={hitmark.kill ? "#ff453a" : hitmark.headshot ? "#ffd23f" : "#fff"}
+                stroke={hitmark.kill ? palette.kill : hitmark.headshot ? palette.headshot : palette.hit}
                 strokeWidth={hitmark.kill ? 3 : 2} transform="translate(-8.5,-8.5) scale(1.5)" />
             ))}
           </svg>
@@ -315,7 +370,7 @@ export default function Hud(props: Props) {
         >
           <div
             className="w-[120px] h-[120px] rounded-full border-[6px] border-transparent"
-            style={{ borderTopColor: "rgba(255,60,40,0.85)", transform: "translateY(-46px)" }}
+            style={{ borderTopColor: palette.arc, transform: "translateY(-46px)" }}
           />
         </div>
       ))}
@@ -332,7 +387,9 @@ export default function Hud(props: Props) {
       <div className="absolute left-1/2 bottom-[24%] -translate-x-1/2 text-center w-[440px]">
         {hud.canJump && (
           <div className="announce-in">
-            <div className="font-display text-3xl tracking-[0.25em] text-[var(--hazard)] pulse-warn">SPACE — JUMP</div>
+            <div className="font-display text-3xl tracking-[0.25em] text-[var(--hazard)] pulse-warn">
+              {bindingHint(binds, "jump")} — JUMP
+            </div>
             <div className="text-white/60 text-xs tracking-widest mt-1">CHOOSE YOUR DROP ZONE</div>
           </div>
         )}
@@ -341,7 +398,9 @@ export default function Hud(props: Props) {
         )}
         {hud.parachute && (
           <div className="text-white/70 text-xs tracking-widest">
-            {hud.altitude > 120 ? "FREEFALL — SPACE TO DEPLOY CANOPY" : `CANOPY DEPLOYED — ALT ${hud.altitude}m`}
+            {hud.altitude > 120
+              ? `FREEFALL — ${bindingHint(binds, "jump")} TO DEPLOY CANOPY`
+              : `CANOPY DEPLOYED — ALT ${hud.altitude}m`}
           </div>
         )}
         {hud.interacting && (
@@ -420,10 +479,10 @@ export default function Hud(props: Props) {
       {/* ============ BOTTOM CENTER: quickbar ============ */}
       <div className="absolute left-1/2 bottom-4 -translate-x-1/2 flex items-end gap-1.5">
         {[
-          { key: "4", label: "PLATE", n: hud.plates, icon: Shield, color: "text-[#6fa8ff]" },
-          { key: "5", label: "BANDAGE", n: hud.bandages, icon: Plus, color: "text-[var(--good)]" },
-          { key: "6", label: "MEDKIT", n: hud.medkits, icon: Plus, color: "text-[var(--good)]" },
-          { key: "G", label: "FRAG", n: hud.grenades, icon: Zap, color: "text-[var(--hazard)]" },
+          { key: bindingHint(binds, "armorPlate"), label: "PLATE", n: hud.plates, icon: Shield, color: "text-[#6fa8ff]" },
+          { key: bindingHint(binds, "heal"), label: "BANDAGE", n: hud.bandages, icon: Plus, color: "text-[var(--good)]" },
+          { key: bindingHint(binds, "medkit"), label: "MEDKIT", n: hud.medkits, icon: Plus, color: "text-[var(--good)]" },
+          { key: bindingHint(binds, "grenade"), label: "FRAG", n: hud.grenades, icon: Zap, color: "text-[var(--hazard)]" },
         ].map((q) => (
           <div key={q.key} className={`panel px-2.5 py-1.5 text-center min-w-[52px] ${q.n === 0 ? "opacity-40" : ""}`}>
             <q.icon size={13} className={`mx-auto ${q.color}`} />
@@ -433,11 +492,11 @@ export default function Hud(props: Props) {
         ))}
         <div className="panel px-2.5 py-1.5 text-center opacity-60">
           <MapIcon size={13} className="mx-auto text-white/60" />
-          <div className="text-[8px] tracking-widest text-white/40 mt-1">[M] MAP</div>
+          <div className="text-[8px] tracking-widest text-white/40 mt-1">[{bindingHint(binds, "map")}] MAP</div>
         </div>
         <div className="panel px-2.5 py-1.5 text-center opacity-60">
           <Backpack size={13} className="mx-auto text-white/60" />
-          <div className="text-[8px] tracking-widest text-white/40 mt-1">[I] PACK</div>
+          <div className="text-[8px] tracking-widest text-white/40 mt-1">[{bindingHint(binds, "inventory")}] PACK</div>
         </div>
       </div>
 

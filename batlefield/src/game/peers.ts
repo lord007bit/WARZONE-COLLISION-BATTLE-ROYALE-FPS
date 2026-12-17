@@ -44,12 +44,13 @@ interface PeerVisual {
   body: THREE.Mesh;
   head: THREE.Mesh;
   weapon: THREE.Mesh;
-  plate: THREE.Sprite;
-  plateTexture: THREE.CanvasTexture;
+  /** Nameplate sprite; `null` in a head-less environment (no canvas). */
+  plate: THREE.Sprite | null;
+  plateTexture: THREE.CanvasTexture | null;
   bodyMaterial: THREE.MeshStandardMaterial;
   headMaterial: THREE.MeshStandardMaterial;
   weaponMaterial: THREE.MeshStandardMaterial;
-  plateMaterial: THREE.SpriteMaterial;
+  plateMaterial: THREE.SpriteMaterial | null;
   callsign: string;
   team: number;
   /** Interpolation target (the latest network sample). */
@@ -65,17 +66,40 @@ const HOSTILE_COLOR = 0xff6a58;
 /** Torso height above the feet; peers stand on the terrain like bots do. */
 const TORSO_Y = 1.0;
 
+/**
+ * Canvas factory for the `[HUMAN]` nameplates.
+ *
+ * Returns `null` when the environment has no DOM (the soak test and the
+ * benchmark run in Node), in which case peers are rendered without a nameplate
+ * instead of crashing. The shipping default creates a real canvas.
+ */
+export type NameplateCanvasFactory = (width: number, height: number) => HTMLCanvasElement | null;
+
+function domCanvas(width: number, height: number): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
 export class PeerRenderer {
   private scene: THREE.Scene;
+  private readonly createCanvas: NameplateCanvasFactory;
   private visuals = new Map<string, PeerVisual>();
   private torsoGeo = new THREE.BoxGeometry(0.54, 1.12, 0.34);
   private headGeo = new THREE.SphereGeometry(0.19, 10, 8);
   private weaponGeo = new THREE.BoxGeometry(0.09, 0.11, 0.72);
   private legGeo = new THREE.BoxGeometry(0.46, 0.62, 0.3);
   private disposed = false;
+  /** Reused sample so `update` never allocates per peer (task 3.3). */
+  private readonly sampleScratch: Vec3Wire = { x: 0, y: 0, z: 0 };
+  /** Cached collider list, refreshed whenever a peer moves or leaves. */
+  private colliderCache: PeerCollider[] = [];
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, createCanvas: NameplateCanvasFactory = domCanvas) {
     this.scene = scene;
+    this.createCanvas = createCanvas;
   }
 
   get count(): number {
@@ -110,9 +134,11 @@ export class PeerRenderer {
     for (const [id, visual] of this.visuals) {
       if (!seen.has(id)) this.removeVisual(id, visual);
     }
+    this.refreshColliders();
   }
 
   private paintNameplate(visual: PeerVisual, callsign: string, friendly: boolean) {
+    if (!visual.plateTexture) return;
     const canvas = visual.plateTexture.image as HTMLCanvasElement;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -148,22 +174,25 @@ export class PeerRenderer {
     group.add(body, legs, head, weapon);
 
     // Nameplate: a canvas sprite, always camera facing, `[HUMAN]` prefixed.
-    const canvas = document.createElement("canvas");
-    canvas.width = 256;
-    canvas.height = 56;
-    const plateTexture = new THREE.CanvasTexture(canvas);
-    plateTexture.minFilter = THREE.LinearFilter;
-    plateTexture.generateMipmaps = false;
-    const plateMaterial = new THREE.SpriteMaterial({
-      map: plateTexture,
-      transparent: true,
-      depthWrite: false,
-      depthTest: false,
-    });
-    const plate = new THREE.Sprite(plateMaterial);
-    plate.scale.set(2.2, 0.48, 1);
-    plate.position.y = 2.25;
-    group.add(plate);
+    const canvas = this.createCanvas(256, 56);
+    let plateTexture: THREE.CanvasTexture | null = null;
+    let plateMaterial: THREE.SpriteMaterial | null = null;
+    let plate: THREE.Sprite | null = null;
+    if (canvas) {
+      plateTexture = new THREE.CanvasTexture(canvas);
+      plateTexture.minFilter = THREE.LinearFilter;
+      plateTexture.generateMipmaps = false;
+      plateMaterial = new THREE.SpriteMaterial({
+        map: plateTexture,
+        transparent: true,
+        depthWrite: false,
+        depthTest: false,
+      });
+      plate = new THREE.Sprite(plateMaterial);
+      plate.scale.set(2.2, 0.48, 1);
+      plate.position.y = 2.25;
+      group.add(plate);
+    }
 
     group.position.set(peer.x, peer.y, peer.z);
     group.rotation.y = peer.yaw;
@@ -198,8 +227,8 @@ export class PeerRenderer {
     visual.bodyMaterial.dispose();
     visual.headMaterial.dispose();
     visual.weaponMaterial.dispose();
-    visual.plateMaterial.dispose();
-    visual.plateTexture.dispose();
+    visual.plateMaterial?.dispose();
+    visual.plateTexture?.dispose();
     visual.group.clear();
     this.visuals.delete(id);
   }
@@ -214,43 +243,69 @@ export class PeerRenderer {
   update(dt: number) {
     if (this.disposed) return;
     const alpha = peerAlpha(dt, 10);
+    const sample = this.sampleScratch;
     for (const visual of this.visuals.values()) {
-      const current: Vec3Wire = {
-        x: visual.group.position.x,
-        y: visual.group.position.y,
-        z: visual.group.position.z,
-      };
-      const next = peerTeleported(current, visual.target)
-        ? visual.target
-        : interpolatePosition(current, visual.target, alpha);
-      visual.group.position.set(next.x, next.y, next.z);
-      visual.group.rotation.y = peerTeleported(current, visual.target)
-        ? visual.targetYaw
-        : lerpYaw(visual.group.rotation.y, visual.targetYaw, alpha);
+      sample.x = visual.group.position.x;
+      sample.y = visual.group.position.y;
+      sample.z = visual.group.position.z;
+      // One teleport test per peer per frame (it used to run twice).
+      const snapped = peerTeleported(sample, visual.target);
+      if (snapped) {
+        visual.group.position.set(visual.target.x, visual.target.y, visual.target.z);
+        visual.group.rotation.y = visual.targetYaw;
+      } else {
+        const next = interpolatePosition(sample, visual.target, alpha);
+        visual.group.position.set(next.x, next.y, next.z);
+        visual.group.rotation.y = lerpYaw(visual.group.rotation.y, visual.targetYaw, alpha);
+      }
       // A downed peer tips over; the pivot is the feet, so this reads correctly.
       const tiltTarget = visual.downed ? -1.25 : 0;
       visual.group.rotation.x = visual.group.rotation.x + (tiltTarget - visual.group.rotation.x) * Math.min(1, dt * 6);
       visual.weapon.rotation.x = Math.max(-0.9, Math.min(0.9, visual.targetPitch));
       visual.group.visible = visual.alive;
     }
+    this.refreshColliders();
   }
 
-  /** Colliders for the local hit test (feet position, like the bots). */
+  /**
+   * Colliders for the local hit test (feet position, like the bots).
+   *
+   * Cached: the array is rebuilt once per frame in `update` (and on peer
+   * changes) instead of on every bullet the player fires.
+   */
   colliders(): PeerCollider[] {
-    const out: PeerCollider[] = [];
+    return this.colliderCache;
+  }
+
+  private refreshColliders(): void {
+    const out = this.colliderCache;
+    let write = 0;
     for (const visual of this.visuals.values()) {
       if (!visual.alive) continue;
-      out.push({
-        id: visual.id,
-        x: visual.group.position.x,
-        y: visual.group.position.y,
-        z: visual.group.position.z,
-        callsign: visual.callsign,
-        alive: visual.alive,
-        downed: visual.downed,
-      });
+      // Reuse the previous object when the peer is still alive, so a steady
+      // peer list produces no garbage at all.
+      const existing = out[write];
+      if (existing && existing.id === visual.id) {
+        existing.x = visual.group.position.x;
+        existing.y = visual.group.position.y;
+        existing.z = visual.group.position.z;
+        existing.callsign = visual.callsign;
+        existing.alive = visual.alive;
+        existing.downed = visual.downed;
+      } else {
+        out[write] = {
+          id: visual.id,
+          x: visual.group.position.x,
+          y: visual.group.position.y,
+          z: visual.group.position.z,
+          callsign: visual.callsign,
+          alive: visual.alive,
+          downed: visual.downed,
+        };
+      }
+      write += 1;
     }
-    return out;
+    out.length = write;
   }
 
   /** World position of a peer, used for remote muzzle flashes and audio. */
@@ -264,6 +319,7 @@ export class PeerRenderer {
     this.disposed = true;
     for (const [id, visual] of this.visuals) this.removeVisual(id, visual);
     this.visuals.clear();
+    this.colliderCache = [];
     this.torsoGeo.dispose();
     this.headGeo.dispose();
     this.weaponGeo.dispose();

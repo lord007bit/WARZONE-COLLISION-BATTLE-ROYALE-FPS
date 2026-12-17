@@ -2,11 +2,27 @@
 // PLAYER — FPS controller, inventory, health, weapon handling
 // ============================================================
 import * as THREE from "three";
-import { World, terrainHeight, surfaceAt, WATER_Y } from "./world";
+import { terrainHeight, surfaceAt, WATER_Y } from "./world";
 import { WeaponInstance, Caliber, LootSpec, Rarity } from "./types";
 import { WEAPONS, magSizeWith, opticZoom, CALIBER_NAMES } from "./weaponsData";
 import { CARRY_LIMITS, stowAttachment } from "./inventory";
-import { clamp, lerp, damp } from "./utils";
+import { clamp, lerp, damp, type AABB } from "./utils";
+import { DEFAULT_KEYBINDS, held, pressed, type Keybinds } from "@/lib/keybinds";
+import type { AdsMode } from "@/lib/accessibility";
+import type { FootstepSurface } from "./audio";
+
+/**
+ * The slice of the world the controller needs.
+ *
+ * Structural on purpose: `World` satisfies it, and so does the head-less stub
+ * the soak test and the benchmark use, which is what makes the controller
+ * testable without WebGL.
+ */
+export interface PlayerWorld {
+  colliders: AABB[];
+  collidersNear(x: number, z: number, r: number, out: number[]): number[];
+  groundHeight(x: number, z: number, footY: number, step?: number): number;
+}
 
 export interface InputState {
   keys: Set<string>;
@@ -23,7 +39,7 @@ export interface PlayerHooks {
   throwGrenade: (origin: THREE.Vector3, dir: THREE.Vector3) => void;
   reloadSound: (stage: 0 | 1 | 2) => void;
   equipSound: () => void;
-  footstep: (surface: "grass" | "hard" | "water", vol: number) => void;
+  footstep: (surface: FootstepSurface, vol: number) => void;
   healSound: (kind: string) => void;
   landDamage: (dmg: number) => void;
   interactPressed: () => void;
@@ -114,6 +130,21 @@ export class Player {
   fallPeak = 0;
   stepAcc = 0;
   adsAmt = 0;
+  /** Key map for this match (rebindable in settings, task 3.5). */
+  binds: Keybinds = DEFAULT_KEYBINDS;
+  /** Hold or toggle aim-down-sights. */
+  adsMode: AdsMode = "hold";
+  /** Latched ADS state, only used when `adsMode === "toggle"`. */
+  private adsToggle = false;
+  /** `single` forces one shot per click even on an automatic weapon. */
+  fireMode: "auto" | "single" = "auto";
+  /** Reused scratch so firing never allocates (task 3.3). */
+  private readonly shotDir = new THREE.Vector3();
+  private readonly shotEuler = new THREE.Euler(0, 0, 0, "YXZ");
+  /** Reused collider list for the per-frame movement resolve. */
+  private readonly nearColliders: number[] = [];
+  /** True while sprinting (the view model reads it for the weapon bob). */
+  isSprinting = false;
   fovMult = 1;
   spreadBloom = 0; // grows with sustained fire
   private wasGrounded = true;
@@ -176,6 +207,9 @@ export class Player {
     this.vel.set(0, 0, 0);
     this.chute = "off";
     this.bleedout = 0;
+    this.adsToggle = false;
+    this.adsAmt = 0;
+    this.fireMode = "auto";
   }
 
   // ---------------- inventory ----------------
@@ -261,9 +295,12 @@ export class Player {
   }
 
   // ---------------- update ----------------
-  update(dt: number, input: InputState, world: World, hooks: PlayerHooks, locked: boolean) {
+  update(dt: number, input: InputState, world: PlayerWorld, hooks: PlayerHooks, locked: boolean) {
     if (this.dead) return;
     const def = this.weaponDef;
+    // Cleared every frame; the movement block below is the only place that
+    // sets it, so it can never be stale after landing, dying or mounting up.
+    this.isSprinting = false;
 
     // ---- look ----
     if (locked) {
@@ -276,14 +313,19 @@ export class Player {
     this.recoilP = damp(this.recoilP, 0, 7, dt);
     this.recoilY = damp(this.recoilY, 0, 7, dt);
 
-    // ---- ADS ----
-    const wantAds = input.rmb && !!def && !this.downed && this.chute === "off" && !this.inVehicle && this.reloading <= 0;
+    // ---- ADS (hold or toggle, per settings) ----
+    if (locked && this.adsMode === "toggle" && input.justPressed.has("__rmb")) {
+      this.adsToggle = !this.adsToggle;
+      hooks.equipSound();
+    }
+    const adsHeld = this.adsMode === "toggle" ? this.adsToggle : input.rmb;
+    const wantAds = adsHeld && !!def && !this.downed && this.chute === "off" && !this.inVehicle && this.reloading <= 0;
     this.adsAmt = damp(this.adsAmt, wantAds ? 1 : 0, 12, dt);
 
     // ---- weapon switching ----
     if (locked && !this.inVehicle && this.chute === "off") {
-      for (const [key, idx] of [["Digit1", 0], ["Digit2", 1], ["Digit3", 2]] as const) {
-        if (input.justPressed.has(key) && this.weapons[idx] && idx !== this.slot) {
+      for (const [action, idx] of [["slot1", 0], ["slot2", 1], ["slot3", 2]] as const) {
+        if (pressed(input.justPressed, this.binds, action) && this.weapons[idx] && idx !== this.slot) {
           this.pendingSlot = idx;
           this.switchTimer = 0.32;
           this.reloading = 0;
@@ -322,7 +364,7 @@ export class Player {
       }
     }
     if (
-      locked && input.justPressed.has("KeyR") && this.weapon && this.reloading <= 0 &&
+      locked && pressed(input.justPressed, this.binds, "reload") && this.weapon && this.reloading <= 0 &&
       !this.inVehicle && this.chute === "off"
     ) {
       const d = WEAPONS[this.weapon.defId];
@@ -340,8 +382,15 @@ export class Player {
     const canFire =
       locked && !this.downed && this.chute === "off" && !this.inVehicle &&
       this.reloading <= 0 && this.switchTimer <= 0 && !!this.weapon && this.healKind === "";
+    // ---- fire mode ----
+    // Additive convenience: automatic weapons can be toggled to one shot per
+    // click. The default (`auto`) is exactly the previous behaviour.
+    if (locked && def?.auto && pressed(input.justPressed, this.binds, "fireMode")) {
+      this.fireMode = this.fireMode === "auto" ? "single" : "auto";
+      hooks.equipSound();
+    }
     if (canFire && def) {
-      const isAuto = def.auto;
+      const isAuto = def.auto && this.fireMode === "auto";
       const wantsFire = isAuto ? input.lmb : input.justPressed.has("__lmb");
       if (wantsFire && this.fireCooldown <= 0) {
         if (this.weapon!.magAmmo <= 0) {
@@ -367,8 +416,9 @@ export class Player {
           const origin = this.eyePos;
           const spreadDeg = lerp(def.spreadHip * (under === "laser" ? 0.6 : 1), def.spreadAds, this.adsAmt)
             * (1 + this.spreadBloom * 1.6);
-          const dir = new THREE.Vector3(0, 0, -1)
-            .applyEuler(new THREE.Euler(this.pitch + this.recoilP, this.yaw + this.recoilY, 0, "YXZ"));
+          const dir = this.shotDir
+            .set(0, 0, -1)
+            .applyEuler(this.shotEuler.set(this.pitch + this.recoilP, this.yaw + this.recoilY, 0, "YXZ"));
           const spreadRad = (spreadDeg * Math.PI) / 180;
           dir.x += (Math.random() - 0.5) * spreadRad * 2;
           dir.y += (Math.random() - 0.5) * spreadRad * 2;
@@ -380,17 +430,17 @@ export class Player {
     }
 
     // ---- grenade ----
-    if (locked && input.justPressed.has("KeyG") && this.grenades > 0 && !this.inVehicle && this.chute === "off" && !this.downed) {
+    if (locked && pressed(input.justPressed, this.binds, "grenade") && this.grenades > 0 && !this.inVehicle && this.chute === "off" && !this.downed) {
       this.grenades--;
-      const dir = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.pitch, this.yaw, 0, "YXZ"));
+      const dir = this.shotDir.set(0, 0, -1).applyEuler(this.shotEuler.set(this.pitch, this.yaw, 0, "YXZ"));
       hooks.throwGrenade(this.eyePos, dir);
     }
 
     // ---- heals ----
     if (locked && !this.inVehicle && this.chute === "off") {
-      if (input.justPressed.has("Digit4")) this.startHeal("plate") && hooks.healSound("plate");
-      if (input.justPressed.has("Digit5")) this.startHeal("bandage") && hooks.healSound("bandage");
-      if (input.justPressed.has("Digit6")) this.startHeal("medkit") && hooks.healSound("medkit");
+      if (pressed(input.justPressed, this.binds, "armorPlate")) this.startHeal("plate") && hooks.healSound("plate");
+      if (pressed(input.justPressed, this.binds, "heal")) this.startHeal("bandage") && hooks.healSound("bandage");
+      if (pressed(input.justPressed, this.binds, "medkit")) this.startHeal("medkit") && hooks.healSound("medkit");
     }
     if (this.healKind) {
       this.healTimer -= dt;
@@ -409,16 +459,17 @@ export class Player {
     }
 
     // ---- interact ----
-    if (locked && input.justPressed.has("KeyE")) hooks.interactPressed();
-    if (locked && input.justPressed.has("KeyF")) hooks.toggleFire(); // vehicle enter handled by game via F too? separate
+    if (locked && pressed(input.justPressed, this.binds, "interact")) hooks.interactPressed();
+    if (locked && pressed(input.justPressed, this.binds, "use")) hooks.toggleFire();
 
     // ================= MOVEMENT =================
     if (this.chute !== "off" || this.inVehicle) return; // game drives those
 
-    const fwd = (input.keys.has("KeyW") ? 1 : 0) - (input.keys.has("KeyS") ? 1 : 0);
-    const strafe = (input.keys.has("KeyD") ? 1 : 0) - (input.keys.has("KeyA") ? 1 : 0);
-    const sprinting = input.keys.has("ShiftLeft") && fwd > 0 && this.adsAmt < 0.4 && !this.crouched;
-    this.crouched = input.keys.has("KeyC") || input.keys.has("ControlLeft") || this.downed;
+    const fwd = (held(input.keys, this.binds, "forward") ? 1 : 0) - (held(input.keys, this.binds, "back") ? 1 : 0);
+    const strafe = (held(input.keys, this.binds, "right") ? 1 : 0) - (held(input.keys, this.binds, "left") ? 1 : 0);
+    const sprinting = held(input.keys, this.binds, "sprint") && fwd > 0 && this.adsAmt < 0.4 && !this.crouched;
+    this.crouched = held(input.keys, this.binds, "crouch") || this.downed;
+    this.isSprinting = sprinting && !this.downed;
 
     let speed = this.downed ? 1.3 : this.crouched ? 2.4 : sprinting ? 6.8 : 4.4;
     speed *= this.speedMult();
@@ -441,7 +492,7 @@ export class Player {
 
     // gravity & jump
     this.vel.y -= 21 * dt;
-    if (locked && input.justPressed.has("Space") && this.grounded && !this.downed) {
+    if (locked && pressed(input.justPressed, this.binds, "jump") && this.grounded && !this.downed) {
       this.vel.y = 6.4;
       this.grounded = false;
     }
@@ -452,7 +503,7 @@ export class Player {
     this.eyeH = damp(this.eyeH, this.crouched ? EYE_CROUCH : EYE_STAND, 14, dt);
 
     // integrate + collide per axis
-    const near = world.collidersNear(this.pos.x, this.pos.z, 3, []);
+    const near = world.collidersNear(this.pos.x, this.pos.z, 3, this.nearColliders);
     const overlaps = (px: number, py: number, pz: number, i: number): boolean => {
       const c = world.colliders[i];
       return (
@@ -521,7 +572,9 @@ export class Player {
       const strideLen = sprinting ? 2.6 : 2.0;
       if (this.stepAcc > strideLen) {
         this.stepAcc = 0;
-        hooks.footstep(surf === "water" ? "water" : surf === "grass" ? "grass" : "hard", sprinting ? 1.2 : 0.8);
+        // The surface is passed through untouched: grass, hard, sand and water
+        // each have their own footstep voice (task 3.1).
+        hooks.footstep(surf, sprinting ? 1.2 : 0.8);
       }
     }
 

@@ -2,11 +2,25 @@
 // VEHICLES — drivable truck & buggy, arcade physics
 // ============================================================
 import * as THREE from "three";
-import { World, terrainHeight } from "./world";
+import { terrainHeight, type VehicleSpawn } from "./world";
 import { InputState } from "./player";
-import { clamp, damp } from "./utils";
+import { clamp, damp, type AABB } from "./utils";
+import { DEFAULT_KEYBINDS, held, type Keybinds } from "@/lib/keybinds";
 
 export type VehicleKind = "truck" | "buggy";
+
+/** Shared up axis (avoids allocating one per physics step). */
+const UP = new THREE.Vector3(0, 1, 0);
+
+/**
+ * The slice of the world the vehicles need (structural, so the head-less soak
+ * test can drive them without building the island).
+ */
+export interface VehicleWorld {
+  colliders: AABB[];
+  collidersNear(x: number, z: number, r: number, out: number[]): number[];
+  vehicleSpawns: VehicleSpawn[];
+}
 
 const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.3, 12);
 wheelGeo.rotateZ(Math.PI / 2);
@@ -27,6 +41,10 @@ export class Vehicle {
   smokeAcc = 0;
   seatOffset = new THREE.Vector3();
   private bodyMats: THREE.MeshStandardMaterial[] = [];
+  /** Reused collider list (this runs for every vehicle, every frame). */
+  private readonly nearColliders: number[] = [];
+  /** Reused lateral axis for the slope tilt. */
+  private readonly sideScratch = new THREE.Vector3();
 
   constructor(kind: VehicleKind, x: number, z: number, rot: number) {
     this.kind = kind;
@@ -108,23 +126,27 @@ export class Vehicle {
     return new THREE.Vector3(Math.sin(this.heading), 0, Math.cos(this.heading));
   }
 
-  seatWorld(): THREE.Vector3 {
-    const v = this.seatOffset.clone();
-    v.applyAxisAngle(new THREE.Vector3(0, 1, 0), this.heading);
-    return v.add(this.pos);
+  /**
+   * World position of the driver's seat.
+   *
+   * Writes into `out` when one is supplied: the camera asks for this every
+   * frame while driving, and it used to allocate two vectors per call.
+   */
+  seatWorld(out: THREE.Vector3 = new THREE.Vector3()): THREE.Vector3 {
+    return out.copy(this.seatOffset).applyAxisAngle(UP, this.heading).add(this.pos);
   }
 
-  update(dt: number, input: InputState | null, world: World) {
+  update(dt: number, input: InputState | null, world: VehicleWorld, binds: Keybinds = DEFAULT_KEYBINDS) {
     if (this.dead) return;
     const maxSpd = this.kind === "truck" ? 17 : 24;
     const accel = this.kind === "truck" ? 7 : 11;
     if (input) {
-      const fwd = (input.keys.has("KeyW") ? 1 : 0) - (input.keys.has("KeyS") ? 1 : 0);
-      const steerIn = (input.keys.has("KeyA") ? 1 : 0) - (input.keys.has("KeyD") ? 1 : 0);
+      const fwd = (held(input.keys, binds, "forward") ? 1 : 0) - (held(input.keys, binds, "back") ? 1 : 0);
+      const steerIn = (held(input.keys, binds, "left") ? 1 : 0) - (held(input.keys, binds, "right") ? 1 : 0);
       if (fwd > 0) this.speed = Math.min(this.speed + accel * dt, maxSpd);
       else if (fwd < 0) this.speed = Math.max(this.speed - accel * 1.2 * dt, -maxSpd * 0.35);
       else this.speed = damp(this.speed, 0, 0.6, dt);
-      if (input.keys.has("Space")) this.speed = damp(this.speed, 0, 6, dt);
+      if (held(input.keys, binds, "jump")) this.speed = damp(this.speed, 0, 6, dt);
       this.steer = damp(this.steer, steerIn, 8, dt);
       const steerAuthority = clamp(Math.abs(this.speed) / 6, 0, 1) * 1.5;
       this.heading += this.steer * steerAuthority * dt * Math.sign(this.speed);
@@ -140,7 +162,7 @@ export class Vehicle {
     // collide with world AABBs
     let blocked = false;
     if (Math.abs(this.speed) > 0.1) {
-      const idxs = world.collidersNear(nx, nz, 3, []);
+      const idxs = world.collidersNear(nx, nz, 3, this.nearColliders);
       for (const i of idxs) {
         const c = world.colliders[i];
         if (c.max.y < this.pos.y + 0.4) continue;
@@ -160,7 +182,7 @@ export class Vehicle {
     // terrain follow + slope tilt
     const h = terrainHeight(this.pos.x, this.pos.z);
     const aheadH = terrainHeight(this.pos.x + dir.x * 2, this.pos.z + dir.z * 2);
-    const side = new THREE.Vector3(-dir.z, 0, dir.x);
+    const side = this.sideScratch.set(-dir.z, 0, dir.x);
     const sideH = terrainHeight(this.pos.x + side.x, this.pos.z + side.z);
     const sideH2 = terrainHeight(this.pos.x - side.x, this.pos.z - side.z);
     this.pos.y = damp(this.pos.y, h, 12, dt);
@@ -208,7 +230,7 @@ export class VehicleManager {
     this.vehicles = [];
   }
 
-  spawnAll(world: World) {
+  spawnAll(world: VehicleWorld) {
     this.clear();
     for (const s of world.vehicleSpawns) {
       const v = new Vehicle(s.kind, s.x, s.z, s.rot);
@@ -228,9 +250,15 @@ export class VehicleManager {
     return best;
   }
 
-  update(dt: number, input: InputState | null, driven: Vehicle | null, world: World) {
+  update(
+    dt: number,
+    input: InputState | null,
+    driven: Vehicle | null,
+    world: VehicleWorld,
+    binds: Keybinds = DEFAULT_KEYBINDS,
+  ) {
     for (const v of this.vehicles) {
-      v.update(dt, v === driven ? input : null, world);
+      v.update(dt, v === driven ? input : null, world, binds);
     }
   }
 }

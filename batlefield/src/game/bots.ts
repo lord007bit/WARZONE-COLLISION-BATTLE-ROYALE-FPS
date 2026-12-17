@@ -2,11 +2,42 @@
 // BOTS — AI combatants: loot, rotate, engage, flee, revive
 // ============================================================
 import * as THREE from "three";
-import { World, terrainHeight } from "./world";
+import { terrainHeight } from "./world";
 import { WeaponInstance } from "./types";
 import { WEAPONS } from "./weaponsData";
 import { clamp, damp, angleDamp, pick, mulberry32 } from "./utils";
 import { LootEntity } from "./loot";
+import { SpatialHash } from "./spatial";
+
+/**
+ * The slice of the world the AI needs.
+ *
+ * Structural, like `PlayerWorld`: `World` satisfies it and the head-less
+ * benchmark/soak pass a stub, which is how 60-bot tick cost can be measured
+ * without a renderer.
+ */
+export interface BotWorld {
+  groundHeight(x: number, z: number, footY: number, step?: number): number;
+}
+
+/**
+ * AI update decimation (task 3.3).
+ *
+ * Nearby and *engaged* bots run every frame — that is where the player can see
+ * and feel them. Distant ones are stepped less often with the accumulated `dt`,
+ * so their motion, the zone clock and engagement pacing stay wall-clock exact;
+ * only the resolution of their pathing changes.
+ */
+export const BOT_LOD = {
+  /** Closer than this: every frame. */
+  nearDistance: 150,
+  /** Closer than this: 10 Hz. Beyond it: 5 Hz. */
+  midDistance: 320,
+  /** Seconds between updates for mid-range bots. */
+  midInterval: 0.1,
+  /** Seconds between updates for far bots. */
+  farInterval: 0.2,
+} as const;
 
 export type Difficulty = 0 | 1 | 2; // recruit | regular | veteran
 export type BotState =
@@ -165,8 +196,24 @@ export class Bot {
   reviveT = 0;
   reviveTarget: Bot | "player" | null = null;
   thinkT = 0;
+  /** Accumulated time waiting for this bot's next (possibly decimated) tick. */
+  lodAcc = 0;
   stuckT = 0;
   lastPos = new THREE.Vector3();
+  /**
+   * Reused temporaries for the think/move step (task 3.3).
+   *
+   * `update()` runs for every bot every frame — 60 bots × 60 Hz. Allocating a
+   * handful of `Vector3`s inside it produced ~10 k short-lived objects per
+   * second, which is exactly the kind of garbage that shows up as a hitch every
+   * time the collector runs. The three scratch vectors belong to the bot, so a
+   * nested call can never alias another bot's maths.
+   */
+  private readonly scratchA = new THREE.Vector3();
+  private readonly scratchB = new THREE.Vector3();
+  private readonly scratchC = new THREE.Vector3();
+  /** Aim solve temporaries (`combatFire`). */
+  private readonly aimPoint = new THREE.Vector3();
   avoidDir = 1;
   walkPhase = 0;
   chuteOpen = false;
@@ -230,7 +277,7 @@ export class Bot {
 
   update(
     dt: number,
-    world: World,
+    world: BotWorld,
     hooks: BotHooks,
     sensors: BotSensors,
     squadmates: Bot[],
@@ -332,9 +379,9 @@ export class Bot {
           moveSpeed = t.dist > 40 ? 4.8 : 2.6;
           const away = t.dist < 12 ? -1 : t.dist > 60 && this.def.cls !== "sniper" ? 1 : 0;
           // compose move dir: strafe perpendicular + approach/back
-          const toT = new THREE.Vector3().subVectors(t.pos, this.pos).normalize();
-          const perp = new THREE.Vector3(-toT.z, 0, toT.x).multiplyScalar(this.strafeDir);
-          const mv = new THREE.Vector3().addScaledVector(perp, 1).addScaledVector(toT, away * 0.9);
+          const toT = this.scratchA.subVectors(t.pos, this.pos).normalize();
+          const perp = this.scratchB.set(-toT.z, 0, toT.x).multiplyScalar(this.strafeDir);
+          const mv = this.scratchC.copy(perp).addScaledVector(toT, away * 0.9);
           this.destination.copy(this.pos).addScaledVector(mv, 6);
           moveTarget = this.destination;
           this.combatFire(dt, hooks);
@@ -445,7 +492,7 @@ export class Bot {
     this.syncMesh(dt, moveSpeed);
   }
 
-  private think(world: World, sensors: BotSensors, squadmates: Bot[], time: number) {
+  private think(world: BotWorld, sensors: BotSensors, squadmates: Bot[], time: number) {
     // 1. target acquisition
     const t = sensors.acquire(this);
     if (t) {
@@ -458,7 +505,7 @@ export class Bot {
       if (this.hp < 34 && Math.random() < 0.5 && this.state !== "flee" && this.state !== "heal") {
         this.state = "flee";
         this.stateT = 0;
-        const away = new THREE.Vector3().subVectors(this.pos, t.pos).normalize();
+        const away = this.scratchA.subVectors(this.pos, t.pos).normalize();
         this.destination.copy(this.pos).addScaledVector(away, 40);
         return;
       }
@@ -607,9 +654,13 @@ export class Bot {
       this.magAmmo--;
       this.fireT = 60 / this.def.rpm;
       // aim with error
-      const origin = this.eyePos;
+      const origin = this.scratchB.set(this.pos.x, this.pos.y + 1.55, this.pos.z);
       const tgt = this.target;
-      const aimPoint = new THREE.Vector3(tgt.pos.x, tgt.pos.y + (tgt.isPlayer ? 1.3 : 1.1), tgt.pos.z);
+      const aimPoint = this.aimPoint.set(
+        tgt.pos.x,
+        tgt.pos.y + (tgt.isPlayer ? 1.3 : 1.1),
+        tgt.pos.z,
+      );
       // lead
       const dist = tgt.dist;
       aimPoint.addScaledVector(tgt.vel, dist / 300 * 0.5);
@@ -640,6 +691,17 @@ export class BotManager {
   bots: Bot[] = [];
   scene: THREE.Scene;
   rng = mulberry32(4242);
+  /** Broadphase for proximity queries (targets, explosions, vehicle hits). */
+  readonly index = new SpatialHash<Bot>((b) => b.pos, 24);
+  /** Per-team rosters, rebuilt once per frame (was one array per bot). */
+  private readonly rosters = new Map<number, Bot[]>();
+  private readonly scratch: Bot[] = [];
+  /** Counters for the benchmark: ticks actually simulated. */
+  ticksThisFrame = 0;
+  /** Bots that skipped their tick because of LOD decimation. */
+  decimatedThisFrame = 0;
+  /** Shared "no teammates" array, so a solo bot does not allocate one per frame. */
+  private readonly emptyRoster: Bot[] = [];
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -648,8 +710,24 @@ export class BotManager {
   clear() {
     for (const b of this.bots) this.scene.remove(b.parts.group);
     this.bots = [];
+    this.index.clear();
+    this.rosters.clear();
     botIdCounter = 1;
   }
+
+  /** Bots within `radius` of a point (uses the hash, not a full scan). */
+  nearby(x: number, z: number, radius: number, out: Bot[] = this.scratch): Bot[] {
+    return this.index.queryRadius(x, z, radius, out);
+  }
+
+  /** Alive bots within `radius`, written into `out`. */
+  nearbyAlive(x: number, z: number, radius: number, out: Bot[] = this.scratch): Bot[] {
+    out.length = 0;
+    const found = this.index.queryRadius(x, z, radius, this.indexScratch);
+    for (const b of found) if (b.alive) out.push(b);
+    return out;
+  }
+  private readonly indexScratch: Bot[] = [];
 
   spawnBot(name: string, team: number, diff: Difficulty, friendly: boolean, x: number, z: number): Bot {
     const b = new Bot(name, team, diff, friendly, this.rng);
@@ -668,13 +746,57 @@ export class BotManager {
     return this.bots.filter((b) => b.team === bot.team && b !== bot && b.alive);
   }
 
-  update(dt: number, world: World, hooks: BotHooks, sensors: BotSensors, time: number, camPos: THREE.Vector3) {
+  /**
+   * Ticks every living bot, with distance-based decimation.
+   *
+   * One pass builds the team rosters (the AI uses them for revive/follow) and
+   * refreshes the spatial index; a second pass decides, per bot, whether this
+   * frame is its turn. Engaged bots and anything near the camera always tick.
+   */
+  update(
+    dt: number,
+    world: BotWorld,
+    hooks: BotHooks,
+    sensors: BotSensors,
+    time: number,
+    camPos: THREE.Vector3,
+  ) {
+    this.rosters.clear();
+    this.index.clear();
     for (const b of this.bots) {
       if (!b.alive) continue;
-      b.update(dt, world, hooks, sensors, this.teammatesOf(b), time);
-      // LOD: hide distant
+      this.index.insert(b);
+      const roster = this.rosters.get(b.team);
+      if (roster) roster.push(b);
+      else this.rosters.set(b.team, [b]);
+    }
+
+    this.ticksThisFrame = 0;
+    this.decimatedThisFrame = 0;
+    for (const b of this.bots) {
+      if (!b.alive) continue;
       const d2 = b.pos.distanceToSquared(camPos);
+      // LOD: hide distant
       b.parts.group.visible = d2 < 360 * 360;
+
+      const dist = Math.sqrt(d2);
+      const engaged = b.state === "engage" || b.target !== null;
+      const interval = engaged || dist < BOT_LOD.nearDistance
+        ? 0
+        : dist < BOT_LOD.midDistance
+          ? BOT_LOD.midInterval
+          : BOT_LOD.farInterval;
+      b.lodAcc += dt;
+      if (interval > 0 && b.lodAcc < interval) {
+        this.decimatedThisFrame += 1;
+        continue;
+      }
+      // Step with the time this bot actually skipped, so motion and the zone
+      // clock stay in wall-clock sync.
+      const step = interval > 0 ? b.lodAcc : dt;
+      b.lodAcc = 0;
+      b.update(step, world, hooks, sensors, this.rosters.get(b.team) ?? this.emptyRoster, time);
+      this.ticksThisFrame += 1;
     }
   }
 }

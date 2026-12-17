@@ -25,7 +25,7 @@ import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
   SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
-  AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo, NetState,
+  AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo, NetState, CalloutLine,
 } from "./types";
 import { WEAPONS, ATTACHMENTS, magSizeWith, rarityDmgMult } from "./weaponsData";
 import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, pick, fmtTime } from "./utils";
@@ -54,6 +54,8 @@ import {
   eliminationDistance, recapEntries, recordRecap, type DamageRecap,
 } from "./deathRecap";
 import { PeerRenderer } from "./peers";
+import { DEFAULT_KEYBINDS, held, pressed, type Keybinds } from "@/lib/keybinds";
+import { CALLOUT_LABELS, CALLOUT_LIMIT, CALLOUT_TTL, type CalloutKind } from "@/lib/accessibility";
 import type {
   LocalStateWire, NetEventType, NetEventWire, PeerWire,
 } from "@/lib/netcode";
@@ -119,6 +121,8 @@ export class Game {
   player: Player;
   vm: ViewModel;
   settings: SettingsData;
+  /** Live key map, mirrored into the player and the vehicles when settings change. */
+  binds: Keybinds = DEFAULT_KEYBINDS;
   callsign = "OPERATOR";
 
   phase: GamePhase = "menu";
@@ -140,6 +144,11 @@ export class Game {
   private reconPoi: ContractPoi = { name: "DOWNTOWN", x: -250, z: -150 };
   /** Throttles contract HUD events to ~1 Hz. */
   private contractTickAcc = 0;
+  /** Accessibility subtitle strip contents (see `callouts` in HudState). */
+  private callouts: CalloutLine[] = [];
+  private calloutId = 1;
+  /** Per-kind throttle so a firefight cannot flood the strip. */
+  private calloutGate = new Map<CalloutKind, number>();
 
   time = 0;
   matchTime = 0;
@@ -208,6 +217,11 @@ export class Game {
   private rng = mulberry32(Date.now() % 100000);
   private tmpV = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
+  // Camera-space temporaries: `renderCamera` used to build four `Vector3`s on
+  // every frame, which was pure garbage per second (task 3.3).
+  private readonly camA = new THREE.Vector3();
+  private readonly camB = new THREE.Vector3();
+  private readonly camC = new THREE.Vector3();
   private menuAngle = 0;
   private disposed = false;
   onMatchEnd: ((stats: MatchEndStats) => void) | null = null;
@@ -239,6 +253,7 @@ export class Game {
     this.player = new Player();
     this.vm = new ViewModel(this.camera);
     this.zone.wall.visible = false;
+    this.bindSettings(settings);
     this.buildPlane();
   }
 
@@ -292,6 +307,7 @@ export class Game {
     this.peerNet.dispose();
     this.netEventSink = null;
     audio.stopAllLoops();
+    audio.cancelPending();
     this.renderer.dispose();
   }
 
@@ -318,7 +334,22 @@ export class Game {
     audio.volumes.master = s.volumeMaster;
     audio.volumes.sfx = s.volumeSfx;
     audio.volumes.music = s.volumeMusic;
+    audio.volumes.ambience = s.volumeAmbience;
     audio.applyVolumes();
+    this.bindSettings(s);
+  }
+
+  /**
+   * Mirrors the player-facing settings into the systems that read them.
+   *
+   * Separate from `setSettings` because the constructor runs it before any
+   * settings were applied, and because a rebind must take effect on the very
+   * next frame (the player reads its own `binds`).
+   */
+  private bindSettings(s: SettingsData): void {
+    this.binds = s.keybinds;
+    this.player.binds = s.keybinds;
+    this.player.adsMode = s.adsMode;
   }
 
   // ============================================================
@@ -328,7 +359,8 @@ export class Game {
     if (e.repeat) return;
     this.input.keys.add(e.code);
     this.input.justPressed.add(e.code);
-    if (["Space", "Tab", "KeyM"].includes(e.code)) e.preventDefault();
+    // Swallow the browser defaults for the keys the game actually owns.
+    if (this.ownsKey(e.code)) e.preventDefault();
     if (this.uiBlocking) return;
 
     // Escape pauses from every playable phase (infil, drop, combat, spectate),
@@ -339,6 +371,9 @@ export class Game {
       return;
     }
     if (this.phase === "spectate") {
+      // Spectating is a reading-mode: the arrows always work, and the two
+      // dedicated spectate keys stay fixed so they cannot collide with a
+      // rebinding the player made for movement or interact.
       if (e.code === "KeyQ" || e.code === "ArrowLeft") this.cycleSpectate(-1);
       if (e.code === "KeyE" || e.code === "ArrowRight") this.cycleSpectate(1);
     }
@@ -359,7 +394,11 @@ export class Game {
       // Re-request on click: browsers only grant pointer lock from a gesture.
       if (!this.controls.isLocked && this.isInMatch()) this.controls.request();
     }
-    if (e.button === 2) this.input.rmb = true;
+    if (e.button === 2) {
+      this.input.rmb = true;
+      // Edge for toggle-to-aim (task 3.5); hold mode ignores it.
+      this.input.justPressed.add("__rmb");
+    }
   };
   private onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) this.input.lmb = false;
@@ -904,6 +943,8 @@ export class Game {
 
   private cleanupMatch() {
     audio.stopAllLoops();
+    this.callouts = [];
+    this.calloutGate.clear();
     this.windLoop = null;
     this.rainLoop = null;
     this.planeLoop = null;
@@ -992,6 +1033,7 @@ export class Game {
       const dist = bot.pos.distanceTo(this.player.pos);
       if (dist < 320) {
         audio.gunshot(def.cls, bot.pos, bot.weapon.attachments.muzzle === "suppressor");
+        if (dist < 90) this.callout("gunfire", this.bearingTo(bot.pos.x, bot.pos.z), 2.5);
       } else {
         audio.distantShot(bot.pos);
       }
@@ -1044,8 +1086,10 @@ export class Game {
     let headshot = false;
     let explosive: { hp: number; dead: boolean; pos: THREE.Vector3; aabb: { min: THREE.Vector3; max: THREE.Vector3 } } | null = null;
 
-    // bots
-    for (const b of this.bots.bots) {
+    // bots — candidates come from the broadphase (radius = the remaining ray
+    // length), so a shot across the map still only tests the bots it could hit.
+    const botCandidates = this.bots.nearby(origin.x, origin.z, Math.min(bestT, maxT), this.botQueryScratch);
+    for (const b of botCandidates) {
       if (!b.alive || (shooter.bot && b === shooter.bot)) continue;
       if (shooter.bot && b.team === shooter.bot.team) continue;
       if (b.downed) continue;
@@ -1272,11 +1316,11 @@ export class Game {
   private explosionAt(pos: THREE.Vector3, radius: number, shooter: { player?: boolean; bot?: Bot }) {
     this.fx.explosion(pos, radius);
     audio.explosion(pos);
+    if (pos.distanceTo(this.player.pos) < 140) this.callout("explosion", this.bearingTo(pos.x, pos.z), 1);
     const d2p = pos.distanceTo(this.player.pos);
     if (d2p < 40) this.camShake = Math.min(this.camShake + (1 - d2p / 40) * 0.8, 1);
-    // damage bots
-    for (const b of this.bots.bots) {
-      if (!b.alive) continue;
+    // damage bots (broadphase: only the ones inside the blast radius)
+    for (const b of this.bots.nearbyAlive(pos.x, pos.z, radius, this.botQueryScratch)) {
       const d = b.pos.distanceTo(pos);
       if (d < radius && this.losClear(pos, this.tmpV.set(b.pos.x, b.pos.y + 1, b.pos.z))) {
         const dmg = lerp(160, 20, d / radius);
@@ -1375,7 +1419,10 @@ export class Game {
           this.emit({ type: "shotHit", headshot, killed: false });
           this.announce("HOSTILE DOWN", "Finish them before the squad revives", "info");
         }
-        if (b.friendly) this.announce("SQUADMATE DOWN", `${b.name} needs a revive [F]`, "warn");
+        if (b.friendly) {
+          this.announce("SQUADMATE DOWN", `${b.name} needs a revive [F]`, "warn");
+          this.callout("down", b.name);
+        }
         return;
       }
     }
@@ -1897,12 +1944,21 @@ export class Game {
         best = { pos: this.player.pos.clone(), vel: this.player.vel.clone(), isPlayer: true, dist: distToPlayer };
       }
     }
-    // other bots — only simulated near the player (distant squads skirmish abstractly)
+    // Other bots — only simulated near the player (distant squads skirmish
+    // abstractly).
+    //
+    // This is a deliberate linear scan, and the benchmark is why: with 60 bots
+    // a `SpatialHash` query for a 140 m radius has to probe (2·140/24 + 1)² ≈ 169
+    // cells, which measured *slower* than the 59 exact distance tests it saves
+    // (see `npm run bench`, "acquisition" rows). The hash pays for itself on the
+    // short-radius queries — loot pickup, explosion damage, vehicle hits — not
+    // on a map-wide target search. The `distToPlayer` guard already keeps most
+    // bots out of this loop entirely.
     if (distToPlayer < 240) {
       for (const other of this.bots.bots) {
-        if (other === bot || !other.alive || other.downed || other.team === bot.team) continue;
+        if (other === bot || other.downed || !other.alive || other.team === bot.team) continue;
         const d = bot.pos.distanceTo(other.pos);
-        if (d > 140 || d >= bestD) continue;
+        if (d >= bestD) continue;
         if (this.losClear(bot.eyePos, other.eyePos)) {
           bestD = d;
           best = { pos: other.pos.clone(), vel: other.vel.clone(), isPlayer: false, bot: other, dist: d };
@@ -1911,6 +1967,9 @@ export class Game {
     }
     return best;
   }
+
+  /** Scratch list for bot proximity queries (never handed to the caller). */
+  private readonly botQueryScratch: Bot[] = [];
 
   private losClear(a: THREE.Vector3, b: THREE.Vector3): boolean {
     const dir = this.tmpV.subVectors(b, a);
@@ -1958,7 +2017,7 @@ export class Game {
       lookDX: this.input.lookDX,
       lookDY: this.input.lookDY,
       reloading: this.player.reloading > 0,
-      sprinting: this.input.keys.has("ShiftLeft") && this.player.adsAmt < 0.3,
+      sprinting: this.player.isSprinting,
     });
 
     this.renderCamera(dt);
@@ -1998,7 +2057,7 @@ export class Game {
       this.plane.position.lerpVectors(this.planeFrom, this.planeTo, Math.min(k, 1));
       this.player.pos.copy(this.plane.position);
       this.canJump = k > 0.12 && k < 0.95;
-      if (this.input.justPressed.has("Space") && this.canJump) this.jumpFromPlane();
+      if (pressed(this.input.justPressed, this.binds, "jump") && this.canJump) this.jumpFromPlane();
       if (k >= 0.95 && this.phase === "infil") this.jumpFromPlane();
       this.updateBots(dt);
       return;
@@ -2046,7 +2105,7 @@ export class Game {
     }
 
     // vehicles
-    this.vehicles.update(dt, this.input, this.drivenVehicle, this.world);
+    this.vehicles.update(dt, this.input, this.drivenVehicle, this.world, this.binds);
     if (this.drivenVehicle) {
       const v = this.drivenVehicle;
       this.player.pos.copy(v.pos);
@@ -2125,8 +2184,8 @@ export class Game {
     const sens = 0.0021;
     p.yaw -= this.input.lookDX * sens;
     p.pitch = clamp(p.pitch - this.input.lookDY * sens, -1.4, 1.4);
-    const fwd = (this.input.keys.has("KeyW") ? 1 : 0) - (this.input.keys.has("KeyS") ? 1 : 0);
-    const strafe = (this.input.keys.has("KeyD") ? 1 : 0) - (this.input.keys.has("KeyA") ? 1 : 0);
+    const fwd = (held(this.input.keys, this.binds, "forward") ? 1 : 0) - (held(this.input.keys, this.binds, "back") ? 1 : 0);
+    const strafe = (held(this.input.keys, this.binds, "right") ? 1 : 0) - (held(this.input.keys, this.binds, "left") ? 1 : 0);
     if (p.chute === "freefall") {
       const dive = clamp(-p.pitch, -0.4, 1.3);
       const fallSpeed = lerp(28, 62, clamp(dive / 1.3, 0, 1));
@@ -2136,7 +2195,7 @@ export class Game {
       const dirZ = -Math.cos(p.yaw);
       p.pos.x += (dirX * glide + dirX * fwd * 6 + Math.cos(p.yaw) * strafe * 5) * dt;
       p.pos.z += (dirZ * glide + dirZ * fwd * 6 - Math.sin(p.yaw) * strafe * 5) * dt;
-      if (this.input.justPressed.has("Space") || p.pos.y < 120) {
+      if (pressed(this.input.justPressed, this.binds, "jump") || p.pos.y < 120) {
         p.chute = "chute";
         audio.chuteOpen();
         this.emit({ type: "announce", title: "CANOPY DEPLOYED", tone: "info" });
@@ -2223,6 +2282,8 @@ export class Game {
     if (this.weatherKind === "rain" && this.weatherNow.rainLevel > 0.4 && Math.random() < dt * 0.025) {
       this.sky.flash();
       audio.thunder();
+      // Without this the only cue for thunder is audio (task 3.5 subtitles).
+      this.callout("thunder", undefined, 2);
     }
   }
   private zoneTickAcc = 0;
@@ -2233,6 +2294,7 @@ export class Game {
     if (ev.started) {
       audio.zoneWarn();
       this.announce("ZONE COLLAPSING", "Get to the safe area", "warn");
+      this.callout("zone-closing", `SAFE ZONE ${Math.round(this.zone.distToEdge(this.player.pos.x, this.player.pos.z))} M`);
     }
     if (ev.closed) {
       this.announce("NEW SAFE ZONE", "Check your map", "info");
@@ -2244,6 +2306,7 @@ export class Game {
         const z = this.zone.center.y + Math.sin(ang) * rr;
         this.loot.spawnSupplyCrate(x, z, 170);
         this.announce("SUPPLY DROP INBOUND", "Marked with red smoke", "good");
+        this.callout("supply", `${this.bearingTo(x, z)} · RED SMOKE`);
         audio.distantShot(new THREE.Vector3(x, 200, z));
       }
     }
@@ -2339,7 +2402,7 @@ export class Game {
 
     if (this.phase === "infil") {
       // camera at the rear ramp, looking forward over the plane
-      const back = new THREE.Vector3(0, 3.6, -15).applyQuaternion(this.plane.quaternion);
+      const back = this.camA.set(0, 3.6, -15).applyQuaternion(this.plane.quaternion);
       this.camera.position.copy(this.plane.position).add(back);
       this.camera.quaternion.copy(this.plane.quaternion);
       this.camera.fov = 72;
@@ -2371,8 +2434,8 @@ export class Game {
       this.acquireSpectate();
       const t = this.spectateTarget;
       if (t) {
-        const behind = new THREE.Vector3(Math.sin(t.yaw + Math.PI), 0, Math.cos(t.yaw + Math.PI));
-        const target = new THREE.Vector3(t.pos.x, t.pos.y + 2.6, t.pos.z).addScaledVector(behind, 4.2);
+        const behind = this.camA.set(Math.sin(t.yaw + Math.PI), 0, Math.cos(t.yaw + Math.PI));
+        const target = this.camB.set(t.pos.x, t.pos.y + 2.6, t.pos.z).addScaledVector(behind, 4.2);
         this.camera.position.lerp(target, 1 - Math.exp(-6 * dt));
         this.camera.lookAt(t.pos.x, t.pos.y + 1.4, t.pos.z);
       }
@@ -2384,7 +2447,7 @@ export class Game {
       const v = this.drivenVehicle;
       p.yaw -= this.input.lookDX * 0.0021;
       p.pitch = clamp(p.pitch - this.input.lookDY * 0.0021, -0.8, 0.6);
-      const seat = v.seatWorld();
+      const seat = v.seatWorld(this.camC);
       this.camera.position.copy(seat);
       this.camera.rotation.set(p.pitch, p.yaw, 0, "YXZ");
       this.camera.rotation.x += shakeX;
@@ -2404,7 +2467,7 @@ export class Game {
     this.camera.position.y -= dip * 0.35;
     this.camera.rotation.set(p.pitch + p.recoilP + shakeX, p.yaw + p.recoilY + shakeY, 0, "YXZ");
     // subtle roll while strafing
-    const strafe = (this.input.keys.has("KeyD") ? 1 : 0) - (this.input.keys.has("KeyA") ? 1 : 0);
+    const strafe = (held(this.input.keys, this.binds, "right") ? 1 : 0) - (held(this.input.keys, this.binds, "left") ? 1 : 0);
     this.camera.rotation.z = damp(this.camera.rotation.z, -strafe * 0.008, 8, dt);
     // FOV
     const zoom = p.adsZoom();
@@ -2503,6 +2566,7 @@ export class Game {
       net: this.netActive
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }
         : null,
+      callouts: this.liveCallouts(),
     };
     this.emit({ type: "hud", hud });
   }
@@ -2608,5 +2672,49 @@ export class Game {
 
   private announce(title: string, sub?: string, tone: "info" | "warn" | "good" = "info") {
     this.emit({ type: "announce", title, sub, tone });
+  }
+
+  /** True when the browser's default action for `code` must be suppressed. */
+  private ownsKey(code: string): boolean {
+    return (
+      code === this.binds.jump ||
+      code === this.binds.crouch ||
+      code === this.binds.map ||
+      code === this.binds.inventory ||
+      code === "Tab"
+    );
+  }
+
+  /**
+   * Posts a line to the accessibility subtitle strip.
+   *
+   * `minGap` throttles the chatty kinds (gunfire, thunder) so a firefight can
+   * never push a [ZONE CLOSING] warning off the strip before it is read.
+   */
+  private callout(kind: CalloutKind, detail?: string, minGap = 0): void {
+    const now = this.time;
+    const last = this.calloutGate.get(kind) ?? -Infinity;
+    if (now - last < minGap) return;
+    this.calloutGate.set(kind, now);
+    this.callouts.push({ id: this.calloutId++, kind, text: CALLOUT_LABELS[kind], detail, t: now });
+    while (this.callouts.length > CALLOUT_LIMIT) this.callouts.shift();
+  }
+
+  /** Drops expired callouts (one filter per HUD tick, at ~12 Hz). */
+  private liveCallouts(): CalloutLine[] {
+    const cutoff = this.time - CALLOUT_TTL;
+    if (this.callouts.length > 0 && this.callouts[0].t < cutoff) {
+      this.callouts = this.callouts.filter((c) => c.t >= cutoff);
+    }
+    return this.callouts;
+  }
+
+  /** Compass bearing from the player to a point, for callout details. */
+  private bearingTo(x: number, z: number): string {
+    const dx = x - this.player.pos.x;
+    const dz = z - this.player.pos.z;
+    const deg = ((Math.atan2(dx, -dz) * 180) / Math.PI + 360) % 360;
+    const names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    return names[Math.round(deg / 45) % 8];
   }
 }

@@ -1,0 +1,283 @@
+# Architecture
+
+How the pieces of WARZONE COLLISION fit together, and where a change belongs. Read this
+before touching the engine — most of the rules below exist because ignoring one of them has
+already cost this project a phase (see [`../REPOSITORY_AUDIT.md`](../REPOSITORY_AUDIT.md)).
+
+Companion documents: [`../CONTRIBUTING.md`](../CONTRIBUTING.md) (standards and gates),
+[`../RECOVERY_PLAN.md`](../RECOVERY_PLAN.md) (roadmap), [`../COMPLETION_TRACKER.md`](../COMPLETION_TRACKER.md)
+(status with evidence), [`../PROJECT_INVENTORY.md`](../PROJECT_INVENTORY.md) (file inventory).
+
+---
+
+## 1. Runtime shape
+
+```
+┌──────────────────────────── browser ────────────────────────────┐
+│  React (src/components)                                         │
+│    Lobby / OnlineLobby / Armory / CareerPanel / SettingsModal    │
+│      │ deploy(loadout, mode, room)      ▲ GameEvent              │
+│      ▼                                  │ (hud / toast / end)    │
+│  Game (src/game/game.ts)  ── owns one WebGLRenderer + scene ──┐  │
+│    World · Player · Bots · Loot · Vehicles · Zone · Weather   │  │
+│    AudioEngine · PeerRenderer · ViewModel · Particles · Sky   │  │
+│      │ localStorage (profile, settings, loadouts, match queue)│  │
+│      │ fetch (profile / matches / multiplayer)                │  │
+└──────┼────────────────────────────────────────────────────────┼──┘
+       ▼                                                        │
+┌────── Next.js route handlers (src/app/api/*) ──────────┐      │
+│  src/lib/* (validation, settings, progression, netcode)│      │
+│  src/db (lazy Drizzle client, optional)                │      │
+└──────┬─────────────────────────────────────────────────┘      │
+       ▼                                                        │
+  PostgreSQL (or nothing: offline mode)                         │
+                                                                │
+  src/lib/mpServer.ts — in-process room registry (memory only) ─┘
+```
+
+Two properties drive the design:
+
+1. **The game is playable with no backend at all.** Nothing in the render/ simulation path
+   awaits a network call; the API is an enhancement that fails soft.
+2. **Rules live in pure modules.** Anything with a rule in it (XP, ranks, settings, keybinds,
+   palettes, inventory, wire formats, zone timing) is a framework-free module in `src/lib` or
+   a DOM-free module in `src/game`, so it can be tested head-lessly and shared with the API.
+
+---
+
+## 2. Layers
+
+| Layer | Location | Runs in | Rule |
+|---|---|---|---|
+| UI shell | `src/components/**` | browser | React only. Owns modals, menus, HUD *presentation*. No simulation state. |
+| Engine | `src/game/**` | browser | Owns the scene, the simulation and the frame loop. May use `three` + `src/lib`. Must not import React or `next/*`. |
+| Shared domain | `src/lib/**` | both | Pure logic. No `three`, no DOM, no React, no fetch at import time. |
+| API | `src/app/api/**` | server | Validates, then talks to `src/db`. No engine imports. |
+| Persistence | `src/db/**` | server | Drizzle schema + a lazy pool that returns `null` when unconfigured. |
+| Tooling | `scripts/**` | node | Drives the shipping modules directly. Never a re-implementation. |
+| Quarantined v2 | `src/engine/**` + 5 files | nobody | Excluded from `tsc`/`eslint`, not imported. Reference for Phase 4. |
+
+`src/game/` is the only layer allowed to touch WebGL, pointer lock or Web Audio; the UI calls
+into it through `Game` and receives events back through a single callback (`GameEvent`) —
+`hud` (~12 Hz), `toast`, `callout`, `end`, `death`. There is no global store and no React
+context carrying simulation state: one `Game` instance per match, constructed on deploy,
+`dispose()`d on exit.
+
+---
+
+## 3. Module map
+
+### Engine (`src/game/`)
+
+| Module | Owns | Notes |
+|---|---|---|
+| `game.ts` | Match orchestration: phases, plane/drop, combat resolution, HUD assembly, callouts, tactical map, contracts progress, peer hooks, dispose | The only module that knows the whole match |
+| `world.ts` | Terrain, POIs, prop placement, colliders, spawn tables, tactical-map canvas | Builds a `<canvas>` in its constructor → needs a DOM |
+| `player.ts` | Movement, collision, weapon state machine, recoil/spread, ADS, heals, bleedout | Receives a `PlayerWorld` interface, so it can run head-lessly |
+| `bots.ts` | AI FSM (loot → rotate → engage → flee → heal → revive), difficulty tiers, distance LOD | `BotWorld` interface; scratch pool, no per-tick allocation |
+| `spatial.ts` | `SpatialHash` (uniform grid, typed arrays) + `linearQueryRadius` reference | Queries fill a caller-supplied array |
+| `loot.ts` | Item rolling, drops, the loot index, supply crates | `rollWeapon`, `rollItem`, `findNearest`, `findCrate` |
+| `vehicles.ts` | Ground vehicles, seats, physics, damage | `VehicleWorld` interface for head-less tests |
+| `zone.ts` | 7-phase collapsing safe zone + wall visual | `Zone(scene, rng)`, `update(dt)` |
+| `weather.ts` | Seeded weather timeline (`buildWeatherTimeline` → `weatherAt`) | Pure except for the visuals it drives |
+| `audio.ts` | The mix: 4 buses → master → limiter → destination, convolution tail, loops, 3-D positioning | `attach(ctx)` for fakes; `stopAllLoops()` for teardown |
+| `audioAssets.ts` | Optional recorded cues + manifest validation | Empty manifest ⇒ zero requests |
+| `particles.ts`, `viewmodel.ts`, `sky.ts` | FX pools, first-person weapon animation, sky dome | |
+| `peers.ts`, `multiplayer.ts` | Remote-operator rendering; the polling transport | |
+| `weaponsData.ts` | 9 weapons, attachments, classes, camos, rarities | Data, not behaviour |
+| `inventory.ts`, `contracts.ts`, `placement.ts`, `capabilities.ts` | Backpack rules, contract definitions, placement points, WebGL2 probe | Pure |
+| `controls.ts` | Pointer lock with drag-to-look fallback, key→action input state | |
+
+### Shared domain (`src/lib/`)
+
+| Module | Owns |
+|---|---|
+| `progression.ts` | XP curve, levels, ranks, career rollup, `careerAfterMatch` (used by both the client and `POST /api/matches`) |
+| `settings.ts` | `DEFAULT_SETTINGS`, `parseSettingsPatch` (strict), `applySettingsPatch`, `sanitizeSettings` (lenient) |
+| `keybinds.ts` | `KEY_ACTIONS` (20), `RESERVED_CODES`, `sanitizeKeybinds`, `findConflicts`, `describeKey`, `bindingHint` |
+| `accessibility.ts` | `HUD_PALETTES` (4), `CALLOUT_LABELS`, `CALLOUT_TTL`, `CALLOUT_LIMIT` |
+| `loadouts.ts` | Default kits, per-class attachment rules, `parseLoadouts`, `sanitizeLoadouts` |
+| `netcode.ts` | `PeerWire`, `RoomState`, parsers/serialisers for every multiplayer payload |
+| `validation.ts` | `PayloadReader` (field-level issues, one `400`), patterns and limits |
+| `profile.ts`, `matches.ts`, `leaderboard.ts`, `matchQueue.ts` | Response wire types; the offline match queue (dedupe on `clientMatchId`) |
+| `mpServer.ts` | Room registry in process memory: create/join/quickmatch/leave/ready/config/start/sync, event log per room |
+| `rooms.ts` | **Quarantined** (v2) — not imported |
+
+### UI (`src/components/`)
+
+`GameApp.tsx` is the shell and the single React/engine boundary: it owns the profile,
+settings and loadouts state, mounts the canvas, constructs `Game`, routes `GameEvent`s into
+`Hud`/`EndScreen`/`DeathCard`/`InventoryOverlay`/`MapOverlay`, and handles pause
+(`Esc` in every phase). The rest are presentational: `Lobby`, `OnlineLobby`, `Armory`,
+`CareerPanel`, `SettingsModal`, `Hud`, `EndScreen`, `DeathCard`, `InventoryOverlay`,
+`MapOverlay`, plus `ErrorBoundary` / `FatalScreen` around the canvas.
+
+---
+
+## 4. Match lifecycle
+
+```
+menu ──deploy──▶ deploy ──▶ infil ──jump/auto──▶ drop ──touchdown──▶ combat
+                   │                                │                  │
+                   │                                │                  ├─▶ dead ─▶ spectate
+                   │                                │                  └─▶ victory / defeat
+                   └──────────── dispose() ─────────┴──────────────────┘
+```
+
+- **deploy** — `World` is built from the room seed, the plane route is chosen, the loot table
+  is rolled, bots are spawned and equipped.
+- **infil** — the camera rides the plane; `Space` jumps.
+- **drop** — freefall, canopy at a fixed altitude, `41 m/s²`-class descent with terminal
+  clamp; the player's own controller is *not* driving gravity here, `Game` is.
+- **combat** — full simulation: movement, weapons, loot, vehicles, zone, weather, peers.
+- **dead / spectate / victory / defeat** — input is reduced to spectate controls; the match
+  result is rolled up with `careerAfterMatch`, queued in `localStorage` and posted.
+- **dispose** (`Game.dispose`) — stops the render and simulation loops, removes every
+  listener, clears timers, stops all audio loops and voices, disposes geometries, materials,
+  textures and the renderer, and releases peer/listener registrations. `npm run test:soak`
+  asserts the world returns to its baseline object count after every cycle.
+
+Zone timing (7 phases, 375 s total, damage 2→30 dps) and weather (a seeded cycle of the four
+kinds) are contracts owned by `zone.ts` and `weather.ts`; both are asserted in `npm test`.
+
+---
+
+## 5. Frame loop and budgets
+
+One `requestAnimationFrame` loop: fixed-ish `dt` (clamped), input sampling → player/bots →
+loot/vehicles/zone/weather → camera → render → HUD throttle → clear per-frame input.
+
+Measured on the target sandbox with `npm run bench` (60 bots):
+
+| Path | Budget | Measured |
+|---|---|---|
+| 60-bot AI tick | ≪ 1 ms | ≈ 100–125 µs (no decimation) / ≈ 17–31 µs (decimated, nothing engaged) |
+| Target acquisition (per frame) | ≪ 100 µs | ≈ 15–18 µs — a linear scan of 59 distance tests; the hash measures ≈ 310–330 µs here and is deliberately **not** used |
+| Radius queries | ≪ 10 µs | ≈ 0.7 µs at 4 000 entities, ≈ 10–13x faster than the linear reference |
+| AI per-frame allocation | 0 | ≈ 0 KiB/tick (measurements land at −12…−17 KiB/tick, i.e. GC noise) |
+| HUD React updates | ≤ 12 / s | one `setState` per `hud` event (`hudAcc > 0.08 s`) |
+
+Rules: no allocation on the hot path (scratch vectors/pools), merged geometry and
+`InstancedMesh` for props, distance culling for loot glow and bot think rate, quality presets
+scaling shadows/particles, and a single disposal path.
+
+---
+
+## 6. Rendering conventions
+
+- `World` merges static props into a handful of geometries and uses `InstancedMesh` for
+  repeated props; the terrain is one `PlaneGeometry` with a procedurally painted canvas
+  texture, and the tactical map is a second, low-resolution canvas rendered once.
+- Loot is instanced and distance-culled; only nearby items animate.
+- Sky, lighting and weather drive one `HemisphereLight`/`DirectionalLight` pair with
+  quality-scaled shadow maps — no shadow-casting per prop.
+- Everything the engine creates is disposed explicitly; there is no "let the GC handle it".
+
+---
+
+## 7. Persistence and offline behaviour
+
+```
+localStorage ── (profile, settings, loadouts, wc_match_queue) ──▶ fetch ──▶ route ──▶ Drizzle ──▶ PostgreSQL
+```
+
+- The client generates the profile id (anonymous UUID), so no account system is needed.
+- `settings` and `loadouts` are cached locally with a `*_synced_at` timestamp; on load the
+  newer of local/server wins and both are sanitised before use.
+- A finished match is applied locally *immediately*, then queued. `matchQueue` retries on
+  load, on `online`, and after each match; `POST /api/matches` deduplicates on
+  `clientMatchId` inside a transaction, so retries are safe.
+- `GET/POST /api/profile`, `POST /api/matches` and `GET /api/leaderboard` answer `200` with
+  `offline: true` when the database is unset or unreachable; `/api/health` reports `503` so
+  a deployment probe can tell the difference.
+- Migrations are additive; old rows keep loading because reads are sanitised
+  (`sanitizeSettings` / `sanitizeLoadouts` fill every missing key from the defaults).
+
+---
+
+## 8. Network model (multiplayer)
+
+```
+client A ─┐  POST sync (8 Hz, one in-flight)   ┌─ room state (memory)
+client B ─┼──────────────────────────────────▶ │  peers, events, seed, phase
+client C ─┘  GET poll (events since cursor)    └─▶ events: hit, kill, down, revive, leave
+```
+
+- Rooms live in the server process's memory (`src/lib/mpServer.ts`); no database, so
+  multiplayer needs no schema and no cleanup job.
+- The room's `seed` is distributed at start, so bots, loot and weather are identical for
+  every client; a client that joins late still agrees because everything derives from it.
+- Movement is client-authoritative (each client publishes its own transform at 8 Hz and
+  peers are interpolated). Damage is **victim-authoritative**: the shooter publishes `hit`,
+  the victim's client clamps and applies it, then publishes `kill`.
+- Consequence, stated plainly: no server authority, no rollback, no anti-cheat. It is a
+  cooperative prototype, and `README.md` and the lobby both say so.
+
+---
+
+## 9. Audio model
+
+```
+synth/recorded cue ──▶ bus gain (sfx | ambience | music | ui) ──▶ master ──▶ limiter ──▶ destination
+                                   └──▶ convolver (outdoor tail) ──▶ sfx bus
+```
+
+- The limiter (compressor, −8 dBFS threshold, 16:1) makes simultaneous gunfire safe; each
+  bus has a user-facing volume, including ambience.
+- Gunshots are 3-D panned by distance/azimuth and culled past a radius; suppressed shots drop
+  their send and level. Footsteps choose their sample set from the surface.
+- Loops (rain, wind, engine) fade with `setTargetAtTime` and are counted by
+  `AudioEngine.activeLoopCount`; `dispose()` stops them all and the soak asserts zero left.
+- Recorded cues are optional: `AUDIO_CUES` defines ids, `manifest.json` maps them to files,
+  `isSafeCuePath` validates the path, and any miss falls back to synthesis **without a
+  request**, so the default build produces no 404s.
+
+---
+
+## 10. Testing model
+
+| Layer | How it is verified |
+|---|---|
+| Pure modules (`src/lib`, `src/game/{zone,weather,loot,weaponsData,inventory,contracts,placement,spatial,utils}`) | `npm test` — 199 checks, 21 suites, real modules |
+| Engine interfaces (`Player`, `Bot`, `VehicleManager`, `PeerRenderer`, `AudioEngine`) | Driven head-lessly through their `*World` interfaces and fakes (`scripts/tests/fakes.ts`) |
+| Whole match | `npm run test:soak` — 5 lifecycles, 10 920 checks: counts, disposal, no NaN |
+| Performance | `npm run bench` — tick cost + spatial before/after |
+| Browser journey | `npm run test:e2e` (Playwright; skips without Chromium) |
+| API + persistence | HTTP probes (`curl`) against `next dev` with PostgreSQL / unreachable DB / no DB |
+| Rendering, feel, mix | **human, in a browser** — unverified by automation, and reported as such |
+
+`scripts/tests/fakes.ts` fakes three boundary surfaces: Web Audio (`FakeAudioContext` with
+parametric events, so automation can be asserted), the peer transport, and storage. Nothing
+else is mocked — the soak runs the shipped `Player`, `Bot`, `LootSystem`, `Zone`, `Weather`
+and `AudioEngine` code.
+
+---
+
+## 11. Where do I add…?
+
+| I want to add | Touch |
+|---|---|
+| a weapon | `src/game/weaponsData.ts` (def + class + camo flags), then `npm test` (weapons suite asserts the table) |
+| an attachment | `weaponsData.ts` + `ATTACHMENT_CLASSES` (keyed by attachment id) + `loadouts.ts` validation |
+| a key binding | `src/lib/keybinds.ts` (`KEY_ACTIONS`), then `Game`/`Player` read it via `bindingHint`/`held` |
+| a HUD look or colour | `src/lib/accessibility.ts` (`HUD_PALETTES`) + a `--*` variable in `globals.css`; never a raw hex |
+| a callout | `CALLOUT_LABELS` (`src/lib/accessibility.ts`) + `game.emitCallout` |
+| a settings field | `DEFAULT_SETTINGS` + `parseSettingsPatch` + `sanitizeSettings` (all in `src/lib/settings.ts`) + the modal row |
+| an API field | `src/lib/validation.ts` reader call in the route, wire type in `src/lib/{profile,matches}.ts`, and a suite |
+| a database column | `src/db/schema.ts` → `npm run db:generate` → additive migration (see CONTRIBUTING §4) |
+| a test | `scripts/tests/suites/<area>.test.ts` + one line in `scripts/tests/run.ts` |
+| a new simulation system | a module in `src/game/` with a `*World` interface for its inputs, wired from `game.ts`, disposed in `Game.dispose`, asserted in the soak |
+
+---
+
+## 12. Quarantine (v2)
+
+`src/engine/**`, `src/components/{Barracks,Gunsmith,Overlays,weaponIcon}.tsx` and
+`src/lib/rooms.ts` are an unfinished second-generation rewrite: a different state model, a
+different renderer wrapper and no HUD wiring. They are excluded from `tsconfig.json` and
+`eslint.config.mjs`, imported by nothing, and kept as reference material for Phase 4.
+
+Ideas have been harvested (the spatial hash and the audio bus layout were re-implemented
+from scratch after reading them); code has not. Do not import them, do not delete them, and
+do not re-create their filenames — the live tree names things around them
+(`Barracks.tsx` → `CareerPanel.tsx`).

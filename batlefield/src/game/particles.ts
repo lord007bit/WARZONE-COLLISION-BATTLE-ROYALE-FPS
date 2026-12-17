@@ -83,11 +83,22 @@ class PointPool {
     color: [number, number, number] | [number, number, number][];
     grav?: number; drag?: number; dir?: THREE.Vector3; dirSpread?: number;
   }) {
+    // One linear scan per particle instead of `find()` + `indexOf()` (which
+    // walked the pool twice), and the palette test is hoisted out of the loop:
+    // an explosion emits ~90 particles and this runs while the frame is hot.
+    const palette = Array.isArray(opts.color[0]) ? (opts.color as [number, number, number][]) : null;
+    const flat = palette ? null : (opts.color as [number, number, number]);
     for (let n = 0; n < opts.count; n++) {
-      const p = this.parts.find((q) => !q.alive);
-      if (!p) return;
+      let i = -1;
+      for (let k = 0; k < this.cap; k++) {
+        if (!this.parts[k].alive) {
+          i = k;
+          break;
+        }
+      }
+      if (i < 0) return;
+      const p = this.parts[i];
       p.alive = true;
-      const i = this.parts.indexOf(p);
       this.pos[i * 3] = x + (Math.random() - 0.5) * opts.spread;
       this.pos[i * 3 + 1] = y + (Math.random() - 0.5) * opts.spread;
       this.pos[i * 3 + 2] = z + (Math.random() - 0.5) * opts.spread;
@@ -110,9 +121,7 @@ class PointPool {
       p.size = opts.size[0] + Math.random() * (opts.size[1] - opts.size[0]);
       p.grav = opts.grav ?? -6;
       p.drag = opts.drag ?? 0.6;
-      const c = Array.isArray(opts.color[0])
-        ? (opts.color as [number, number, number][])[Math.floor(Math.random() * (opts.color as [number, number, number][]).length)]
-        : (opts.color as [number, number, number]);
+      const c = palette ? palette[Math.floor(Math.random() * palette.length)] : flat!;
       p.r = c[0]; p.g = c[1]; p.b = c[2];
       this.size[i] = p.size;
       this.lifeA[i] = 0;

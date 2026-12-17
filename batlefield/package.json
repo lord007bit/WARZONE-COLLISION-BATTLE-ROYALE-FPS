@@ -16,8 +16,11 @@
     "db:generate": "drizzle-kit generate",
     "db:studio": "drizzle-kit studio",
     "db:migrate": "drizzle-kit migrate",
-    "verify:logic": "tsx scripts/verify-logic.ts",
-    "smoke": "node smoke.mjs"
+    "test": "tsx scripts/tests/run.ts",
+    "test:soak": "tsx scripts/soak.ts",
+    "test:e2e": "tsx scripts/e2e.ts",
+    "bench": "tsx scripts/bench.ts",
+    "smoke": "tsx scripts/e2e.ts --smoke"
   },
   "dependencies": {
     "drizzle-orm": "0.45.2",

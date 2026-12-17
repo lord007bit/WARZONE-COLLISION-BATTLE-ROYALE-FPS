@@ -16,6 +16,14 @@
 
 import type { SettingsData } from "../game/types";
 import { DEFAULT_SETTINGS } from "../game/types";
+import {
+  ADS_MODES,
+  COLORBLIND_MODES,
+  adsModeOf,
+  type AdsMode,
+  type ColorblindMode,
+} from "./accessibility";
+import { keybindsEqual, parseKeybinds, sanitizeKeybinds, type Keybinds } from "./keybinds";
 
 export const QUALITY_OPTIONS = ["low", "medium", "high"] as const;
 /**
@@ -28,7 +36,7 @@ export const WEATHER_OPTIONS = ["dynamic", "random", "clear", "rain", "dusk", "f
 /** The options the settings modal offers, in display order. */
 export const WEATHER_CHOICES = ["dynamic", "clear", "rain", "dusk", "fog"] as const;
 
-type NumericKey = "sensitivity" | "fov" | "volumeMaster" | "volumeSfx" | "volumeMusic";
+type NumericKey = "sensitivity" | "fov" | "volumeMaster" | "volumeSfx" | "volumeMusic" | "volumeAmbience";
 
 /** One table drives both the lenient and the strict validator. */
 const NUMERIC_SPEC: readonly { key: NumericKey; min: number; max: number }[] = [
@@ -37,6 +45,7 @@ const NUMERIC_SPEC: readonly { key: NumericKey; min: number; max: number }[] = [
   { key: "volumeMaster", min: 0, max: 1 },
   { key: "volumeSfx", min: 0, max: 1 },
   { key: "volumeMusic", min: 0, max: 1 },
+  { key: "volumeAmbience", min: 0, max: 1 },
 ];
 
 const NUMERIC_KEYS = new Set<string>(NUMERIC_SPEC.map((s) => s.key));
@@ -87,6 +96,19 @@ export function sanitizeSettings(input: unknown): SettingsData {
 
   if (typeof input.invertY === "boolean") out.invertY = input.invertY;
 
+  // ---- Phase 3 accessibility + bindings (all optional in older profiles) ----
+  if (input.adsMode === "hold" || input.adsMode === "toggle") {
+    out.adsMode = adsModeOf(input.adsMode);
+  }
+  const palette = input.colorblind;
+  if (typeof palette === "string" && (COLORBLIND_MODES as readonly string[]).includes(palette)) {
+    out.colorblind = palette as ColorblindMode;
+  }
+  if (typeof input.subtitles === "boolean") out.subtitles = input.subtitles;
+  // Always complete: a corrupt or missing map yields the shipped defaults, so
+  // the player can always move.
+  out.keybinds = sanitizeKeybinds(input.keybinds);
+
   return out;
 }
 
@@ -135,6 +157,36 @@ export function parseSettingsPatch(input: unknown): SettingsParseResult {
     if (key === "invertY") {
       if (typeof raw !== "boolean") return { ok: false, error: "settings.invertY must be a boolean" };
       patch.invertY = raw;
+      continue;
+    }
+
+    if (key === "adsMode") {
+      if (typeof raw !== "string" || !(ADS_MODES as readonly string[]).includes(raw)) {
+        return { ok: false, error: `settings.adsMode must be one of ${ADS_MODES.join(", ")}` };
+      }
+      patch.adsMode = raw as AdsMode;
+      continue;
+    }
+
+    if (key === "colorblind") {
+      if (typeof raw !== "string" || !(COLORBLIND_MODES as readonly string[]).includes(raw)) {
+        return { ok: false, error: `settings.colorblind must be one of ${COLORBLIND_MODES.join(", ")}` };
+      }
+      patch.colorblind = raw as ColorblindMode;
+      continue;
+    }
+
+    if (key === "subtitles") {
+      if (typeof raw !== "boolean") return { ok: false, error: "settings.subtitles must be a boolean" };
+      patch.subtitles = raw;
+      continue;
+    }
+
+    if (key === "keybinds") {
+      const parsed = parseKeybinds(raw);
+      if (!parsed.ok) return { ok: false, error: parsed.error };
+      patch.keybinds = parsed.value;
+      continue;
     }
   }
 
@@ -154,8 +206,13 @@ export function settingsEqual(a: SettingsData, b: SettingsData): boolean {
     a.volumeMaster === b.volumeMaster &&
     a.volumeSfx === b.volumeSfx &&
     a.volumeMusic === b.volumeMusic &&
+    a.volumeAmbience === b.volumeAmbience &&
     a.quality === b.quality &&
     a.invertY === b.invertY &&
-    a.weather === b.weather
+    a.weather === b.weather &&
+    a.adsMode === b.adsMode &&
+    a.colorblind === b.colorblind &&
+    a.subtitles === b.subtitles &&
+    keybindsEqual(a.keybinds, b.keybinds)
   );
 }
