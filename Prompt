@@ -1,0 +1,40 @@
+CREATE: WARZONE COLLISION — BATTLE ROYALE FPS
+Build a complete playable first-person military battle royale game.
+Create the actual game, not a concept presentation.
+BATTLE ROYALE
+Create a large interconnected map containing:
+Downtown districts.
+Industrial facilities.
+Military installations.
+Residential neighborhoods.
+Forests.
+Coastal areas.
+Airports.
+Underground facilities.
+Strategic high-ground locations.
+CORE GAMEPLAY
+Implement:
+First-person weapon combat.
+Parachute deployment.
+Loot collection.
+Weapon rarity and attachments.
+Armor and healing.
+Inventory management.
+Dynamic safe-zone contraction.
+Tactical map and navigation.
+Ground vehicles.
+Contracts and optional objectives.
+Supply drops.
+Squad revival.
+Final-circle battles.
+COMBAT
+Create a diverse weapon arsenal with distinctive firing behavior, recoil, reloads, damage, attachments and weapon customization.
+MATCH STRUCTURE
+Implement solo, duo and squad modes where supported.
+Create intelligent opposing bots with varied difficulty, looting, combat and survival behavior.
+Support actual networked multiplayer if the development environment permits it. Never represent bots as real players.
+QUALITY
+Create detailed environments, convincing weapon animations, realistic sound, dynamic weather, atmospheric lighting and polished combat effects.
+Implement the complete lobby, loadout selection, matchmaking where available, match HUD, death screen, spectator mode, victory screen, progression, settings and save functionality.
+Build a genuine battle royale experience with playable matches from insertion to victory. 
+Put your best of best efforts in it, like I want to see what marvel, pinnacle game you can create. I hope you won't let me down.
