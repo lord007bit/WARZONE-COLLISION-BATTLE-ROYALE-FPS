@@ -1,14 +1,13 @@
 # PROJECT INVENTORY — WARZONE COLLISION: Battle Royale FPS
 
-Snapshot of everything that exists at commit `d4925fe` (branch `arena/de0638a4-warzone-collision-battle-royal`).
+Baseline snapshot at commit `d4925fe`, **updated for Phase 0** (2026-12-17, see `COMPLETION_TRACKER.md` §0).
 Line counts measured with `wc -l`; reachability measured with an import-graph script from `page.tsx`/`layout.tsx`/API routes.
 
-- **Tracked files:** 68 (all in one commit; no branches, tags, migration files, tests, assets or lockfile)
-- **Source files:** 57 `.ts`/`.tsx`, **24,572 lines**
-- **Reachable:** 31 files / 8,470 lines (34.5 %)
-- **Unreachable (dead):** 26 files / 16,102 lines (65.5 %)
-- **Binary/media assets:** **none** (no `public/`, no images, no audio, no 3D models — everything is generated in code)
-- **Node modules / lockfile:** not committed (`.gitignore` does not exist)
+- **Source files:** 57 `.ts`/`.tsx` at baseline, **24,572 lines**; Phase 0 added 3 modules (`next.config.ts`, `drizzle.config.ts`, `src/lib/leaderboard.ts`), rewrote the leaderboard route and deleted the 1-byte `rooms/[code]/sync` route
+- **Reachable:** 31 files / 8,470 lines at baseline, minus the deleted dead route (65.5 % of code was unreachable)
+- **Unreachable (dead):** 26 files / 16,102 lines — now **quarantined** from TypeScript and ESLint rather than compiled
+- **Binary/media assets:** procedural only, except 5 self-hosted WOFF2 fonts (+2 licence texts) in `batlefield/public/fonts/` added in Phase 0
+- **Node modules / lockfile:** `package-lock.json` committed, root `.gitignore` added in Phase 0
 
 ---
 
@@ -123,8 +122,9 @@ Also dead: `src/lib/rooms.ts` (330) — an older room backend superseded by `mpS
 | Path | Lines | Purpose | Status |
 |---|---|---|---|
 | `lib/mpServer.ts` | 276 | In-memory multiplayer store: `MpRoom`/`MpPlayer`/`MpEvent`, `pruneRooms`, `serializeRoom`, `listRooms`, `getRoom`, `createRoom`, `joinRoom`, `quickMatch`, `pushEvent`; rooms live in `globalThis.__wcMpStore` | ✅ used by `/api/multiplayer`, verified live |
-| `lib/rooms.ts` | 330 | Older equivalent (`RoomRecord`, `NetPlayerState`, `summarizeRoom`, `leaveRoom`) | ❌ dead |
-| `db/index.ts` | 24 | `pg` Pool + drizzle, dev-time singleton on `globalThis` | throws if `DATABASE_URL` missing (B-6) |
+| `lib/rooms.ts` | 329 | Older equivalent (`RoomRecord`, `NetPlayerState`, `summarizeRoom`, `leaveRoom`) | 🟠 quarantined (Phase 0) |
+| `db/index.ts` | 65 | Lazy `getDb()` + `isDatabaseConfigured()`; cached pool on `globalThis`; fast-fail timeouts; no import-time throw | ✅ Phase 0 (B-6) |
+| `lib/leaderboard.ts` | 35 | Wire types + `LEADERBOARD_LIMIT` for `GET /api/leaderboard` (dependency-free) | ✅ Phase 0 |
 | `db/schema.ts` | 43 | `profiles` (id, callsign, level, xp, kills, deaths, wins, top_fives, matches_played, damage_dealt, best_placement, settings jsonb, timestamps) and `matches` (uuid, profile_id FK cascade, mode, placement, kills, damage, won, duration_sec, created_at) | no headshots/contracts/revives/accuracy |
 
 ---
@@ -133,14 +133,14 @@ Also dead: `src/lib/rooms.ts` (330) — an older room backend superseded by `mpS
 
 | Method | Route | Body / query | Behaviour |
 |---|---|---|---|
-| GET | `/api/health` | — | `{ok:true}` or 500 |
+| GET | `/api/health` | — | `{ok, configured, error?}`; 200 when reachable, 503 when unset/unreachable |
 | GET | `/api/profile` | `?id=` | `{profile, history[]}` or `{profile:null, history:[], offline:true}` |
 | POST | `/api/profile` | `{id, callsign?, settings?}` | upsert, returns profile |
 | POST | `/api/matches` | `{profileId, mode, placement, kills, damage, won, durationSec, xpGained}` | insert + XP/level/aggregate rollup, returns profile |
-| GET | `/api/leaderboard` | — | **405 (empty file)** |
+| GET | `/api/leaderboard` | — | top 20 by level → XP → wins → kills; `{entries, offline, generatedAt}`; **200 offline** |
 | GET | `/api/multiplayer` | `?action=list` \| `?action=poll&code=&playerId=&since=` | room list / room+events |
 | POST | `/api/multiplayer` | `{action: create\|join\|quickmatch\|leave\|ready\|config\|start\|sync, …}` | room lifecycle + state sync |
-| GET | `/api/rooms/[code]/sync` | — | **405 (empty file)** |
+| ~~`/api/rooms/[code]/sync`~~ | — | deleted in Phase 0 (was a 1-byte file returning 405) |
 
 Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No live caller for multiplayer or leaderboard** — those exist only in dead `engine/game.ts`.
 
@@ -150,14 +150,14 @@ Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No 
 
 | File | State | Notes |
 |---|---|---|
-| `package.json` | 🟠 | name `nextjs-postgresql-template`; scripts `dev/build/start/lint/typecheck`; no `test`; no `engines` |
-| `next.config.js` | ❌ | **TypeScript syntax in `.js`** → build cannot load config (B-1) |
-| `tsconfig.json` | 🟡 | strict, `@/*` alias, includes `**/*.ts(x)` → therefore compiles dead v2 (B-3) |
-| `drizzel.config.json` | ❌ | **misspelled** (`drizzle.config.json` expected), hardcoded DB URL with password (B-6, S-5) |
-| `eslint.config.mjs` | ✅ | flat config, `eslint-config-next/core-web-vitals`, ignores `.next/out/build` |
+| `package.json` | ✅ | name `warzone-collision` v0.1.0, `engines.node >=20.9`, scripts `dev/build/start/lint/typecheck/db:push/db:generate/db:studio/smoke` |
+| `next.config.ts` | ✅ | Typed config, `poweredByHeader: false`; keyword/parse bug from B-1 fixed |
+| `tsconfig.json` | ✅ | strict, `@/*` alias, **quarantines v2** in `exclude` (B-3) |
+| `drizzle.config.ts` | ✅ | Typed config, schema `./src/db/schema.ts`, `out: ./drizzle`, URL from `process.env.DATABASE_URL` via `dotenv/config` (B-6, S-5 fixed) |
+| `eslint.config.mjs` | ✅ | flat config, `eslint-config-next/core-web-vitals`, ignores build output + quarantined v2 |
 | `postcss.config.mjs` | ✅ | `@tailwindcss/postcss` |
-| `.gitignore` | ⛔ | **missing** |
-| `.env` / `.env.example` | ⛔ | **missing**; `DATABASE_URL` required and undocumented |
+| `.gitignore` | ✅ | root-level; ignores deps, Next output, env files, logs, test artifacts |
+| `.env` / `.env.example` | ✅ | `.env` ignored; `batlefield/.env.example` documents `DATABASE_URL` and offline mode |
 | `smoke.mjs` | 🟡 | Playwright walkthrough: lobby → deploy → jump → chute → land → move/shoot → map → midgame; writes `/tmp/shot-*.png`; exits non-zero on console errors. **Not a test suite**, needs a browser |
 
 ---
@@ -186,7 +186,7 @@ Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No 
 | Map art | 2D canvas painting | `game.drawMap()` |
 | Icons | `lucide-react` | throughout |
 
-There is **no image, audio, font, model or video file in the repository** — so there are no missing-asset 404s to fix, and no asset pipeline to repair. This also means the brief's "realistic sound" cannot exceed procedural synthesis until assets are introduced (decision D4).
+There are **no image, audio, model or video assets** — so there are no missing-asset 404s to fix, and no art pipeline to repair. The only binaries are the five self-hosted WOFF2 fonts (+ licences) added in Phase 0. This also means the brief's "realistic sound" cannot exceed procedural synthesis until audio assets are introduced (decision D4).
 
 ---
 

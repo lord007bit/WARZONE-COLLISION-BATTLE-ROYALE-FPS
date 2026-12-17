@@ -69,8 +69,6 @@ export default function GameApp() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [lastMode, setLastMode] = useState<SquadMode>("solo");
   const flashId = useRef(1);
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
 
   // ---------- profile ----------
   useEffect(() => {

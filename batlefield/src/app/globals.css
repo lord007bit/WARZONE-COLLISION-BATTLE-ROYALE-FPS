@@ -1,6 +1,56 @@
 @import "tailwindcss";
 
+/* ---------------------------------------------------------------------------
+   Fonts — self-hosted from public/fonts so the game builds and runs with no
+   network access (the previous `next/font/google` setup failed the production
+   build whenever fonts.googleapis.com was unreachable). The family names are
+   the real ones, which also keeps the canvas-rendered tactical map legend
+   (`ctx.font = "600 13px 'Rajdhani', sans-serif"`) rendering correctly.
+   Source + licence: see public/fonts/README.md (SIL OFL 1.1).
+   --------------------------------------------------------------------------- */
+@font-face {
+  font-family: "Black Ops One";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/black-ops-one-latin-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Rajdhani";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/rajdhani-latin-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Rajdhani";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/rajdhani-latin-500.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Rajdhani";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/rajdhani-latin-600.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Rajdhani";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/rajdhani-latin-700.woff2") format("woff2");
+}
+
 :root {
+  --font-display: "Black Ops One", "Arial Black", system-ui, sans-serif;
+  --font-body: "Rajdhani", system-ui, sans-serif;
   --hazard: #ffd23f;
   --danger: #ff453a;
   --good: #3aff72;
@@ -14,13 +64,13 @@ body {
   height: 100%;
   background: #06080a;
   color: #e8ecef;
-  font-family: var(--font-body), system-ui, sans-serif;
+  font-family: var(--font-body);
   overflow: hidden;
   user-select: none;
 }
 
 .font-display {
-  font-family: var(--font-display), sans-serif;
+  font-family: var(--font-display);
   letter-spacing: 0.04em;
 }
 
@@ -81,7 +131,7 @@ canvas.game-canvas {
 /* ---------- buttons ---------- */
 .btn-deploy {
   position: relative;
-  font-family: var(--font-display), sans-serif;
+  font-family: var(--font-display);
   background: var(--hazard);
   color: #141414;
   letter-spacing: 0.12em;
