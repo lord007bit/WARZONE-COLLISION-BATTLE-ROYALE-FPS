@@ -1,0 +1,236 @@
+"use client";
+
+import { useState } from "react";
+import {
+  User, Users, UsersRound, Settings, Trophy, Crosshair, Target, Skull,
+  ChevronRight, Pencil, Check, Medal, Clock, Bot, Keyboard,
+} from "lucide-react";
+import { SquadMode } from "@/game/types";
+import { ProfileState, HistoryItem } from "./GameApp";
+import { audio } from "@/game/audio";
+
+interface Props {
+  profile: ProfileState | null;
+  history: HistoryItem[];
+  onDeploy: (mode: SquadMode) => void;
+  onOpenSettings: () => void;
+  onSaveCallsign: (cs: string) => void;
+}
+
+const MODES: { id: SquadMode; name: string; icon: typeof User; desc: string; count: string }[] = [
+  { id: "solo", name: "SOLO", icon: User, desc: "60 operators. Every gun for themselves.", count: "60 COMBATANTS" },
+  { id: "duo", name: "DUO", icon: Users, desc: "You + 1 AI squadmate. Revive each other.", count: "30 TEAMS" },
+  { id: "squad", name: "SQUAD", icon: UsersRound, desc: "You + 3 AI squadmates. Full fireteam.", count: "15 SQUADS" },
+];
+
+export default function Lobby({ profile, history, onDeploy, onOpenSettings, onSaveCallsign }: Props) {
+  const [mode, setMode] = useState<SquadMode>("squad");
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
+  const [deploying, setDeploying] = useState(false);
+
+  const lvl = profile?.level ?? 1;
+  const xpPct = profile ? Math.min(100, Math.round((profile.xp / profile.xpForLevel) * 100)) : 0;
+  const kd = profile && profile.deaths > 0 ? (profile.kills / profile.deaths).toFixed(2) : String(profile?.kills ?? 0);
+
+  const startEdit = () => {
+    setNameDraft(profile?.callsign ?? "");
+    setEditingName(true);
+  };
+  const commitEdit = () => {
+    const cs = nameDraft.trim().slice(0, 14).toUpperCase();
+    if (cs) onSaveCallsign(cs);
+    setEditingName(false);
+  };
+
+  const handleDeploy = () => {
+    if (deploying) return;
+    setDeploying(true);
+    setTimeout(() => {
+      onDeploy(mode);
+      setDeploying(false);
+    }, 1400);
+  };
+
+  return (
+    <div className="absolute inset-0 z-30 flex fade-in">
+      {/* gradient wash */}
+      <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/55 to-black/25 pointer-events-none" />
+
+      {/* ============ LEFT: title + modes ============ */}
+      <div className="relative flex-1 flex flex-col justify-between p-10 lg:p-14">
+        <div className="rise-in">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="h-[2px] w-10 bg-[var(--hazard)]" />
+            <span className="text-[11px] tracking-[0.35em] text-[var(--hazard)] font-semibold">
+              TACTICAL OPERATION // SEASON 01
+            </span>
+          </div>
+          <h1 className="font-display leading-[0.92] text-[64px] lg:text-[92px] text-stroke">
+            WARZONE
+            <br />
+            <span className="text-[var(--hazard)]">COLLISION</span>
+          </h1>
+          <p className="mt-4 max-w-md text-white/60 text-[15px] leading-relaxed">
+            60 combatants drop onto a contested island — downtown towers, military bunkers,
+            a storm-lashed coast. Loot fast, rotate smart, and be the last one breathing.
+          </p>
+        </div>
+
+        <div className="rise-in" style={{ animationDelay: "0.12s" }}>
+          <div className="text-[11px] tracking-[0.3em] text-white/40 mb-3 font-semibold">SELECT DEPLOYMENT</div>
+          <div className="grid grid-cols-3 gap-3 max-w-2xl">
+            {MODES.map((m) => {
+              const Icon = m.icon;
+              return (
+                <button
+                  key={m.id}
+                  onClick={() => { setMode(m.id); audio.uiClick(); }}
+                  className={`mode-card clip-corner p-4 text-left ${mode === m.id ? "active" : ""}`}
+                >
+                  <Icon size={22} className={mode === m.id ? "text-[var(--hazard)]" : "text-white/50"} />
+                  <div className="font-display text-lg mt-2 tracking-wider">{m.name}</div>
+                  <div className="text-[11px] text-white/45 mt-1 leading-snug">{m.desc}</div>
+                  <div className="text-[10px] tracking-widest text-[var(--hazard)]/80 mt-2 font-semibold">{m.count}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            onClick={handleDeploy}
+            disabled={deploying}
+            className="btn-deploy clip-corner deploy-pulse mt-6 px-12 py-4 text-xl flex items-center gap-3 disabled:opacity-80"
+          >
+            {deploying ? (
+              <>
+                <span className="w-24 h-2 bg-black/20 overflow-hidden rounded">
+                  <span className="block w-8 h-full bg-black load-slide" />
+                </span>
+                INSERTING…
+              </>
+            ) : (
+              <>
+                DEPLOY <ChevronRight size={22} strokeWidth={3} />
+              </>
+            )}
+          </button>
+
+          <div className="mt-6 flex items-center gap-2 text-[11px] text-white/40">
+            <Bot size={13} className="text-[var(--info)]" />
+            <span>All 59 opposing combatants and any squadmates are <b className="text-white/60">AI-controlled</b>. No real players in this build.</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-5 text-[11px] text-white/35 tracking-wider rise-in" style={{ animationDelay: "0.2s" }}>
+          <span className="flex items-center gap-1.5"><Keyboard size={13} /> WASD MOVE</span>
+          <span>SHIFT SPRINT</span>
+          <span>E LOOT</span>
+          <span>F VEHICLE / REVIVE</span>
+          <span>M MAP</span>
+          <span>G GRENADE</span>
+          <span>4/5/6 ARMOR & MEDS</span>
+        </div>
+      </div>
+
+      {/* ============ RIGHT: operator panel ============ */}
+      <div className="relative w-[340px] p-8 lg:p-10 flex flex-col gap-4 rise-in" style={{ animationDelay: "0.08s" }}>
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] tracking-[0.3em] text-white/40 font-semibold">OPERATOR</span>
+          <button onClick={onOpenSettings} className="btn-ghost clip-corner p-2" aria-label="Settings">
+            <Settings size={16} />
+          </button>
+        </div>
+
+        {/* callsign */}
+        <div className="panel clip-corner p-4">
+          {editingName ? (
+            <div className="flex items-center gap-2">
+              <input
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                maxLength={14}
+                autoFocus
+                onKeyDown={(e) => e.key === "Enter" && commitEdit()}
+                className="bg-white/10 px-2 py-1 text-lg font-bold tracking-wider outline-none w-full uppercase"
+              />
+              <button onClick={commitEdit} className="btn-ghost p-1.5"><Check size={16} /></button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="font-display text-2xl tracking-wider">{profile?.callsign ?? "…"}</div>
+                <div className="text-[10px] tracking-[0.25em] text-white/40 mt-0.5">CALLSIGN</div>
+              </div>
+              <button onClick={startEdit} className="btn-ghost p-2" aria-label="Edit callsign">
+                <Pencil size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* level */}
+        <div className="panel clip-corner p-4 flex items-center gap-4">
+          <div
+            className="level-ring w-[72px] h-[72px] rounded-full flex items-center justify-center shrink-0"
+            style={{ "--p": xpPct } as React.CSSProperties}
+          >
+            <div className="w-[60px] h-[60px] rounded-full bg-[#0b0f0c] flex flex-col items-center justify-center">
+              <span className="font-display text-xl leading-none">{lvl}</span>
+              <span className="text-[8px] tracking-widest text-white/40">LEVEL</span>
+            </div>
+          </div>
+          <div className="flex-1">
+            <div className="flex justify-between text-[11px] text-white/50 mb-1">
+              <span>XP {profile?.xp ?? 0}</span>
+              <span>{profile?.xpForLevel ?? 800}</span>
+            </div>
+            <div className="h-1.5 bg-white/10 overflow-hidden">
+              <div className="h-full bg-[var(--hazard)] transition-all" style={{ width: `${xpPct}%` }} />
+            </div>
+            <div className="text-[10px] text-white/35 mt-1.5">Earn XP from eliminations, placement & contracts</div>
+          </div>
+        </div>
+
+        {/* stats grid */}
+        <div className="grid grid-cols-2 gap-2">
+          {[
+            { icon: Trophy, label: "WINS", value: profile?.wins ?? 0, color: "text-[var(--hazard)]" },
+            { icon: Medal, label: "TOP 5", value: profile?.topFives ?? 0, color: "text-[var(--info)]" },
+            { icon: Skull, label: "ELIMS", value: profile?.kills ?? 0, color: "text-red-400" },
+            { icon: Target, label: "K/D", value: kd, color: "text-[var(--good)]" },
+            { icon: Crosshair, label: "MATCHES", value: profile?.matchesPlayed ?? 0, color: "text-white/70" },
+            { icon: Clock, label: "BEST", value: profile?.bestPlacement ? `#${profile.bestPlacement}` : "—", color: "text-white/70" },
+          ].map((s) => (
+            <div key={s.label} className="panel clip-corner px-3 py-2.5 flex items-center gap-2.5">
+              <s.icon size={16} className={s.color} />
+              <div>
+                <div className="font-display text-base leading-none">{s.value}</div>
+                <div className="text-[9px] tracking-widest text-white/40 mt-0.5">{s.label}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* history */}
+        <div className="panel clip-corner p-3 flex-1 min-h-[120px]">
+          <div className="text-[10px] tracking-[0.25em] text-white/40 font-semibold mb-2 px-1">RECENT OPERATIONS</div>
+          {history.length === 0 && (
+            <div className="text-white/30 text-xs px-1 py-4 text-center">No operations on record. Deploy to begin your service history.</div>
+          )}
+          <div className="flex flex-col gap-1 max-h-[220px] overflow-y-auto">
+            {history.map((h) => (
+              <div key={h.id} className={`hist-row ${h.won ? "win" : ""} flex items-center justify-between px-2 py-1.5 bg-white/[0.03] text-xs`}>
+                <span className="uppercase tracking-wider text-white/60">{h.mode}</span>
+                <span className={h.won ? "text-[var(--hazard)] font-bold" : "text-white/70"}>
+                  {h.won ? "VICTORY" : `#${h.placement}`}
+                </span>
+                <span className="text-white/40">{h.kills} elims</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,1077 @@
+// ============================================================
+// WORLD — island terrain, districts, structures, colliders
+// ============================================================
+import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { AABB, clamp, lerp, fbm2, rayAABB, mulberry32 } from "./utils";
+
+export const MAP_SIZE = 1200;
+export const ISLAND_R = 555;
+export const WATER_Y = 0;
+
+const smooth01 = (t: number) => t * t * (3 - 2 * t);
+const sstep = (a: number, b: number, x: number) =>
+  smooth01(clamp((x - a) / (b - a), 0, 1));
+
+function gauss(x: number, z: number, cx: number, cz: number, s: number) {
+  const dx = x - cx;
+  const dz = z - cz;
+  return Math.exp(-(dx * dx + dz * dz) / (2 * s * s));
+}
+
+// ---------------- districts ----------------
+export interface POI {
+  name: string;
+  x: number;
+  z: number;
+}
+export const POIS: POI[] = [
+  { name: "DOWNTOWN", x: -250, z: -150 },
+  { name: "INDUSTRIAL PORT", x: 260, z: -80 },
+  { name: "MILITARY BASE", x: -280, z: 260 },
+  { name: "BUNKER 07", x: -300, z: 250 },
+  { name: "HILLSIDE HOMES", x: 0, z: 300 },
+  { name: "AIRPORT", x: 350, z: 300 },
+  { name: "PINE FOREST", x: 0, z: -320 },
+  { name: "VERDANSK HEIGHTS", x: 300, z: -350 },
+  { name: "RADAR STATION", x: -400, z: -320 },
+  { name: "LIGHTHOUSE POINT", x: -500, z: 60 },
+];
+
+interface FlatRect { cx: number; cz: number; hw: number; hd: number; h: number; feather: number; }
+const FLATS: FlatRect[] = [
+  { cx: -250, cz: -150, hw: 115, hd: 115, h: 5, feather: 45 },
+  { cx: 260, cz: -80, hw: 125, hd: 95, h: 4, feather: 45 },
+  { cx: -280, cz: 260, hw: 135, hd: 115, h: 6, feather: 45 },
+  { cx: 0, cz: 300, hw: 115, hd: 85, h: 5.5, feather: 40 },
+  { cx: 350, cz: 300, hw: 155, hd: 115, h: 5, feather: 45 },
+  { cx: -400, cz: -320, hw: 60, hd: 60, h: 20, feather: 40 },
+  { cx: -500, cz: 60, hw: 35, hd: 35, h: 8, feather: 30 },
+];
+
+// bunker pit geometry
+const PIT = { x0: -316, x1: -284, z0: 239, z1: 261, floor: 0.6 };
+const RAMP = { x0: -284, x1: -262, z0: 245, z1: 255 }; // descends west into pit
+
+export function terrainHeight(x: number, z: number): number {
+  const d = Math.hypot(x, z);
+  const edge = 1 - sstep(ISLAND_R * 0.84, ISLAND_R * 1.02, d);
+  if (edge <= 0.001) return -6;
+  let h = 3.2;
+  h += fbm2(x * 0.0045 + 10, z * 0.0045 + 10, 3) * 7;
+  h += fbm2(x * 0.02 + 3, z * 0.02 + 7, 2) * 1.1;
+  h += gauss(x, z, 300, -350, 150) * 46;
+  h += gauss(x, z, -400, -320, 110) * 16;
+  h += gauss(x, z, -500, 60, 70) * 6;
+  for (const f of FLATS) {
+    const dx = Math.abs(x - f.cx) - f.hw;
+    const dz = Math.abs(z - f.cz) - f.hd;
+    const dist = Math.max(dx, dz);
+    if (dist < f.feather) {
+      const t = dist <= 0 ? 1 : 1 - dist / f.feather;
+      h = lerp(h, f.h, smooth01(t) * 0.96);
+    }
+  }
+  h = h * edge + -6 * (1 - edge);
+  // bunker pit
+  if (x > PIT.x0 - 2 && x < PIT.x1 + 2 && z > PIT.z0 - 2 && z < PIT.z1 + 2) {
+    const fx = Math.min(sstep(PIT.x0 - 2, PIT.x0 + 1.5, x), 1 - sstep(PIT.x1 - 1.5, PIT.x1 + 2, x));
+    const fz = Math.min(sstep(PIT.z0 - 2, PIT.z0 + 1.5, z), 1 - sstep(PIT.z1 - 1.5, PIT.z1 + 2, z));
+    const k = Math.min(fx, fz);
+    h = lerp(h, PIT.floor, k);
+  }
+  // ramp corridor (descends from east surface to pit floor)
+  if (x >= PIT.x1 && x <= RAMP.x1 && z >= RAMP.z0 && z <= RAMP.z1) {
+    const t = clamp(1 - (x - PIT.x1) / (RAMP.x1 - PIT.x1), 0, 1);
+    h = lerp(6, PIT.floor, smooth01(t));
+  }
+  return h;
+}
+
+// roads (asphalt strips painted + used for surface checks)
+export const ROADS: [number, number, number, number][] = [
+  [-250, -150, 260, -80],   // downtown -> industrial
+  [260, -80, 350, 300],     // industrial -> airport
+  [350, 300, 0, 300],       // airport -> residential
+  [0, 300, -280, 260],      // residential -> military
+  [-280, 260, -500, 60],    // military -> lighthouse
+  [-500, 60, -400, -320],   // lighthouse -> radar
+  [-400, -320, 0, -320],    // radar -> forest
+  [0, -320, -250, -150],    // forest -> downtown
+  [0, -320, 300, -350],     // forest -> heights
+  [300, -350, 260, -80],    // heights -> industrial
+  [0, 300, 0, -320],        // north-south spine
+  [-250, -150, -280, 260],  // downtown -> military
+];
+
+function distToRoad(x: number, z: number): number {
+  let best = Infinity;
+  for (const [x1, z1, x2, z2] of ROADS) {
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const len2 = dx * dx + dz * dz;
+    let t = ((x - x1) * dx + (z - z1) * dz) / len2;
+    t = clamp(t, 0, 1);
+    const px = x1 + dx * t;
+    const pz = z1 + dz * t;
+    const d = Math.hypot(x - px, z - pz);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+export type Surface = "grass" | "hard" | "sand" | "water";
+export function surfaceAt(x: number, z: number): Surface {
+  const h = terrainHeight(x, z);
+  if (h < WATER_Y + 0.15) return "water";
+  if (h < 2.0) return "sand";
+  for (const f of FLATS) {
+    if (Math.abs(x - f.cx) < f.hw && Math.abs(z - f.cz) < f.hd) {
+      if (f.h <= 6 && (f.cx === 0 && f.cz === 300)) return "grass";
+      return "hard";
+    }
+  }
+  if (distToRoad(x, z) < 5) return "hard";
+  return "grass";
+}
+
+export interface LootSpawn {
+  x: number; y: number; z: number;
+  tier: 1 | 2 | 3;
+  indoor: boolean;
+}
+
+export interface VehicleSpawn { x: number; z: number; rot: number; kind: "truck" | "buggy"; }
+
+export interface Explosive { aabb: AABB; hp: number; pos: THREE.Vector3; mesh?: THREE.Object3D; dead: boolean; }
+
+// ============================================================
+export class World {
+  group = new THREE.Group();
+  colliders: AABB[] = [];
+  grid = new Map<string, number[]>();
+  lootSpawns: LootSpawn[] = [];
+  vehicleSpawns: VehicleSpawn[] = [];
+  explosives: Explosive[] = [];
+  mapCanvas: HTMLCanvasElement;
+  windowMat!: THREE.MeshStandardMaterial;
+  lampMat!: THREE.MeshStandardMaterial;
+  waterMat!: THREE.MeshStandardMaterial;
+  treeMeshes: THREE.InstancedMesh[] = [];
+  private rng = mulberry32(1337);
+
+  constructor() {
+    this.mapCanvas = document.createElement("canvas");
+  }
+
+  // -------- collider broadphase --------
+  private gridKey(cx: number, cz: number) { return cx + ":" + cz; }
+  addCollider(a: AABB) {
+    this.colliders.push(a);
+    const cs = 40;
+    const x0 = Math.floor(a.min.x / cs);
+    const x1 = Math.floor(a.max.x / cs);
+    const z0 = Math.floor(a.min.z / cs);
+    const z1 = Math.floor(a.max.z / cs);
+    const idx = this.colliders.length - 1;
+    for (let cx = x0; cx <= x1; cx++)
+      for (let cz = z0; cz <= z1; cz++) {
+        const k = this.gridKey(cx, cz);
+        let arr = this.grid.get(k);
+        if (!arr) { arr = []; this.grid.set(k, arr); }
+        arr.push(idx);
+      }
+  }
+
+  collidersNear(x: number, z: number, r: number, out: number[]): number[] {
+    out.length = 0;
+    const cs = 40;
+    const x0 = Math.floor((x - r) / cs);
+    const x1 = Math.floor((x + r) / cs);
+    const z0 = Math.floor((z - r) / cs);
+    const z1 = Math.floor((z + r) / cs);
+    const seen = new Set<number>();
+    for (let cx = x0; cx <= x1; cx++)
+      for (let cz = z0; cz <= z1; cz++) {
+        const arr = this.grid.get(this.gridKey(cx, cz));
+        if (!arr) continue;
+        for (const i of arr) if (!seen.has(i)) { seen.add(i); out.push(i); }
+      }
+    return out;
+  }
+
+  // ray vs world (colliders + terrain). returns {t, aabb?} 
+  raycast(ro: THREE.Vector3, rd: THREE.Vector3, maxT: number): { t: number; aabb?: AABB } {
+    let bestT = Infinity;
+    let bestA: AABB | undefined;
+    // walk grid along segment bounds
+    const midX = ro.x + rd.x * maxT * 0.5;
+    const midZ = ro.z + rd.z * maxT * 0.5;
+    const r = maxT * 0.5 + 2;
+    const idxs = this.collidersNear(midX, midZ, r, this._tmpIdx);
+    for (const i of idxs) {
+      const t = rayAABB(ro, rd, this.colliders[i], Math.min(bestT, maxT));
+      if (t < bestT) { bestT = t; bestA = this.colliders[i]; }
+    }
+    // terrain march (skipped for rays that can't hit terrain)
+    const skipTerrain = rd.y > 0.02 && ro.y > 66;
+    if (!skipTerrain) {
+      const step = 2.5;
+      const limit = Math.min(bestT, maxT, rd.y > 0.02 ? Math.max(0, (70 - ro.y) / rd.y) : maxT);
+      for (let t = step; t < limit; t += step) {
+        const px = ro.x + rd.x * t;
+        const py = ro.y + rd.y * t;
+        const pz = ro.z + rd.z * t;
+        const dy = py - terrainHeight(px, pz);
+        if (dy <= 0) {
+          // bisect refine
+          let lo = t - step;
+          let hi = t;
+          for (let i = 0; i < 5; i++) {
+            const m = (lo + hi) / 2;
+            const my = ro.y + rd.y * m - terrainHeight(ro.x + rd.x * m, ro.z + rd.z * m);
+            if (my <= 0) hi = m; else lo = m;
+          }
+          if (hi < bestT) { bestT = hi; bestA = undefined; }
+          break;
+        }
+      }
+    }
+    return bestA !== undefined || bestT < Infinity ? { t: bestT, aabb: bestA } : { t: Infinity };
+  }
+  private _tmpIdx: number[] = [];
+
+  groundHeight(x: number, z: number, footY: number, step = 0.55): number {
+    let g = terrainHeight(x, z);
+    const idxs = this.collidersNear(x, z, 1.2, this._tmpIdx);
+    for (const i of idxs) {
+      const c = this.colliders[i];
+      if (
+        x > c.min.x - 0.28 && x < c.max.x + 0.28 &&
+        z > c.min.z - 0.28 && z < c.max.z + 0.28 &&
+        c.max.y <= footY + step && c.max.y > g
+      ) {
+        g = c.max.y;
+      }
+    }
+    return g;
+  }
+
+  // ================= BUILD =================
+  build(quality: string) {
+    this.buildTerrain();
+    this.buildWater();
+    this.buildDistricts();
+    this.buildForest(quality);
+    this.paintMapCanvas();
+  }
+
+  private terrainCache: HTMLCanvasElement | null = null;
+
+  // ---------- terrain ----------
+  private buildTerrain() {
+    const segs = 200;
+    const geo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE, segs, segs);
+    geo.rotateX(-Math.PI / 2);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const z = pos.getZ(i);
+      pos.setY(i, terrainHeight(x, z));
+    }
+    geo.computeVertexNormals();
+    this.terrainCache = this.renderTerrainTexture(1024);
+    const tex = new THREE.CanvasTexture(this.terrainCache);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95, metalness: 0 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.receiveShadow = true;
+    this.group.add(mesh);
+  }
+
+  private renderTerrainTexture(res: number): HTMLCanvasElement {
+    const cv = document.createElement("canvas");
+    cv.width = res;
+    cv.height = res;
+    const ctx = cv.getContext("2d")!;
+    const img = ctx.createImageData(res, res);
+    const d = img.data;
+    for (let py = 0; py < res; py++) {
+      for (let px = 0; px < res; px++) {
+        const x = (px / res - 0.5) * MAP_SIZE;
+        const z = (py / res - 0.5) * MAP_SIZE;
+        const h = terrainHeight(x, z);
+        const n = fbm2(x * 0.05, z * 0.05, 2) * 0.5 + 0.5;
+        let r = 86, g = 102, b = 54; // grass
+        if (h < WATER_Y + 0.2) { r = 30; g = 60; b = 80; }
+        else if (h < 2.2) { r = 176; g = 158; b = 110; } // sand
+        else if (h > 34) { r = 110; g = 110; b = 108; } // rock
+        else if (h > 26) { r = 96; g = 100; b = 82; }
+        const shade = 0.85 + n * 0.3;
+        const i = (py * res + px) * 4;
+        d[i] = r * shade;
+        d[i + 1] = g * shade;
+        d[i + 2] = b * shade;
+        d[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const toPx = (x: number, z: number): [number, number] => [
+      (x / MAP_SIZE + 0.5) * res,
+      (z / MAP_SIZE + 0.5) * res,
+    ];
+    // district concrete
+    ctx.fillStyle = "rgba(70,72,74,0.85)";
+    for (const f of FLATS) {
+      if (f.cx === 0 && f.cz === 300) continue; // residential stays grassy-ish
+      if (f.h > 10) continue;
+      const [px, py] = toPx(f.cx - f.hw, f.cz - f.hd);
+      ctx.fillRect(px, py, ((f.hw * 2) / MAP_SIZE) * res, ((f.hd * 2) / MAP_SIZE) * res);
+    }
+    // roads
+    ctx.strokeStyle = "#242628";
+    ctx.lineCap = "round";
+    ctx.lineWidth = (9 / MAP_SIZE) * res;
+    for (const [x1, z1, x2, z2] of ROADS) {
+      const [ax, ay] = toPx(x1, z1);
+      const [bx, by] = toPx(x2, z2);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    }
+    ctx.strokeStyle = "#c8b25a";
+    ctx.lineWidth = Math.max(1, (0.5 / MAP_SIZE) * res);
+    ctx.setLineDash([6, 6]);
+    for (const [x1, z1, x2, z2] of ROADS) {
+      const [ax, ay] = toPx(x1, z1);
+      const [bx, by] = toPx(x2, z2);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    // runway
+    const [rx, ry] = toPx(350 - 130, 285 - 14);
+    ctx.fillStyle = "#1d1f21";
+    ctx.fillRect(rx, ry, (260 / MAP_SIZE) * res, (28 / MAP_SIZE) * res);
+    ctx.fillStyle = "#e8e8e8";
+    for (let i = 0; i < 12; i++) {
+      const [mx] = toPx(350 - 120 + i * 20, 285);
+      const [, my] = toPx(0, 285);
+      ctx.fillRect(mx, my - 1, (10 / MAP_SIZE) * res, 2);
+    }
+    // bunker pit shading
+    const [bx2, by2] = toPx(PIT.x0, PIT.z0);
+    ctx.fillStyle = "rgba(20,22,24,0.9)";
+    ctx.fillRect(bx2, by2, ((PIT.x1 - PIT.x0) / MAP_SIZE) * res, ((PIT.z1 - PIT.z0) / MAP_SIZE) * res);
+    return cv;
+  }
+
+  private buildWater() {
+    const geo = new THREE.PlaneGeometry(3600, 3600, 1, 1);
+    geo.rotateX(-Math.PI / 2);
+    this.waterMat = new THREE.MeshStandardMaterial({
+      color: 0x1b4d66,
+      roughness: 0.25,
+      metalness: 0.35,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const mesh = new THREE.Mesh(geo, this.waterMat);
+    mesh.position.y = WATER_Y - 0.05;
+    this.group.add(mesh);
+  }
+
+  // ---------- shared builder ----------
+  private matCache = new Map<string, THREE.MeshStandardMaterial>();
+  private mat(color: number, rough = 0.9, metal = 0.05, emissive = 0, emissiveInt = 0): THREE.MeshStandardMaterial {
+    const key = `${color}|${rough}|${metal}|${emissive}|${emissiveInt}`;
+    let m = this.matCache.get(key);
+    if (!m) {
+      m = new THREE.MeshStandardMaterial({
+        color, roughness: rough, metalness: metal,
+        emissive, emissiveIntensity: emissiveInt,
+      });
+      this.matCache.set(key, m);
+    }
+    return m;
+  }
+
+  private bag = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  private box(mat: THREE.Material, x: number, y: number, z: number, w: number, h: number, d: number, ry = 0, collide = true, tag?: string) {
+    const g = new THREE.BoxGeometry(w, h, d);
+    if (ry) g.rotateY(ry);
+    g.translate(x, y + h / 2, z);
+    let arr = this.bag.get(mat);
+    if (!arr) { arr = []; this.bag.set(mat, arr); }
+    arr.push(g);
+    if (collide) {
+      if (Math.abs(ry) > 0.01) {
+        // conservative AABB for rotated box
+        const c = Math.abs(Math.cos(ry));
+        const s = Math.abs(Math.sin(ry));
+        const ew = w * c + d * s;
+        const ed = w * s + d * c;
+        this.addCollider({
+          min: new THREE.Vector3(x - ew / 2, y, z - ed / 2),
+          max: new THREE.Vector3(x + ew / 2, y + h, z + ed / 2),
+          tag,
+        });
+      } else {
+        this.addCollider({
+          min: new THREE.Vector3(x - w / 2, y, z - d / 2),
+          max: new THREE.Vector3(x + w / 2, y + h, z + d / 2),
+          tag,
+        });
+      }
+    }
+  }
+
+  private cyl(mat: THREE.Material, x: number, y: number, z: number, r: number, h: number, collide = true, tag?: string) {
+    const g = new THREE.CylinderGeometry(r, r, h, 10);
+    g.translate(x, y + h / 2, z);
+    let arr = this.bag.get(mat);
+    if (!arr) { arr = []; this.bag.set(mat, arr); }
+    arr.push(g);
+    if (collide)
+      this.addCollider({
+        min: new THREE.Vector3(x - r, y, z - r),
+        max: new THREE.Vector3(x + r, y + h, z + r),
+        tag,
+      });
+  }
+
+  private flushBag(shadows: boolean) {
+    for (const [mat, geos] of this.bag) {
+      // normalize: all geometries non-indexed so merge never fails
+      const norm = geos.map((g) => (g.index ? g.toNonIndexed() : g));
+      const merged = mergeGeometries(norm, false);
+      if (!merged) continue;
+      const mesh = new THREE.Mesh(merged, mat);
+      mesh.castShadow = shadows;
+      mesh.receiveShadow = true;
+      this.group.add(mesh);
+      for (const g of geos) g.dispose();
+    }
+    this.bag.clear();
+  }
+
+  private addLoot(x: number, z: number, tier: 1 | 2 | 3, indoor = false, yOff = 0) {
+    const y = yOff > 0 ? yOff : terrainHeight(x, z) + 0.05;
+    this.lootSpawns.push({ x, y: y + 0.25, z, tier, indoor });
+  }
+
+  // standalone explosive (mesh can be hidden on detonation)
+  private explosiveBarrel(mat: THREE.Material, x: number, y: number, z: number, r: number, h: number, hp: number) {
+    const geo = new THREE.CylinderGeometry(r, r, h, 12);
+    const mesh = new THREE.Mesh(geo, mat.clone());
+    mesh.position.set(x, y + h / 2, z);
+    mesh.castShadow = true;
+    this.group.add(mesh);
+    const aabb: AABB = {
+      min: new THREE.Vector3(x - r, y, z - r),
+      max: new THREE.Vector3(x + r, y + h, z + r),
+      tag: "fuel",
+    };
+    this.addCollider(aabb);
+    this.explosives.push({ aabb, hp, pos: new THREE.Vector3(x, y + h / 2, z), mesh, dead: false });
+  }
+
+  // ---------- districts ----------
+  private buildDistricts() {
+    const rng = this.rng;
+    this.windowMat = new THREE.MeshStandardMaterial({
+      color: 0x11151c, roughness: 0.3, metalness: 0.4,
+      emissive: 0xffc37a, emissiveIntensity: 0.04,
+    });
+    this.lampMat = new THREE.MeshStandardMaterial({
+      color: 0x222222, emissive: 0xffe6b0, emissiveIntensity: 0.1,
+    });
+    const concrete = this.mat(0x8a8d90, 0.95);
+    const concreteDark = this.mat(0x5c6064, 0.95);
+    const brickRed = this.mat(0x7d4a3a, 0.95);
+    const paintBlue = this.mat(0x3f5e78, 0.9);
+    const paintTan = this.mat(0xa08b62, 0.92);
+    const paintWhite = this.mat(0xb9bcbe, 0.9);
+    const metalDark = this.mat(0x3a3f45, 0.6, 0.6);
+    const roofDark = this.mat(0x2c2f33, 0.9);
+    const rust = this.mat(0x74503a, 0.95);
+    const wood = this.mat(0x6e5638, 0.95);
+    const armyGreen = this.mat(0x4a5340, 0.9);
+    const tent = this.mat(0x5b6248, 1);
+    const contColors = [0x9c3d31, 0x2e5d8a, 0x3f7a4f, 0xb0873a, 0x6b6f75].map((c) => this.mat(c, 0.8, 0.3));
+
+    const gY = (x: number, z: number) => terrainHeight(x, z);
+
+    // ============ DOWNTOWN ============
+    {
+      const cx = -250;
+      const cz = -150;
+      const winGeos: THREE.BufferGeometry[] = [];
+      const block = 44;
+      for (let bx = -2; bx <= 2; bx++) {
+        for (let bz = -2; bz <= 2; bz++) {
+          if (rng() < 0.18) continue; // empty lot
+          const x = cx + bx * block + (rng() - 0.5) * 6;
+          const z = cz + bz * block + (rng() - 0.5) * 6;
+          const w = 16 + rng() * 14;
+          const d = 16 + rng() * 14;
+          const h = 12 + rng() * rng() * 55;
+          const y = gY(x, z);
+          const m = [concrete, concreteDark, brickRed, paintBlue][Math.floor(rng() * 4)];
+          this.box(m, x, y - 0.5, z, w, h, d);
+          this.box(roofDark, x, y + h - 0.5, z, w + 0.6, 0.8, d + 0.6, 0, false);
+          // windows
+          const floors = Math.floor(h / 3.6);
+          const cols = Math.max(2, Math.floor(w / 3.2));
+          for (let f = 0; f < floors; f++) {
+            for (let c = 0; c < cols; c++) {
+              if (rng() < 0.25) continue;
+              const wx = x - w / 2 + (c + 0.5) * (w / cols);
+              const wy = y + 1.6 + f * 3.6;
+              const wz = z + d / 2 + 0.03;
+              const g1 = new THREE.PlaneGeometry(1.5, 1.9);
+              g1.translate(wx, wy, wz);
+              winGeos.push(g1);
+              const g2 = new THREE.PlaneGeometry(1.5, 1.9);
+              g2.rotateY(Math.PI);
+              g2.translate(wx, wy, z - d / 2 - 0.03);
+              winGeos.push(g2);
+            }
+          }
+          // rooftop details on some
+          if (rng() < 0.5) this.box(metalDark, x + w / 4, y + h - 0.4, z, 3, 2, 3, 0, false);
+          if (rng() < 0.3) this.cyl(metalDark, x - w / 4, y + h - 0.4, z - d / 4, 1.2, 2.5, false);
+          // ground loot around building
+          this.addLoot(x + w / 2 + 2, z + (rng() - 0.5) * d, rng() < 0.3 ? 2 : 1);
+          if (rng() < 0.6) this.addLoot(x - w / 2 - 2, z + (rng() - 0.5) * d, 1);
+        }
+      }
+      // plaza loot cluster
+      for (let i = 0; i < 6; i++)
+        this.addLoot(cx + (rng() - 0.5) * 40, cz + (rng() - 0.5) * 40, 2);
+      const winMesh = new THREE.Mesh(mergeGeometries(winGeos, false)!, this.windowMat);
+      this.group.add(winMesh);
+    }
+
+    // ============ INDUSTRIAL PORT ============
+    {
+      const cx = 260;
+      const cz = -80;
+      // warehouses (enterable)
+      for (let i = 0; i < 3; i++) {
+        const x = cx - 60 + i * 55;
+        const z = cz - 40;
+        const w = 34, d = 18, h = 9;
+        const y = gY(x, z);
+        const m = i % 2 ? rust : metalDark;
+        // walls with big openings on east/west
+        this.box(m, x, y - 0.3, z - d / 2 + 0.3, w, h, 0.6); // N wall
+        this.box(m, x, y - 0.3, z + d / 2 - 0.3, w, h, 0.6); // S wall
+        this.box(m, x - w / 2 + 0.3, y - 0.3, z - d / 4 - 1, 0.6, h, d / 2 - 2); // W partial
+        this.box(m, x - w / 2 + 0.3, y - 0.3, z + d / 4 + 1, 0.6, h, d / 2 - 2);
+        this.box(m, x + w / 2 - 0.3, y - 0.3, z - d / 4 - 1, 0.6, h, d / 2 - 2); // E partial
+        this.box(m, x + w / 2 - 0.3, y - 0.3, z + d / 4 + 1, 0.6, h, d / 2 - 2);
+        this.box(roofDark, x, y + h - 0.4, z, w + 1, 0.7, d + 1, 0, true); // roof (can stand)
+        // loot inside
+        for (let k = 0; k < 4; k++)
+          this.addLoot(x + (rng() - 0.5) * (w - 6), z + (rng() - 0.5) * (d - 4), rng() < 0.5 ? 2 : 1, true);
+      }
+      // container yard
+      for (let i = 0; i < 26; i++) {
+        const x = cx + (rng() - 0.5) * 180;
+        const z = cz + 30 + (rng() - 0.5) * 80;
+        const y = gY(x, z);
+        const m = contColors[Math.floor(rng() * contColors.length)];
+        const ry = rng() < 0.7 ? 0 : Math.PI / 2;
+        this.box(m, x, y - 0.2, z, 6.2, 2.6, 2.5, ry);
+        if (rng() < 0.35) this.box(contColors[Math.floor(rng() * contColors.length)], x, y + 2.4, z, 6.2, 2.6, 2.5, ry);
+        if (rng() < 0.3) this.addLoot(x + 4, z + 1, 2);
+      }
+      // cranes
+      for (const [dx, dz] of [[-80, 60], [60, 70]] as const) {
+        const x = cx + dx;
+        const z = cz + dz;
+        const y = gY(x, z);
+        this.box(metalDark, x, y, z, 3, 26, 3);
+        this.box(metalDark, x, y + 26, z - 10, 2, 2, 34, 0, false);
+        this.box(rust, x, y + 24, z, 5, 3, 5, 0, false);
+        this.box(metalDark, x + 8, y, z, 3, 26, 3);
+      }
+      // fuel tanks (explosive)
+      for (let i = 0; i < 3; i++) {
+        const x = cx + 80;
+        const z = cz - 60 + i * 16;
+        const y = gY(x, z);
+        this.explosiveBarrel(rust, x, y, z, 4.5, 7, 40);
+      }
+      for (let i = 0; i < 5; i++)
+        this.addLoot(cx + (rng() - 0.5) * 200, cz + (rng() - 0.5) * 140, 2);
+    }
+
+    // ============ MILITARY BASE ============
+    {
+      const cx = -280;
+      const cz = 260;
+      const y0 = 6;
+      // perimeter walls with gates N and E
+      const wallM = concreteDark;
+      const hw = 120, hd = 100;
+      const segs: [number, number, number, number][] = [
+        [cx - hw, cz - hd, cx - 20, cz - hd], // N wall west part
+        [cx + 20, cz - hd, cx + hw, cz - hd], // N wall east part (gate gap middle)
+        [cx - hw, cz + hd, cx + hw, cz + hd], // S wall
+        [cx - hw, cz - hd, cx - hw, cz + hd], // W wall
+        [cx + hw, cz - hd, cx + hw, cz - 20], // E wall north part
+        [cx + hw, cz + 20, cx + hw, cz + hd], // E wall south part
+      ];
+      for (const [x1, z1, x2, z2] of segs) {
+        const w = Math.max(Math.abs(x2 - x1), 1.2);
+        const d = Math.max(Math.abs(z2 - z1), 1.2);
+        this.box(wallM, (x1 + x2) / 2, y0 - 0.5, (z1 + z2) / 2, w, 3.4, d);
+      }
+      // barracks
+      for (let i = 0; i < 4; i++) {
+        const x = cx - 70 + (i % 2) * 46;
+        const z = cz - 60 + Math.floor(i / 2) * 40;
+        this.box(armyGreen, x, y0 - 0.3, z, 26, 4.5, 10);
+        this.box(roofDark, x, y0 + 4.2, z, 27, 0.6, 11, 0, false);
+        this.addLoot(x + 14, z, 2);
+        this.addLoot(x - 14, z, 2);
+      }
+      // tents
+      for (let i = 0; i < 3; i++) {
+        const x = cx + 40 + i * 22;
+        const z = cz - 70;
+        this.box(tent, x, y0 - 0.2, z, 8, 3.2, 6, 0.3);
+        this.addLoot(x, z + 5, 2);
+      }
+      // watchtowers
+      for (const [dx, dz] of [[-hw + 8, -hd + 8], [hw - 8, -hd + 8], [-hw + 8, hd - 8], [hw - 8, hd - 8]] as const) {
+        const x = cx + dx;
+        const z = cz + dz;
+        this.box(wood, x - 1.6, y0, z - 1.6, 0.5, 9, 0.5);
+        this.box(wood, x + 1.6, y0, z - 1.6, 0.5, 9, 0.5);
+        this.box(wood, x - 1.6, y0, z + 1.6, 0.5, 9, 0.5);
+        this.box(wood, x + 1.6, y0, z + 1.6, 0.5, 9, 0.5);
+        this.box(wood, x, y0 + 9, z, 5, 0.4, 5, 0, true);
+        this.box(armyGreen, x, y0 + 9.4, z, 5, 1.1, 0.3, 0, false);
+        this.box(roofDark, x, y0 + 12, z, 5.6, 0.3, 5.6, 0, false);
+        this.box(wood, x, y0 + 9.4, z - 2.4, 5, 1.1, 0.3, 0, false);
+      }
+      // hangar (enterable)
+      {
+        const x = cx + 60;
+        const z = cz + 55;
+        const w = 30, d = 24, h = 9;
+        this.box(metalDark, x, y0 - 0.3, z - d / 2 + 0.3, w, h, 0.6);
+        this.box(metalDark, x - w / 2 + 0.3, y0 - 0.3, z, 0.6, h, d);
+        this.box(metalDark, x + w / 2 - 0.3, y0 - 0.3, z, 0.6, h, d);
+        this.box(roofDark, x, y0 + h - 0.4, z, w + 1, 0.7, d + 1, 0, true);
+        // helicopter inside
+        this.box(armyGreen, x, y0, z + 2, 4, 3, 9);
+        this.box(armyGreen, x, y0 + 1, z + 9, 1, 1.4, 8, 0, false);
+        this.box(metalDark, x, y0 + 3.4, z + 2, 14, 0.15, 0.6, 0, false);
+        this.box(metalDark, x, y0 + 3.4, z + 2, 0.6, 0.15, 14, 0, false);
+        for (let k = 0; k < 4; k++)
+          this.addLoot(x + (rng() - 0.5) * 22, z + (rng() - 0.5) * 16, 3, true);
+      }
+      // sandbags & barriers
+      for (let i = 0; i < 10; i++) {
+        const x = cx + (rng() - 0.5) * 180;
+        const z = cz + (rng() - 0.5) * 150;
+        this.box(paintTan, x, y0 - 0.1, z, 3.4, 1.1, 1.1, rng() * Math.PI);
+      }
+      // helipad
+      this.cyl(concreteDark, cx - 60, y0 - 0.1, cz + 60, 12, 0.25, false);
+      // ======= BUNKER 07 (underground) =======
+      {
+        const p = PIT;
+        const wallH = 7;
+        const cxp = (p.x0 + p.x1) / 2;
+        const czp = (p.z0 + p.z1) / 2;
+        // interior concrete walls at pit edges
+        this.box(concreteDark, cxp, p.floor - 1, p.z0 + 0.3, p.x1 - p.x0, wallH, 0.6); // N
+        this.box(concreteDark, cxp, p.floor - 1, p.z1 - 0.3, p.x1 - p.x0, wallH, 0.6); // S
+        this.box(concreteDark, p.x0 + 0.3, p.floor - 1, czp, 0.6, wallH, p.z1 - p.z0); // W
+        // E wall with doorway gap at ramp (z 245-255 open)
+        this.box(concreteDark, p.x1 - 0.3, p.floor - 1, (p.z0 + RAMP.z0) / 2, 0.6, wallH, RAMP.z0 - p.z0);
+        this.box(concreteDark, p.x1 - 0.3, p.floor - 1, (RAMP.z1 + p.z1) / 2, 0.6, wallH, p.z1 - RAMP.z1);
+        // covered roof over west 2/3
+        this.box(roofDark, p.x0 + 10, 5.4, czp, 20, 0.8, p.z1 - p.z0, 0, true);
+        // interior divider with gap
+        this.box(concreteDark, p.x0 + 14, p.floor, czp - 5.5, 0.5, 4.4, (p.z1 - p.z0) / 2 - 2.5);
+        this.box(concreteDark, p.x0 + 14, p.floor, czp + 8, 0.5, 4.4, (p.z1 - p.z0) / 2 - 5);
+        // ramp side walls
+        this.box(concreteDark, (PIT.x1 + RAMP.x1) / 2, p.floor, RAMP.z0 - 0.3, RAMP.x1 - PIT.x1, wallH, 0.6);
+        this.box(concreteDark, (PIT.x1 + RAMP.x1) / 2, p.floor, RAMP.z1 + 0.3, RAMP.x1 - PIT.x1, wallH, 0.6);
+        // crates inside
+        this.box(armyGreen, p.x0 + 6, p.floor, czp + 6, 2, 1.4, 2);
+        this.box(armyGreen, p.x0 + 9, p.floor, czp - 5, 2, 1.4, 2);
+        this.box(wood, p.x0 + 16, p.floor, czp + 3, 1.6, 1.2, 1.6);
+        // high-tier loot
+        this.addLoot(p.x0 + 5, czp - 2, 3, true, p.floor + 0.1);
+        this.addLoot(p.x0 + 11, czp + 4, 3, true, p.floor + 0.1);
+        this.addLoot(p.x0 + 17, czp - 6, 3, true, p.floor + 0.1);
+        this.addLoot(p.x0 + 24, czp, 2, true, p.floor + 0.1);
+        this.bunkerLightPos = new THREE.Vector3(p.x0 + 10, 4.4, czp);
+      }
+      for (let i = 0; i < 6; i++)
+        this.addLoot(cx + (rng() - 0.5) * 200, cz + (rng() - 0.5) * 160, rng() < 0.5 ? 3 : 2);
+    }
+
+    // ============ RESIDENTIAL ============
+    {
+      const cx = 0;
+      const cz = 300;
+      const houseM = [paintWhite, paintTan, brickRed, paintBlue];
+      for (let i = 0; i < 14; i++) {
+        const gx2 = i % 5;
+        const gz2 = Math.floor(i / 5);
+        const x = cx - 88 + gx2 * 42 + (rng() - 0.5) * 8;
+        const z = cz - 55 + gz2 * 48 + (rng() - 0.5) * 8;
+        const y = gY(x, z);
+        const w = 9 + rng() * 3;
+        const d = 7 + rng() * 2;
+        const h = 3.6 + rng() * 1.6;
+        const m = houseM[Math.floor(rng() * houseM.length)];
+        const ry = (rng() < 0.5 ? 0 : Math.PI / 2) + (rng() - 0.5) * 0.2;
+        // walls with front door gap
+        const c = Math.cos(ry);
+        const s = Math.sin(ry);
+        const place = (lx: number, lz: number, bw: number, bh: number, bd: number) => {
+          const wx = x + lx * c - lz * s;
+          const wz = z + lx * s + lz * c;
+          this.box(m, wx, y - 0.3, wz, bw, bh, bd, ry);
+        };
+        place(0, -d / 2 + 0.2, w, h, 0.4);                    // back
+        place(-w / 2 + 0.2, 0, 0.4, h, d);                    // left
+        place(w / 2 - 0.2, 0, 0.4, h, d);                     // right
+        place(-w / 4 - 0.9, d / 2 - 0.2, w / 2 - 1.4, h, 0.4); // front left
+        place(w / 4 + 0.9, d / 2 - 0.2, w / 2 - 1.4, h, 0.4);  // front right
+        place(0, d / 2 - 0.2, w, h - 2.4, 0.4);               // lintel above door
+        // roof (two slabs)
+        const roofG = new THREE.BoxGeometry(w + 1, 0.25, d / 2 + 0.8);
+        const r1 = roofG.clone();
+        r1.rotateX(0.5);
+        r1.rotateY(ry);
+        r1.translate(x, y + h + 0.7, z);
+        let arr = this.bag.get(roofDark);
+        if (!arr) { arr = []; this.bag.set(roofDark, arr); }
+        arr.push(r1);
+        const r2 = roofG.clone();
+        r2.rotateX(-0.5);
+        r2.rotateY(ry);
+        const off = new THREE.Vector3(0, 0, -((d / 4)));
+        off.applyAxisAngle(new THREE.Vector3(0, 1, 0), ry);
+        r2.translate(x + off.x, y + h + 0.7, z + off.z);
+        arr.push(r2);
+        // loot inside + porch
+        this.addLoot(x, z, rng() < 0.35 ? 2 : 1, true);
+        if (rng() < 0.5) this.addLoot(x + (rng() - 0.5) * 14, z + d / 2 + 3, 1);
+        // fence bits
+        if (rng() < 0.6) this.box(wood, x + w / 2 + 3, y - 0.1, z, 0.25, 1.1, 8, ry);
+      }
+    }
+
+    // ============ AIRPORT ============
+    {
+      const cx = 350;
+      const cz = 300;
+      const y = 5;
+      // runway is painted; add threshold blocks & lights
+      for (let i = -6; i <= 6; i++) {
+        const lx = cx + i * 20;
+        this.box(this.lampMat, lx, y, cz - 15.5, 0.3, 0.5, 0.3, 0, false);
+        this.box(this.lampMat, lx, y, cz + 15.5, 0.3, 0.5, 0.3, 0, false);
+      }
+      // terminal
+      {
+        const x = cx - 30;
+        const z = cz - 60;
+        this.box(paintWhite, x, y - 0.3, z - 6.8, 46, 7, 0.6);
+        this.box(paintWhite, x, y - 0.3, z + 6.8, 46, 7, 0.6);
+        this.box(paintWhite, x - 22.8, y - 0.3, z, 0.6, 7, 14);
+        this.box(paintWhite, x + 22.8, y - 0.3, z - 4.5, 0.6, 7, 5);
+        this.box(paintWhite, x + 22.8, y - 0.3, z + 4.5, 0.6, 7, 5);
+        this.box(roofDark, x, y + 6.8, z, 47, 0.6, 15, 0, true);
+        for (let k = 0; k < 5; k++)
+          this.addLoot(x + (rng() - 0.5) * 38, z + (rng() - 0.5) * 10, 2, true);
+      }
+      // control tower
+      {
+        const x = cx + 30;
+        const z = cz - 62;
+        this.box(concrete, x, y - 0.3, z, 5, 18, 5);
+        this.box(paintBlue, x, y + 17.5, z, 8, 3.4, 8, 0, true);
+        this.box(roofDark, x, y + 20.9, z, 8.6, 0.4, 8.6, 0, false);
+        this.addLoot(x + 6, z + 2, 3);
+      }
+      // hangars
+      for (let i = 0; i < 2; i++) {
+        const x = cx - 90 + i * 40;
+        const z = cz - 58;
+        const w = 26, d = 20, h = 8;
+        this.box(metalDark, x, y - 0.3, z - d / 2 + 0.3, w, h, 0.6);
+        this.box(metalDark, x - w / 2 + 0.3, y - 0.3, z, 0.6, h, d);
+        this.box(metalDark, x + w / 2 - 0.3, y - 0.3, z, 0.6, h, d);
+        this.box(roofDark, x, y + h - 0.4, z, w + 1, 0.7, d + 1, 0, true);
+        for (let k = 0; k < 3; k++)
+          this.addLoot(x + (rng() - 0.5) * 18, z + (rng() - 0.5) * 14, rng() < 0.6 ? 3 : 2, true);
+      }
+      // parked cargo plane on apron
+      {
+        const x = cx + 60;
+        const z = cz - 40;
+        const fus = new THREE.CylinderGeometry(2.6, 2.6, 30, 12);
+        fus.rotateX(Math.PI / 2);
+        fus.translate(x, y + 3, z);
+        let arr = this.bag.get(paintWhite);
+        if (!arr) { arr = []; this.bag.set(paintWhite, arr); }
+        arr.push(fus);
+        const nose = new THREE.SphereGeometry(2.6, 10, 8);
+        nose.translate(x, y + 3, z - 15);
+        arr.push(nose);
+        this.addCollider({ min: new THREE.Vector3(x - 3, y, z - 16), max: new THREE.Vector3(x + 3, y + 6, z + 16) });
+        this.box(paintWhite, x, y + 2.6, z - 1, 30, 0.5, 4, 0, true); // wing (stand on)
+        this.box(paintWhite, x, y + 5.6, z + 14, 1, 4, 2.4, 0, false); // tail
+        this.addLoot(x - 8, z + 8, 3);
+        this.addLoot(x + 8, z + 8, 2);
+      }
+      // fuel barrels (explosive)
+      for (let i = 0; i < 4; i++) {
+        const x = cx - 10 + i * 6;
+        const z = cz + 45;
+        this.explosiveBarrel(rust, x, y, z, 0.7, 1.6, 20);
+      }
+      for (let i = 0; i < 6; i++)
+        this.addLoot(cx + (rng() - 0.5) * 240, cz + (rng() - 0.5) * 60, 2);
+    }
+
+    // ============ RADAR STATION ============
+    {
+      const cx = -400;
+      const cz = -320;
+      const y = 20;
+      this.box(concreteDark, cx, y - 0.5, cz, 14, 4, 10);
+      const domeG = new THREE.SphereGeometry(5, 14, 10);
+      domeG.translate(cx + 16, y + 5.5, cz);
+      let arr = this.bag.get(paintWhite);
+      if (!arr) { arr = []; this.bag.set(paintWhite, arr); }
+      arr.push(domeG);
+      this.cyl(concrete, cx + 16, y - 0.5, cz, 2, 6);
+      this.box(armyGreen, cx - 14, y - 0.4, cz + 8, 8, 3, 6);
+      this.addLoot(cx - 14, cz + 12, 3);
+      this.addLoot(cx + 6, cz - 8, 2);
+      this.addLoot(cx - 4, cz + 3, 2);
+    }
+
+    // ============ VERDANSK HEIGHTS ============
+    {
+      const cx = 300;
+      const cz = -350;
+      const y = gY(cx, cz);
+      // comm tower (truss)
+      const metal = metalDark;
+      for (const [ox, oz] of [[-2, -2], [2, -2], [-2, 2], [2, 2]] as const)
+        this.box(metal, cx + ox * 0.8, y - 0.5, cz + oz * 0.8, 0.35, 34, 0.35);
+      for (let i = 0; i < 6; i++)
+        this.box(metal, cx, y + i * 5.5 + 2, cz, 3.4 - i * 0.35, 0.25, 3.4 - i * 0.35, 0, false);
+      this.box(this.lampMat, cx, y + 33.6, cz, 0.5, 0.5, 0.5, 0, false);
+      // small shack
+      this.box(concreteDark, cx + 10, gY(cx + 10, cz + 6) - 0.3, cz + 6, 6, 3.4, 5);
+      this.addLoot(cx + 10, cz + 11, 3);
+      this.addLoot(cx - 8, cz + 4, 3);
+      this.addLoot(cx + 4, cz - 10, 2);
+      // sniper platform
+      this.box(wood, cx - 14, gY(cx - 14, cz - 6) + 4, cz - 6, 4, 0.3, 4, 0, true);
+      for (const [ox, oz] of [[-1.8, -1.8], [1.8, -1.8], [-1.8, 1.8], [1.8, 1.8]] as const)
+        this.box(wood, cx - 14 + ox, gY(cx - 14, cz - 6), cz - 6 + oz, 0.3, 4.3, 0.3);
+    }
+
+    // ============ LIGHTHOUSE ============
+    {
+      const cx = -500;
+      const cz = 60;
+      const y = gY(cx, cz);
+      this.cyl(paintWhite, cx, y - 0.4, cz, 2.2, 14);
+      this.cyl(brickRed, cx, y + 4, cz, 2.25, 1.2, false);
+      this.cyl(brickRed, cx, y + 8, cz, 2.25, 1.2, false);
+      this.box(this.lampMat, cx, y + 13.6, cz, 2.6, 1.8, 2.6, 0, false);
+      this.box(brickRed, cx, y + 15.4, cz, 3, 0.5, 3, 0, false);
+      this.box(wood, cx + 8, y - 0.2, cz + 4, 5, 2.6, 4, 0.4);
+      this.addLoot(cx + 8, cz + 8, 2);
+    }
+
+    // ============ PIER (south of residential) ============
+    {
+      const x = 10;
+      const z = 420;
+      this.box(wood, x, 1.2, z, 4, 0.4, 40, 0, true);
+      this.addLoot(x, z - 18, 2, false, 1.6);
+    }
+
+    // scattered cover: rocks & wrecks across island
+    for (let i = 0; i < 40; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = 80 + rng() * 400;
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      const h = terrainHeight(x, z);
+      if (h < 2.5) continue;
+      const sc = 1 + rng() * 2.5;
+      const rockG = new THREE.DodecahedronGeometry(sc, 0);
+      rockG.rotateY(rng() * Math.PI);
+      rockG.scale(1, 0.7, 1);
+      rockG.translate(x, h + sc * 0.25, z);
+      const rockM = this.mat(0x6f6e68, 1);
+      let arr = this.bag.get(rockM);
+      if (!arr) { arr = []; this.bag.set(rockM, arr); }
+      arr.push(rockG);
+      if (sc > 1.6)
+        this.addCollider({
+          min: new THREE.Vector3(x - sc * 0.7, h - 1, z - sc * 0.7),
+          max: new THREE.Vector3(x + sc * 0.7, h + sc * 0.8, z + sc * 0.7),
+        });
+    }
+
+    // vehicle spawns
+    this.vehicleSpawns = [
+      { x: -230, z: -120, rot: 0.4, kind: "truck" },
+      { x: 250, z: -50, rot: 2.2, kind: "buggy" },
+      { x: -260, z: 240, rot: 1.2, kind: "truck" },
+      { x: 20, z: 290, rot: -0.6, kind: "buggy" },
+      { x: 330, z: 270, rot: 3.0, kind: "truck" },
+      { x: -390, z: -290, rot: 0.8, kind: "buggy" },
+      { x: -460, z: 80, rot: 2.6, kind: "truck" },
+      { x: 100, z: -300, rot: 1.9, kind: "buggy" },
+    ];
+
+    this.flushBag(true);
+  }
+
+  bunkerLightPos = new THREE.Vector3(-306, 4.4, 250);
+
+  // ---------- forest ----------
+  private buildForest(quality: string) {
+    const rng = mulberry32(777);
+    const count = quality === "low" ? 260 : quality === "medium" ? 420 : 560;
+    const trunkGeo = new THREE.CylinderGeometry(0.22, 0.34, 3.4, 6);
+    trunkGeo.translate(0, 1.7, 0);
+    const coneGeo = new THREE.ConeGeometry(1.9, 5.2, 7);
+    coneGeo.translate(0, 5.6, 0);
+    const cone2Geo = new THREE.ConeGeometry(1.4, 3.6, 7);
+    cone2Geo.translate(0, 8, 0);
+    const oakGeo = new THREE.IcosahedronGeometry(2.4, 0);
+    oakGeo.translate(0, 4.6, 0);
+    const bushGeo = new THREE.IcosahedronGeometry(1.1, 0);
+    bushGeo.scale(1, 0.7, 1);
+    bushGeo.translate(0, 0.6, 0);
+
+    const trunkM = this.mat(0x4a3826, 1);
+    const pineM = new THREE.MeshStandardMaterial({ color: 0x2d4a2a, roughness: 1 });
+    const oakM = new THREE.MeshStandardMaterial({ color: 0x3e5c2c, roughness: 1 });
+    const bushM = new THREE.MeshStandardMaterial({ color: 0x2f4a26, roughness: 1 });
+
+    const pines: THREE.Matrix4[] = [];
+    const oaks: THREE.Matrix4[] = [];
+    const bushes: THREE.Matrix4[] = [];
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const eu = new THREE.Euler();
+
+    let placed = 0;
+    let guard = 0;
+    while (placed < count && guard++ < count * 12) {
+      guard;
+      let x: number, z: number;
+      if (rng() < 0.55) {
+        // dense forest band north
+        x = (rng() - 0.5) * 560;
+        z = -320 + (rng() - 0.5) * 260;
+      } else {
+        const a = rng() * Math.PI * 2;
+        const r = 60 + rng() * 460;
+        x = Math.cos(a) * r;
+        z = Math.sin(a) * r;
+      }
+      const h = terrainHeight(x, z);
+      if (h < 2.5) continue;
+      // keep out of districts & roads
+      let inDistrict = false;
+      for (const f of FLATS) {
+        if (Math.abs(x - f.cx) < f.hw + 8 && Math.abs(z - f.cz) < f.hd + 8) { inDistrict = true; break; }
+      }
+      if (inDistrict || distToRoad(x, z) < 7) continue;
+      if (Math.hypot(x - 300, z + 350) < 30) continue; // tower clearing
+      const s = 0.8 + rng() * 0.9;
+      eu.set(0, rng() * Math.PI * 2, 0);
+      q.setFromEuler(eu);
+      m4.compose(new THREE.Vector3(x, h - 0.1, z), q, new THREE.Vector3(s, s, s));
+      if (rng() < 0.72) {
+        pines.push(m4.clone());
+        if (s > 1.1)
+          this.addCollider({
+            min: new THREE.Vector3(x - 0.3, h - 0.1, z - 0.3),
+            max: new THREE.Vector3(x + 0.3, h + 3.4 * s, z + 0.3),
+          });
+      } else {
+        oaks.push(m4.clone());
+        if (s > 1.1)
+          this.addCollider({
+            min: new THREE.Vector3(x - 0.3, h - 0.1, z - 0.3),
+            max: new THREE.Vector3(x + 0.3, h + 3.4 * s, z + 0.3),
+          });
+      }
+      placed++;
+    }
+    // bushes
+    for (let i = 0; i < 220; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = 50 + rng() * 440;
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      const h = terrainHeight(x, z);
+      if (h < 2.2) continue;
+      const s = 0.7 + rng() * 1.3;
+      eu.set(0, rng() * Math.PI, 0);
+      q.setFromEuler(eu);
+      m4.compose(new THREE.Vector3(x, h, z), q, new THREE.Vector3(s, s, s));
+      bushes.push(m4.clone());
+    }
+
+    const mk = (geos: THREE.BufferGeometry[], mats: THREE.Material[], mats4: THREE.Matrix4[]) => {
+      // merge geos (non-indexed for compatibility) with material groups
+      const norm = geos.map((g) => (g.index ? g.toNonIndexed() : g));
+      const merged = mergeGeometries(norm, true);
+      if (!merged) return;
+      const im = new THREE.InstancedMesh(merged, mats as unknown as THREE.Material, mats4.length);
+      for (let i = 0; i < mats4.length; i++) im.setMatrixAt(i, mats4[i]);
+      im.instanceMatrix.needsUpdate = true;
+      im.castShadow = true;
+      this.group.add(im);
+      this.treeMeshes.push(im);
+    };
+    // pines = trunk + 2 cones as groups
+    mk([trunkGeo.clone(), coneGeo.clone(), cone2Geo.clone()], [trunkM, pineM, pineM], pines);
+    mk([trunkGeo.clone(), oakGeo.clone()], [trunkM, oakM], oaks);
+    const bushIM = new THREE.InstancedMesh(bushGeo, bushM, bushes.length);
+    for (let i = 0; i < bushes.length; i++) bushIM.setMatrixAt(i, bushes[i]);
+    bushIM.instanceMatrix.needsUpdate = true;
+    this.group.add(bushIM);
+  }
+
+  // ---------- tactical map ----------
+  private paintMapCanvas() {
+    const res = 1024;
+    this.mapCanvas.width = res;
+    this.mapCanvas.height = res;
+    const ctx = this.mapCanvas.getContext("2d")!;
+    ctx.drawImage(this.terrainCache ?? this.renderTerrainTexture(res), 0, 0, res, res);
+    // vignette grid
+    ctx.strokeStyle = "rgba(255,255,255,0.06)";
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 8; i++) {
+      const p = (i / 8) * res;
+      ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, res); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(res, p); ctx.stroke();
+    }
+  }
+}

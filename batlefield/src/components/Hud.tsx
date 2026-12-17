@@ -1,0 +1,357 @@
+"use client";
+
+import { useEffect, useRef } from "react";
+import {
+  Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot,
+} from "lucide-react";
+import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS } from "@/game/types";
+import { Game } from "@/game/game";
+import { fmtTime } from "@/game/utils";
+
+interface Props {
+  hud: HudState;
+  killfeed: KillEntry[];
+  announce: { title: string; sub?: string; tone: string; key: number } | null;
+  flashes: { id: number; angle: number; amount: number }[];
+  hitmark: { key: number; headshot: boolean; kill: boolean } | null;
+  killConfirm: { victim: string; headshot: boolean; key: number } | null;
+  contracts: ContractState[];
+  gameRef: React.RefObject<Game | null>;
+  mode: SquadMode;
+  callsign?: string;
+}
+
+const CARDINALS: { deg: number; label: string }[] = [
+  { deg: 0, label: "N" }, { deg: 45, label: "NE" }, { deg: 90, label: "E" },
+  { deg: 135, label: "SE" }, { deg: 180, label: "S" }, { deg: 225, label: "SW" },
+  { deg: 270, label: "W" }, { deg: 315, label: "NW" },
+];
+
+function wrapDeg(d: number) {
+  let x = d % 360;
+  if (x > 180) x -= 360;
+  if (x < -180) x += 360;
+  return x;
+}
+
+export default function Hud(props: Props) {
+  const { hud, killfeed, announce, flashes, hitmark, killConfirm, contracts, gameRef, callsign } = props;
+  const mapRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      const g = gameRef.current;
+      const cv = mapRef.current;
+      if (!g || !cv) return;
+      const ctx = cv.getContext("2d");
+      if (ctx) g.drawMap(ctx, cv.width, cv.height, false);
+    }, 250);
+    return () => clearInterval(id);
+  }, [gameRef]);
+
+  const heading = ((-(hud.compass * 180) / Math.PI) % 360 + 360) % 360;
+  const toneColor = announce?.tone === "warn" ? "text-[var(--danger)]" : announce?.tone === "good" ? "text-[var(--good)]" : "text-[var(--info)]";
+  const lowHp = hud.hp <= 30 && !hud.downed;
+
+  return (
+    <div className="absolute inset-0 z-20 pointer-events-none">
+      {lowHp && <div className="lowhp" />}
+      {hud.downed && <div className="downed-overlay" />}
+      {hud.adsZoom >= 3.5 && (
+        <div className="scope-overlay">
+          <div className="scope-cross-h" />
+          <div className="scope-cross-v" />
+        </div>
+      )}
+
+      {/* ============ TOP LEFT: minimap + zone ============ */}
+      <div className="absolute left-4 top-4">
+        <div className="panel clip-corner p-1.5">
+          <canvas ref={mapRef} width={176} height={176} className="block" />
+        </div>
+        <div className="panel clip-corner mt-2 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-white/50 tracking-widest text-[10px]">ZONE {hud.zonePhase}</span>
+            <span className={hud.zoneState === "shrinking" ? "text-[var(--danger)] font-bold pulse-warn" : "text-white/90 font-semibold"}>
+              {hud.zoneState === "shrinking" ? "COLLAPSING" : "NEXT"} {fmtTime(hud.zoneTime)}
+            </span>
+          </div>
+          {!hud.inZone && (
+            <div className="text-[var(--danger)] font-bold text-[11px] mt-1 pulse-warn">
+              OUTSIDE ZONE — {Math.abs(hud.zoneDist)}m
+            </div>
+          )}
+        </div>
+        <div className="panel clip-corner mt-2 px-3 py-2 flex items-center gap-4 text-xs">
+          <span className="flex items-center gap-1.5">
+            <Users size={13} className="text-[var(--info)]" />
+            <b className="text-base">{hud.aliveCount}</b>
+          </span>
+          <span className="flex items-center gap-1.5">
+            <Skull size={13} className="text-red-400" />
+            <b className="text-base">{hud.kills}</b>
+          </span>
+          <span className="text-white/40 text-[10px] tracking-wider">{hud.teamCount} TEAMS</span>
+        </div>
+      </div>
+
+      {/* ============ TOP CENTER: compass ============ */}
+      <div className="absolute left-1/2 top-3 -translate-x-1/2 w-[420px]">
+        <div className="compass-strip relative h-7 overflow-hidden">
+          <div className="absolute inset-x-0 top-0 h-full bg-black/35 backdrop-blur-sm" style={{ clipPath: "polygon(8% 0, 92% 0, 100% 100%, 0 100%)" }} />
+          {CARDINALS.map((c) => {
+            const off = wrapDeg(c.deg - heading);
+            if (Math.abs(off) > 70) return null;
+            return (
+              <div
+                key={c.deg}
+                className={`absolute top-1/2 -translate-y-1/2 text-[13px] font-bold tracking-widest ${c.label.length === 1 ? "text-white" : "text-white/45 text-[10px]"}`}
+                style={{ left: `calc(50% + ${off * 3}px)`, transform: "translate(-50%, -50%)" }}
+              >
+                {c.label}
+              </div>
+            );
+          })}
+          {Array.from({ length: 25 }).map((_, i) => {
+            const deg = i * 15;
+            const off = wrapDeg(deg - heading);
+            if (Math.abs(off) > 70) return null;
+            return (
+              <div
+                key={i}
+                className="absolute top-[4px] w-px h-1.5 bg-white/30"
+                style={{ left: `calc(50% + ${off * 3}px)` }}
+              />
+            );
+          })}
+          <div className="absolute left-1/2 top-0 w-[2px] h-2 bg-[var(--hazard)] -translate-x-1/2" />
+        </div>
+        {/* announcements */}
+        {announce && (
+          <div key={announce.key} className="announce-in mt-3 text-center">
+            <div className={`font-display text-2xl tracking-[0.2em] ${toneColor} text-stroke`}>{announce.title}</div>
+            {announce.sub && <div className="text-white/70 text-xs tracking-wider mt-0.5">{announce.sub}</div>}
+          </div>
+        )}
+      </div>
+
+      {/* ============ TOP RIGHT: killfeed + contracts ============ */}
+      <div className="absolute right-4 top-4 w-[300px] flex flex-col items-end gap-1.5">
+        {killfeed.map((k) => (
+          <div key={k.id} className="killfeed-in panel px-2.5 py-1 text-[11px] flex items-center gap-1.5 max-w-full">
+            <span className={k.killer === callsign ? "text-[var(--hazard)] font-bold" : "text-white/85"}>{k.killer}</span>
+            <span className="text-white/35 text-[10px]">[{k.weapon}{k.headshot ? " • HEADSHOT" : ""}]</span>
+            <span className="text-red-400">{k.victim}</span>
+            <Bot size={11} className="text-white/30 shrink-0" />
+          </div>
+        ))}
+        {contracts.length > 0 && (
+          <div className="panel clip-corner w-full p-2.5 mt-2">
+            <div className="text-[9px] tracking-[0.25em] text-white/40 font-semibold mb-1.5 flex items-center gap-1">
+              <Zap size={10} className="text-[var(--hazard)]" /> CONTRACTS
+            </div>
+            {contracts.map((c) => (
+              <div key={c.id} className="mb-1.5 last:mb-0">
+                <div className="flex justify-between text-[11px]">
+                  <span className={c.done ? "text-[var(--good)] line-through" : "text-white/85 font-semibold"}>{c.name}</span>
+                  <span className="text-white/45">{c.progress}/{c.target}</span>
+                </div>
+                <div className="h-[3px] bg-white/10 mt-1">
+                  <div className={`h-full ${c.done ? "bg-[var(--good)]" : "bg-[var(--hazard)]"}`} style={{ width: `${(c.progress / c.target) * 100}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* ============ CENTER: crosshair + hitmarker + damage arcs ============ */}
+      {!hud.downed && hud.adsZoom < 3.5 && hud.phase === "combat" && (
+        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+          <div className="crosshair-dot w-[3px] h-[3px] bg-white rounded-full absolute -translate-x-1/2 -translate-y-1/2 left-0 top-0" />
+          <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[-14px]" />
+          <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[7px]" />
+          <div className="crosshair-line absolute h-[2px] w-[7px] top-[-1px] left-[-14px]" />
+          <div className="crosshair-line absolute h-[2px] w-[7px] top-[-1px] left-[7px]" />
+        </div>
+      )}
+      {hitmark && (
+        <div key={hitmark.key} className="hitmark-pop absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+          <svg width="34" height="34" viewBox="0 0 34 34">
+            {[[8, 8, 2, 2], [26, 8, 32, 2], [8, 26, 2, 32], [26, 26, 32, 32]].map(([x1, y1, x2, y2], i) => (
+              <line key={i} x1={x1} y1={y1} x2={x2} y2={y2}
+                stroke={hitmark.kill ? "#ff453a" : hitmark.headshot ? "#ffd23f" : "#fff"}
+                strokeWidth={hitmark.kill ? 3 : 2} transform="translate(-8.5,-8.5) scale(1.5)" />
+            ))}
+          </svg>
+        </div>
+      )}
+      {flashes.map((f) => (
+        <div
+          key={f.id}
+          className="damage-arc absolute left-1/2 top-1/2"
+          style={{ transform: `translate(-50%,-50%) rotate(${f.angle}rad)` }}
+        >
+          <div
+            className="w-[120px] h-[120px] rounded-full border-[6px] border-transparent"
+            style={{ borderTopColor: "rgba(255,60,40,0.85)", transform: "translateY(-46px)" }}
+          />
+        </div>
+      ))}
+      {killConfirm && (
+        <div key={killConfirm.key} className="kill-confirm absolute left-1/2 top-[58%] -translate-x-1/2 text-center">
+          <div className="font-display text-lg tracking-widest text-[var(--hazard)]">
+            {killConfirm.headshot ? "HEADSHOT ELIMINATION" : "ELIMINATED"}
+          </div>
+          <div className="text-xs text-white/70 tracking-wider">{killConfirm.victim} +120 XP</div>
+        </div>
+      )}
+
+      {/* ============ CENTER BOTTOM: interact / heal / prompts ============ */}
+      <div className="absolute left-1/2 bottom-[24%] -translate-x-1/2 text-center w-[440px]">
+        {hud.canJump && (
+          <div className="announce-in">
+            <div className="font-display text-3xl tracking-[0.25em] text-[var(--hazard)] pulse-warn">SPACE — JUMP</div>
+            <div className="text-white/60 text-xs tracking-widest mt-1">CHOOSE YOUR DROP ZONE</div>
+          </div>
+        )}
+        {hud.phase === "infil" && !hud.canJump && (
+          <div className="text-white/60 tracking-[0.3em] text-sm font-semibold">STAND BY FOR JUMP POINT…</div>
+        )}
+        {hud.parachute && (
+          <div className="text-white/70 text-xs tracking-widest">
+            {hud.altitude > 120 ? "FREEFALL — SPACE TO DEPLOY CANOPY" : `CANOPY DEPLOYED — ALT ${hud.altitude}m`}
+          </div>
+        )}
+        {hud.interacting && (
+          <div className="panel inline-block px-4 py-2 text-sm font-semibold tracking-wider text-[var(--hazard)]">
+            {hud.interacting}
+          </div>
+        )}
+        {hud.healing && (
+          <div className="mt-2 mx-auto w-56">
+            <div className="text-[10px] tracking-widest text-white/70 mb-1">{hud.healing}…</div>
+            <div className="h-1.5 bg-white/15">
+              <div className="h-full bg-[var(--good)] transition-all" style={{ width: `${hud.healProgress * 100}%` }} />
+            </div>
+          </div>
+        )}
+        {hud.downed && (
+          <div className="mt-2">
+            <div className="font-display text-xl tracking-[0.2em] text-[var(--danger)] pulse-warn">YOU ARE DOWN</div>
+            <div className="text-xs text-white/70 mt-1">
+              {hud.beingRevived ? "SQUADMATE REVIVING — HOLD ON" : `Squadmate inbound — bleedout in ${Math.ceil(hud.bleedout)}s`}
+            </div>
+            <div className="h-1.5 bg-white/15 mt-2 mx-auto w-64">
+              <div className="h-full bg-[var(--danger)]" style={{ width: `${(hud.bleedout / 30) * 100}%` }} />
+            </div>
+          </div>
+        )}
+        {hud.spectating && (
+          <div className="panel inline-block px-5 py-2.5 mt-2">
+            <div className="text-[10px] tracking-[0.3em] text-white/50">SPECTATING</div>
+            <div className="font-display text-lg tracking-wider text-white/90">{hud.spectating}</div>
+          </div>
+        )}
+      </div>
+
+      {/* ============ BOTTOM LEFT: squad + vitals ============ */}
+      <div className="absolute left-4 bottom-4 w-[300px]">
+        {hud.teammates.length > 0 && (
+          <div className="flex flex-col gap-1 mb-2">
+            {hud.teammates.map((t) => (
+              <div key={t.name} className="panel px-2.5 py-1 flex items-center gap-2 text-[11px]">
+                <span className={`w-1.5 h-1.5 rounded-full ${!t.alive ? "bg-white/25" : t.downed ? "bg-[var(--danger)] pulse-warn" : "bg-[var(--good)]"}`} />
+                <span className={t.alive ? "text-white/85" : "text-white/30 line-through"}>{t.name}</span>
+                {t.alive && <span className="ml-auto text-white/45">{t.downed ? "DOWN" : `${t.hp}`}</span>}
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="panel clip-corner p-3">
+          <div className="flex gap-1 mb-2">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className={`armor-pip ${hud.armor > i * 50 ? "on" : ""}`} />
+            ))}
+          </div>
+          <div className="flex items-end gap-2">
+            <Shield size={16} className={hud.armor > 0 ? "text-[#6fa8ff]" : "text-white/30"} />
+            <div className="font-display text-4xl leading-none">{hud.hp}</div>
+            <div className="text-white/40 text-xs mb-1">/ {hud.maxHp} HP</div>
+          </div>
+          <div className="hud-bar mt-1.5">
+            <div
+              className={hud.hp > 50 ? "bg-gradient-to-r from-[#3aff72] to-[#1fd45c]" : hud.hp > 25 ? "bg-[var(--hazard)]" : "bg-[var(--danger)]"}
+              style={{ transform: `scaleX(${hud.hp / hud.maxHp})` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* ============ BOTTOM CENTER: quickbar ============ */}
+      <div className="absolute left-1/2 bottom-4 -translate-x-1/2 flex items-end gap-1.5">
+        {[
+          { key: "4", label: "PLATE", n: hud.plates, icon: Shield, color: "text-[#6fa8ff]" },
+          { key: "5", label: "BANDAGE", n: hud.bandages, icon: Plus, color: "text-[var(--good)]" },
+          { key: "6", label: "MEDKIT", n: hud.medkits, icon: Plus, color: "text-[var(--good)]" },
+          { key: "G", label: "FRAG", n: hud.grenades, icon: Zap, color: "text-[var(--hazard)]" },
+        ].map((q) => (
+          <div key={q.key} className={`panel px-2.5 py-1.5 text-center min-w-[52px] ${q.n === 0 ? "opacity-40" : ""}`}>
+            <q.icon size={13} className={`mx-auto ${q.color}`} />
+            <div className="font-display text-base leading-tight">{q.n}</div>
+            <div className="text-[8px] tracking-widest text-white/40">[{q.key}] {q.label}</div>
+          </div>
+        ))}
+        <div className="panel px-2.5 py-1.5 text-center opacity-60">
+          <MapIcon size={13} className="mx-auto text-white/60" />
+          <div className="text-[8px] tracking-widest text-white/40 mt-1">[M] MAP</div>
+        </div>
+      </div>
+
+      {/* ============ BOTTOM RIGHT: weapon ============ */}
+      <div className="absolute right-4 bottom-4 w-[280px]">
+        <div className="flex flex-col gap-1 mb-2 items-end">
+          {hud.slots.map((s, i) => (
+            s.name !== "—" && (
+              <div
+                key={i}
+                className={`panel px-2.5 py-1 text-[10px] tracking-wider flex items-center gap-2 ${s.active ? "border-l-2" : "opacity-50"}`}
+                style={s.active ? { borderLeftColor: RARITY_COLORS[s.rarity] } : {}}
+              >
+                <span className="text-white/35">[{i + 1}]</span>
+                <span style={{ color: RARITY_COLORS[s.rarity] }}>{s.name}</span>
+              </div>
+            )
+          ))}
+        </div>
+        <div className="panel clip-corner p-3" style={{ borderRight: `3px solid ${RARITY_COLORS[hud.weaponRarity]}` }}>
+          <div className="flex items-center justify-between">
+            <div className="text-[10px] tracking-[0.2em] font-semibold" style={{ color: RARITY_COLORS[hud.weaponRarity] }}>
+              {hud.weaponRarity.toUpperCase()}
+            </div>
+            {hud.reloading && <div className="text-[10px] tracking-widest text-[var(--hazard)] pulse-warn">RELOADING</div>}
+          </div>
+          <div className="font-semibold tracking-wider text-white/90 text-sm truncate">{hud.weaponName}</div>
+          <div className="flex items-baseline gap-2 mt-1">
+            <span className="font-display text-4xl leading-none">{hud.magAmmo}</span>
+            <span className="text-white/40 text-sm">/ {hud.reserveAmmo}</span>
+            <Crosshair size={14} className="ml-auto text-white/30" />
+          </div>
+        </div>
+        {(hud.inVehicle || hud.speed > 40) && (
+          <div className="panel clip-corner mt-2 p-2.5 flex items-center justify-between text-xs">
+            {hud.inVehicle && (
+              <>
+                <span className="text-white/50 tracking-widest text-[10px]">HULL</span>
+                <div className="h-1.5 w-24 bg-white/10">
+                  <div className={`h-full ${hud.vehicleHp > 40 ? "bg-[var(--good)]" : "bg-[var(--danger)]"}`} style={{ width: `${hud.vehicleHp}%` }} />
+                </div>
+              </>
+            )}
+            <span className="font-display text-lg ml-auto">{Math.round(hud.speed)}<span className="text-[10px] text-white/40"> km/h</span></span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
