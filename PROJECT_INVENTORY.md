@@ -214,3 +214,42 @@ There are **no image, audio, model or video assets** — so there are no missing
 | Logic harness (weapons/zone/terrain/utils) | `logic-test.ts` in the isolated copy |
 
 None of these artifacts are committed; the repository contains only the four audit documents as additions.
+
+---
+
+## Phase 2A addendum (2026-12-17)
+
+Baseline for the tables above is still `d4925fe` + Phase 0; this section records what Phase 2A
+(tasks 2.1, 2.2, 2.5, 2.6) added or changed, so the tables above are not misread as current for
+those files. See `COMPLETION_TRACKER.md` §0.2 for verification.
+
+**New modules (9)**
+
+| Path | Lines | Purpose |
+|---|---|---|
+| `batlefield/src/lib/loadouts.ts` | 694 | Loadout model, defaults, weapon/stats maths (attachment deltas), finishes and level locks, strict `parseLoadouts`, lenient `sanitizeLoadouts`, `toWeaponInstances`, `startingReserve`, `activeLoadout` |
+| `batlefield/src/components/Armory.tsx` | 419 | ARMORY tab: 4 kits, rename, PRIMARY/SECONDARY, class-grouped weapons, mod matrix with live stat deltas, finishes, live 3-D preview |
+| `batlefield/src/components/InventoryOverlay.tsx` | 274 | In-match backpack panel driven by `InventorySnapshot` |
+| `batlefield/src/game/inventory.ts` | 269 | Pure inventory rules: mount/attach/detach/move/stow/take, slot clear/swap, snapshot |
+| `batlefield/src/components/EndScreen.tsx` | 193 (rewritten) | Full stat set, `#X OF Y`, XP breakdown, previous→new level bar, LEVEL UP, finish unlock |
+| `batlefield/src/game/weaponPreview.ts` | 151 | Standalone Three.js weapon-preview renderer (dispose + context release) |
+| `batlefield/src/components/DeathCard.tsx` | 134 | K.I.A. / death recap screen |
+| `batlefield/src/game/deathRecap.ts` | 73 | Damage-recap merging + elimination distance |
+| `batlefield/drizzle/0001_clammy_excalibur.sql` + `meta/0001_snapshot.json` | — | Additive `profiles.loadouts jsonb` migration |
+
+**Changed modules**
+
+| Path | Lines | Change |
+|---|---|---|
+| `batlefield/src/game/game.ts` | 2293 | `dead`/`defeat` phases, `startMatch(mode, opts)`, `deployKit`, inventory + death events, 12 new command methods, `dispose()` completeness |
+| `batlefield/src/game/player.ts` | 533 | `weapons: (WeaponInstance \| null)[]`, `looseAttachments`, `reset(kit)`, `giveLoot` returns a message |
+| `batlefield/src/game/types.ts` | 388 | `DeathInfo`, `SpectateInfo`, `MatchStartOptions`, `StartingKit`, inventory view types, `CamoId`/`CamoDef` |
+| `batlefield/src/game/weaponsData.ts` | 362 | `CAMOS`, `camoDef`, `camosUnlockedAt`, `compatibleAttachments`, `ATTACHMENT_CLASSES`, `attachmentSlot`, `CLASS_ORDER`/`CLASS_LABELS` |
+| `batlefield/src/components/GameApp.tsx` | 839 | Loadouts state + persistence, backpack/K.I.A. wiring, `I`/`Tab`, deploy with the active kit |
+| `batlefield/src/components/{Lobby,Hud}.tsx` | 339 / 466 | DEPLOY/ARMORY tabs + kit summary; `[I] PACK` hint, richer spectator bar |
+| `batlefield/src/db/schema.ts`, `src/lib/profile.ts`, `src/app/api/profile/route.ts` | — | `loadouts` jsonb column, read/write plumbing, API validation |
+| `batlefield/scripts/verify-logic.ts` | 908 | 31 → **51** checks (loadouts, attachment deltas, inventory invariants, death recap, level-up) |
+
+**Not started (explicitly out of scope):** 2.4 Barracks/leaderboard UI, 2.3 online multiplayer
+client, 2.7 dynamic weather. The v2 quarantine (`src/engine/**`, `Gunsmith.tsx`, `Overlays.tsx`,
+`Barracks.tsx`, `weaponIcon.tsx`, `lib/rooms.ts`) is unchanged — still excluded, still not deleted.

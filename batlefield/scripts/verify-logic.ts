@@ -13,6 +13,10 @@
 //   career     → tasks 1.2/1.4  (deaths only on death, aggregates, offline == online)
 //   contracts  → task 1.9  (timed + POI-bound recon, no noop placeholder)
 //   settings   → tasks 1.3/1.10 (hydration hygiene and strict API validation)
+//   loadouts   → task 2.2  (kits, attachment compatibility, camos, deploy stats)
+//   inventory  → task 2.1  (attach/detach/move/drop invariants)
+//   death      → task 2.5  (recap merging, elimination distance)
+//   levelup    → task 2.6  (the end screen's level crossing is real)
 
 import assert from "node:assert/strict";
 
@@ -41,8 +45,50 @@ import {
   xpForLevel,
   type CareerProfile,
 } from "../src/lib/progression";
-import { DEFAULT_SETTINGS } from "../src/game/types";
+import { DEFAULT_SETTINGS, type WeaponInstance } from "../src/game/types";
 import { parseSettingsPatch, sanitizeSettings } from "../src/lib/settings";
+import {
+  ATTACHMENTS,
+  WEAPONS,
+  camosUnlockedAt,
+  attachmentFits,
+} from "../src/game/weaponsData";
+import {
+  DEFAULT_LOADOUTS,
+  LOADOUT_SLOT_COUNT,
+  activeLoadout,
+  camoUnlocked,
+  camosUnlockedBetween,
+  cloneLoadouts,
+  loadoutsEqual,
+  parseLoadouts,
+  sanitizeLoadouts,
+  startingReserve,
+  toWeaponInstances,
+  toggleAttachment,
+  weaponStats,
+  withWeapon,
+  type Loadouts,
+} from "../src/lib/loadouts";
+import {
+  CARRY_LIMITS,
+  attachToWeapon,
+  canMount,
+  clearWeaponSlot,
+  detachFromWeapon,
+  moveAttachment,
+  snapshotInventory,
+  stowAttachment,
+  swapWeaponSlots,
+  takeLoose,
+  type InventoryHolder,
+} from "../src/game/inventory";
+import {
+  eliminationDistance,
+  recapEntries,
+  recordRecap,
+  type DamageRecap,
+} from "../src/game/deathRecap";
 
 let passed = 0;
 const failures: string[] = [];
@@ -494,6 +540,362 @@ test("clampInt handles every non-finite input", () => {
   assert.equal(clampInt(-3, 0, 10), 0);
   assert.equal(clampInt(42, 0, 10), 10);
   assert.equal(clampInt(7.9, 0, 10), 7);
+});
+
+
+/* ---------------------------------------------------------------- task 2.2 */
+
+test("default loadouts are complete, valid and deployable", () => {
+  assert.equal(DEFAULT_LOADOUTS.loadouts.length, LOADOUT_SLOT_COUNT);
+  const parsed = parseLoadouts(DEFAULT_LOADOUTS);
+  assert.equal(parsed.ok, true, parsed.ok ? "" : JSON.stringify(parsed.fields));
+
+  for (const lo of DEFAULT_LOADOUTS.loadouts) {
+    for (const slot of ["primary", "secondary"] as const) {
+      const w = lo[slot];
+      const def = WEAPONS[w.defId];
+      assert.ok(def, `unknown weapon ${w.defId}`);
+      for (const [mount, id] of Object.entries(w.attachments)) {
+        const attachment = ATTACHMENTS[id as string];
+        assert.ok(attachment, `unknown attachment ${id}`);
+        assert.equal(attachment.slot, mount);
+        assert.equal(attachmentFits(def.cls, attachment.id), true, `${id} on ${def.cls}`);
+      }
+    }
+  }
+});
+
+test("attachment stat deltas match the effects the engine applies", () => {
+  const bare = weaponStats("m4", {});
+  const compensated = weaponStats("m4", { muzzle: "compensator" });
+  const gripped = weaponStats("m4", { under: "grip" });
+  const lasered = weaponStats("m4", { under: "laser" });
+  const extended = weaponStats("m4", { mag: "extmag" });
+  const scoped = weaponStats("m4", { optic: "scope4x" });
+
+  assert.ok(compensated.recoilV < bare.recoilV, "compensator reduces vertical recoil");
+  assert.equal(compensated.recoilH, bare.recoilH, "and leaves horizontal recoil alone");
+  assert.ok(gripped.recoilH < bare.recoilH, "grip reduces horizontal recoil");
+  assert.ok(lasered.spreadHip < bare.spreadHip, "laser reduces hip spread");
+  assert.equal(extended.magSize, Math.round(bare.magSize * 1.5), "extmag is +50% capacity");
+  assert.ok(scoped.adsZoom > bare.adsZoom, "scope raises ADS zoom");
+  // Damage only comes from rarity, never from a muzzle device.
+  assert.equal(weaponStats("m4", { muzzle: "suppressor" }).damage, bare.damage);
+  assert.equal(weaponStats("m4", { muzzle: "suppressor" }).suppressed, true);
+});
+
+test("the strict parser rejects incompatible and unknown loadout data", () => {
+  const bad = cloneLoadouts(DEFAULT_LOADOUTS);
+  // A 4x optic cannot be mounted on a shotgun.
+  bad.loadouts[0].primary = { defId: "m870", attachments: { optic: "scope4x" }, camo: "carbon" };
+  const res = parseLoadouts(bad);
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.ok(res.fields.some((f) => f.field.includes("primary.attachments.optic")));
+  }
+
+  const unknownWeapon = cloneLoadouts(DEFAULT_LOADOUTS);
+  unknownWeapon.loadouts[1].secondary = { defId: "railgun", attachments: {}, camo: "carbon" };
+  assert.equal(parseLoadouts(unknownWeapon).ok, false);
+
+  const unknownCamo = cloneLoadouts(DEFAULT_LOADOUTS) as unknown as {
+    loadouts: { primary: { camo: string } }[];
+    activeIndex: number;
+  };
+  unknownCamo.loadouts[0].primary.camo = "neon";
+  assert.equal(parseLoadouts(unknownCamo).ok, false);
+
+  const wrongCount = cloneLoadouts(DEFAULT_LOADOUTS);
+  wrongCount.loadouts.pop();
+  assert.equal(parseLoadouts(wrongCount).ok, false);
+
+  const badIndex = cloneLoadouts(DEFAULT_LOADOUTS);
+  badIndex.activeIndex = LOADOUT_SLOT_COUNT;
+  assert.equal(parseLoadouts(badIndex).ok, false);
+
+  const wrongSlot = cloneLoadouts(DEFAULT_LOADOUTS);
+  // `extmag` in the muzzle slot is a mismatch, not a mount.
+  wrongSlot.loadouts[0].primary.attachments = { muzzle: "extmag" };
+  assert.equal(parseLoadouts(wrongSlot).ok, false);
+});
+
+test("the lenient sanitiser always yields a playable set of kits", () => {
+  for (const junk of [null, 42, "nope", [], {}, { loadouts: "no" }]) {
+    const clean = sanitizeLoadouts(junk);
+    assert.equal(clean.loadouts.length, LOADOUT_SLOT_COUNT);
+    assert.ok(clean.activeIndex >= 0 && clean.activeIndex < LOADOUT_SLOT_COUNT);
+    for (const lo of clean.loadouts) assert.ok(WEAPONS[lo.primary.defId] && WEAPONS[lo.secondary.defId]);
+  }
+  // An incompatible mod is dropped instead of bricking the kit.
+  const dirty = sanitizeLoadouts({
+    activeIndex: 99,
+    loadouts: DEFAULT_LOADOUTS.loadouts.map((lo, i) =>
+      i === 0
+        ? { ...lo, primary: { defId: "p9", attachments: { optic: "scope4x" }, camo: "carbon" } }
+        : lo,
+    ),
+  });
+  assert.equal(dirty.loadouts[0].primary.attachments.optic, undefined);
+  assert.equal(dirty.activeIndex, LOADOUT_SLOT_COUNT - 1);
+});
+
+test("finishes unlock by level and locked finishes never leak into a match", () => {
+  assert.equal(camoUnlocked("carbon", 1), true);
+  assert.equal(camoUnlocked("gold", 1), false);
+  assert.equal(camoUnlocked("gold", 6), true);
+  assert.equal(camosUnlockedAt(1).some((c) => c.id === "gold"), false);
+  assert.ok(camosUnlockedBetween(1, 6).some((c) => c.id === "gold"));
+
+  const loadout = { ...DEFAULT_LOADOUTS.loadouts[0], primary: { ...DEFAULT_LOADOUTS.loadouts[0].primary, camo: "gold" as const } };
+  assert.equal(toWeaponInstances(loadout, 1).primary.camo, "carbon", "locked finish falls back");
+  assert.equal(toWeaponInstances(loadout, 6).primary.camo, "gold", "unlocked finish applies");
+});
+
+test("deploy kit hands over full mags and a modest reserve", () => {
+  const kit = toWeaponInstances(DEFAULT_LOADOUTS.loadouts[0], 5);
+  assert.equal(kit.primary.magAmmo, weaponStats(kit.primary.defId, kit.primary.attachments).magSize);
+  const reserve = startingReserve(kit);
+  assert.ok(reserve[WEAPONS[kit.primary.defId].caliber] > 0, "primary reserve exists");
+  assert.ok(reserve["9mm"] > 0, "sidearm reserve exists");
+  // Loot must still matter: the reserve is a few magazines, not a stockpile.
+  const mag = weaponStats(kit.primary.defId, kit.primary.attachments).magSize;
+  assert.ok(reserve[WEAPONS[kit.primary.defId].caliber] <= mag * 3);
+});
+
+test("switching a weapon prunes mods that no longer fit", () => {
+  const configured = toggleAttachment(
+    { defId: "svd", attachments: { optic: "scope4x" }, camo: "woodland" },
+    "optic",
+    "scope4x",
+  );
+  const asPistol = withWeapon(configured, "p9");
+  assert.equal(asPistol.defId, "p9");
+  assert.equal(asPistol.attachments.optic, undefined, "scope dropped on a sidearm");
+  // Toggling the same mod twice clears it.
+  const on = toggleAttachment({ defId: "m4", attachments: {}, camo: "carbon" }, "muzzle", "suppressor");
+  assert.equal(on.attachments.muzzle, "suppressor");
+  const off = toggleAttachment(on, "muzzle", "suppressor");
+  assert.equal(off.attachments.muzzle, undefined);
+});
+
+test("loadout equality ignores key order but catches every real change", () => {
+  const a = cloneLoadouts(DEFAULT_LOADOUTS);
+  const b = cloneLoadouts(DEFAULT_LOADOUTS);
+  assert.equal(loadoutsEqual(a, b), true);
+  b.activeIndex = 2;
+  assert.equal(loadoutsEqual(a, b), false);
+  const c = cloneLoadouts(DEFAULT_LOADOUTS);
+  c.loadouts[0].primary.camo = "desert";
+  assert.equal(loadoutsEqual(a, c), false);
+});
+
+/* ---------------------------------------------------------------- task 2.1 */
+
+function holderWith(weapons: (WeaponInstance | null)[]): InventoryHolder {
+  return {
+    weapons,
+    slot: 0,
+    reserve: { "9mm": 60, "556": 90, "762": 0, "12g": 0, "338": 0 },
+    plates: 2,
+    bandages: 1,
+    medkits: 0,
+    grenades: 1,
+    looseAttachments: [],
+  };
+}
+
+test("attaching and detaching a magazine keeps ammo legal", () => {
+  const w: WeaponInstance = { defId: "m4", rarity: "common", attachments: {}, magAmmo: 30 };
+  const attach = attachToWeapon(w, "extmag");
+  assert.equal(attach.ok, true);
+  assert.equal(weaponStats(w.defId, {}).magSize, 30);
+  assert.equal(weaponStats(w.defId, w.attachments).magSize, 45);
+  assert.ok(w.magAmmo <= 45);
+
+  w.magAmmo = 45;
+  const removed = detachFromWeapon(w, "mag");
+  assert.equal(removed, "extmag");
+  assert.equal(w.attachments.mag, undefined);
+  assert.ok(w.magAmmo <= 30, "ammo clamped to the smaller magazine");
+  assert.equal(detachFromWeapon(w, "mag"), null, "detaching an empty slot is a no-op");
+});
+
+test("an incompatible mod is refused without mutating the weapon", () => {
+  const w: WeaponInstance = { defId: "m870", rarity: "common", attachments: {}, magAmmo: 6 };
+  const out = attachToWeapon(w, "scope4x");
+  assert.equal(out.ok, false);
+  assert.deepEqual(w.attachments, {});
+  assert.equal(canMount("m870", "scope4x"), false);
+  assert.equal(canMount("svd", "scope4x"), true);
+});
+
+test("moving a mod between weapons is atomic", () => {
+  const svd: WeaponInstance = { defId: "svd", rarity: "rare", attachments: { optic: "scope4x" }, magAmmo: 10 };
+  const p9: WeaponInstance = { defId: "p9", rarity: "common", attachments: {}, magAmmo: 15 };
+  const refused = moveAttachment(svd, "optic", p9);
+  assert.equal(refused.ok, false);
+  assert.equal(svd.attachments.optic, "scope4x", "source untouched after a refusal");
+
+  const m4: WeaponInstance = { defId: "m4", rarity: "common", attachments: { under: "grip" }, magAmmo: 30 };
+  const moved = moveAttachment(svd, "optic", m4);
+  assert.equal(moved.ok, true);
+  assert.equal(svd.attachments.optic, undefined);
+  assert.equal(m4.attachments.optic, "scope4x");
+  // A move never duplicates: the mod exists exactly once.
+  const mounted = [svd, m4].flatMap((w) => Object.values(w.attachments));
+  assert.equal(mounted.filter((id) => id === "scope4x").length, 1);
+});
+
+test("clearing a slot drops the weapon and falls back to a carried one", () => {
+  const holder = holderWith([
+    { defId: "m4", rarity: "common", attachments: {}, magAmmo: 30 },
+    { defId: "vector", rarity: "rare", attachments: {}, magAmmo: 32 },
+    { defId: "p9", rarity: "common", attachments: {}, magAmmo: 15 },
+  ]);
+  const dropped = clearWeaponSlot(holder, 0);
+  assert.ok(dropped);
+  assert.equal(dropped?.defId, "m4");
+  assert.equal(holder.weapons[0], null);
+  assert.equal(holder.slot, 1, "active slot follows the next carried weapon");
+  assert.equal(clearWeaponSlot(holder, 0), null, "an empty slot yields nothing");
+  assert.equal(clearWeaponSlot(holder, 9), null, "out-of-range is a no-op");
+});
+
+test("swapping slots keeps the active weapon under the cursor", () => {
+  const a: WeaponInstance = { defId: "m4", rarity: "common", attachments: {}, magAmmo: 30 };
+  const b: WeaponInstance = { defId: "awm", rarity: "epic", attachments: {}, magAmmo: 5 };
+  const holder = holderWith([a, b, null]);
+  holder.slot = 0;
+  assert.equal(swapWeaponSlots(holder, 0, 1), true);
+  assert.equal(holder.weapons[0], b);
+  assert.equal(holder.weapons[1], a);
+  assert.equal(holder.slot, 1, "still holding the same weapon");
+  assert.equal(swapWeaponSlots(holder, 0, 2), false, "cannot swap with an empty slot");
+});
+
+test("stowing a mod fills a free slot, then the backpack, then refuses", () => {
+  const holder = holderWith([{ defId: "m4", rarity: "common", attachments: {}, magAmmo: 30 }]);
+  assert.equal(stowAttachment(holder, "reflex"), "+REFLEX SIGHT");
+  assert.equal(holder.weapons[0]?.attachments.optic, "reflex");
+
+  // The optic slot is taken, so the next optic goes to the backpack.
+  stowAttachment(holder, "holo2x");
+  assert.deepEqual(holder.looseAttachments, ["holo2x"]);
+
+  for (let i = 0; i < CARRY_LIMITS.loose; i++) stowAttachment(holder, "grip");
+  assert.equal(holder.looseAttachments.length, CARRY_LIMITS.loose);
+  assert.equal(stowAttachment(holder, "laser"), null, "full backpack reports failure");
+  assert.equal(stowAttachment(holder, "not-a-mod"), null);
+});
+
+test("taking a loose mod removes exactly one entry", () => {
+  const holder = holderWith([{ defId: "m4", rarity: "common", attachments: {}, magAmmo: 30 }]);
+  holder.looseAttachments = ["reflex", "grip", "laser"];
+  assert.equal(takeLoose(holder, 1), "grip");
+  assert.deepEqual(holder.looseAttachments, ["reflex", "laser"]);
+  assert.equal(takeLoose(holder, 5), null);
+});
+
+test("the backpack snapshot reports only what is carried", () => {
+  const holder = holderWith([
+    { defId: "m4", rarity: "rare", attachments: { optic: "reflex" }, magAmmo: 30, camo: "desert" },
+    null,
+    { defId: "p9", rarity: "common", attachments: {}, magAmmo: 15 },
+  ]);
+  holder.looseAttachments = ["grip"];
+  const snap = snapshotInventory(holder, { canHeal: true, canPlate: false });
+  assert.equal(snap.weapons.length, 2, "empty slots are not listed");
+  assert.equal(snap.weapons[0].attachments.length, 1);
+  assert.equal(snap.weapons[0].camo, "desert");
+  assert.equal(snap.weapons[0].reserve, 90);
+  assert.equal(snap.loose.length, 1);
+  assert.equal(snap.loose[0].slot, "under");
+  assert.equal(snap.ammo.some((a) => a.caliber === "556" && a.count === 90), true);
+  assert.equal(snap.ammo.some((a) => a.caliber === "762"), false, "empty calibres hidden");
+  assert.equal(snap.limits.loose, CARRY_LIMITS.loose);
+  assert.equal(snap.canPlate, false);
+});
+
+/* ---------------------------------------------------------------- task 2.5 */
+
+test("the damage recap merges repeats and keeps the most recent hits", () => {
+  const recap: DamageRecap[] = [];
+  recordRecap(recap, "VIPER-42", 30, 10);
+  recordRecap(recap, "VIPER-42", 20, 10.4); // merged
+  assert.equal(recap.length, 1);
+  assert.equal(recap[0].amount, 50);
+
+  recordRecap(recap, "GHOST-11", 40, 12); // different source
+  assert.equal(recap.length, 2);
+  for (let i = 0; i < 8; i++) recordRecap(recap, `BOT-${i}`, 5, 20 + i);
+  assert.equal(recap.length, 5, "capped at five lines");
+  assert.equal(recap[recap.length - 1].source, "BOT-7");
+
+  recordRecap(recap, "ZERO", 0, 99);
+  recordRecap(recap, "ZERO", Number.NaN, 99);
+  assert.equal(recap[recap.length - 1].source, "BOT-7", "non-positive damage is ignored");
+  const payload = recapEntries(recap);
+  assert.equal(Object.keys(payload[0]).includes("t"), false, "timestamps never reach the UI payload");
+  assert.equal(payload.length, recap.length);
+});
+
+test("elimination distance is rounded, bounded and honest about no shooter", () => {
+  assert.equal(eliminationDistance({ x: 0, y: 0, z: 0 }, { x: 3, y: 4, z: 0 }), 5);
+  assert.equal(eliminationDistance({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 12.6 }), 13);
+  assert.equal(eliminationDistance(null, { x: 1, y: 1, z: 1 }), 0, "environmental deaths have no range");
+  assert.equal(eliminationDistance({ x: 0, y: 0, z: 0 }, null), 0);
+  assert.equal(eliminationDistance({ x: 0, y: 0, z: 0 }, { x: 5000, y: 0, z: 0 }), 999);
+});
+
+/* ---------------------------------------------------------------- task 2.6 */
+
+test("a match that crosses the threshold reports a level-up", () => {
+  const threshold = xpForLevel(1);
+  const justUnder: CareerProfile = { ...sanitizeCareer(null), level: 1, xp: threshold - 10 };
+  const crossing = rollUpCareer(justUnder, {
+    placement: 1,
+    totalTeams: 60,
+    kills: 3,
+    damage: 400,
+    won: true,
+    died: false,
+    headshots: 1,
+    contracts: 1,
+    revives: 0,
+    accuracy: 50,
+    durationSec: 300,
+    xpGained: 200,
+  });
+  assert.equal(crossing.leveledUp, true);
+  assert.equal(crossing.career.level, 2);
+  assert.ok(crossing.career.xp < xpForLevel(2), "xp rolls into the new level");
+  assert.equal(crossing.career.deaths, 0, "a win never counts as a death");
+
+  const notYet = rollUpCareer(sanitizeCareer(null), {
+    ...{
+      placement: 20,
+      totalTeams: 60,
+      kills: 0,
+      damage: 0,
+      won: false,
+      died: true,
+      headshots: 0,
+      contracts: 0,
+      revives: 0,
+      accuracy: 0,
+      durationSec: 60,
+      xpGained: 40,
+    },
+  });
+  assert.equal(notYet.leveledUp, false);
+  assert.equal(notYet.career.level, 1);
+});
+
+test("the active kit is always indexable", () => {
+  const state: Loadouts = sanitizeLoadouts({ activeIndex: 3, loadouts: DEFAULT_LOADOUTS.loadouts });
+  assert.equal(activeLoadout(state).id, state.loadouts[3].id);
+  const broken: Loadouts = { loadouts: [], activeIndex: 0 };
+  assert.ok(activeLoadout(broken));
 });
 
 /* ---------------------------------------------------------------- summary */

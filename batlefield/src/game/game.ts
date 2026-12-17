@@ -14,8 +14,9 @@ import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
   SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
+  AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo,
 } from "./types";
-import { WEAPONS, magSizeWith, rarityDmgMult } from "./weaponsData";
+import { WEAPONS, ATTACHMENTS, magSizeWith, rarityDmgMult } from "./weaponsData";
 import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, pick, fmtTime } from "./utils";
 import { audio } from "./audio";
 import { PointerControl, type FallbackReason } from "./controls";
@@ -30,6 +31,17 @@ import {
 } from "./contracts";
 import { finalPlacement, squadSizeForMode, teamCountForMode } from "./placement";
 import { accuracyPercent, placementXp } from "@/lib/progression";
+import {
+  activeLoadout, cloneLoadouts, DEFAULT_LOADOUTS, startingReserve, toWeaponInstances,
+  type Loadout,
+} from "@/lib/loadouts";
+import {
+  CARRY_LIMITS, attachToWeapon, canMount, clearWeaponSlot, detachFromWeapon,
+  freeAttachmentSlots, moveAttachment, snapshotInventory, takeLoose,
+} from "./inventory";
+import {
+  eliminationDistance, recapEntries, recordRecap, type DamageRecap,
+} from "./deathRecap";
 
 type Emit = (ev: UIEvent) => void;
 
@@ -39,6 +51,30 @@ interface Grenade {
   timer: number;
   mesh: THREE.Mesh;
   byPlayer: boolean;
+}
+
+/**
+ * How the player was killed. Every death path builds one of these, so the death
+ * card never has to guess and no elimination can be reported without a cause.
+ */
+interface DeathCause {
+  killer: string;
+  /** The weapon that landed the blow, when there was one. */
+  weapon: WeaponInstance | null;
+  headshot: boolean;
+  /** True when the killer is an AI combatant (drives the card's tag). */
+  isAi?: boolean;
+  /** Shooter position, for the elimination-distance read-out. */
+  origin?: THREE.Vector3;
+}
+
+/** Everything `startMatch` needs from the lobby. */
+export interface MatchStartOptions {
+  loadout?: Loadout;
+  /** Career level, used for camo unlocking. */
+  level?: number;
+  /** Banked XP, echoed back to the end screen for the progress animation. */
+  xp?: number;
 }
 
 export class Game {
@@ -99,7 +135,18 @@ export class Game {
   hitFlashT = 0;
   headshotFlash = false;
   spectateTarget: Bot | null = null;
-  deathInfo: { killer: string; weapon: string } | null = null;
+  /** Structured K.I.A. payload for the death card (null outside a match). */
+  deathInfo: DeathInfo | null = null;
+  /** The kit this match was deployed with (null for defensive fallbacks). */
+  private loadout: Loadout | null = null;
+  /** Career level at deploy, so cosmetics unlock consistently mid-match. */
+  private playerLevel = 1;
+  /** Banked XP at deploy, echoed in `MatchEndStats` for the end-screen bar. */
+  private xpAtDeploy = 0;
+  /** Last few hits the player took, for the K.I.A. damage recap. */
+  private recentDamage: DamageRecap[] = [];
+  /** True while the backpack overlay owns the pointer. */
+  private inventoryOpen = false;
   drivenVehicle: Vehicle | null = null;
   reviveTarget: Bot | null = null;
   reviveT = 0;
@@ -192,6 +239,7 @@ export class Game {
     window.removeEventListener("resize", this.resize);
     this.detachInput();
     this.controls.dispose();
+    this.vm.dispose();
     audio.stopAllLoops();
     this.renderer.dispose();
   }
@@ -234,7 +282,7 @@ export class Game {
 
     // Escape pauses from every playable phase (infil, drop, combat, spectate),
     // in both the native and the fallback control mode.
-    if (e.code === "Escape" && this.isInMatch()) {
+    if (e.code === "Escape" && this.isInMatch() && !this.uiBlocking) {
       e.preventDefault();
       this.setPaused(!this.pausedByUser);
       return;
@@ -303,8 +351,21 @@ export class Game {
       this.phase === "combat" ||
       this.phase === "drop" ||
       this.phase === "infil" ||
-      this.phase === "spectate"
+      this.phase === "spectate" ||
+      this.phase === "dead"
     );
+  }
+
+  /**
+   * Phases in which the player is actively controlling the character.
+   *
+   * Only here does losing native pointer lock mean "the player alt-tabbed" and
+   * therefore pause the simulation. While dead, spectating or holding a modal
+   * panel open, the lock is *supposed* to be released and the world must keep
+   * running.
+   */
+  private isPlayable(): boolean {
+    return this.phase === "combat" || this.phase === "drop" || this.phase === "infil";
   }
 
   /**
@@ -316,7 +377,8 @@ export class Game {
    */
   get paused(): boolean {
     if (this.pausedByUser) return true;
-    if (!this.isInMatch()) return false;
+    // A release we caused on purpose (inventory, map) is not an alt-tab.
+    if (!this.isPlayable() || this.uiBlocking) return false;
     return this.controls.mode === "pointer" && !this.controls.isLocked && document.hasFocus();
   }
 
@@ -351,7 +413,44 @@ export class Game {
     if (blocked) {
       this.input.lmb = false;
       this.input.rmb = false;
+      this.input.lookDX = 0;
+      this.input.lookDY = 0;
     }
+  }
+
+  /**
+   * Opens or closes the backpack.
+   *
+   * The pointer is handed to the overlay (so the cursor can click rows) and the
+   * simulation keeps running — exactly like a real battle royale. Because the
+   * release is deliberate, `paused` stays false; closing asks for pointer lock
+   * again, and the drag fallback keeps working if the browser refuses.
+   */
+  setInventoryOpen(open: boolean): void {
+    if (this.inventoryOpen === open) return;
+    this.inventoryOpen = open;
+    this.setUiBlocking(open);
+    if (open) {
+      this.controls.release();
+      this.emit({ type: "inventory", snapshot: this.inventorySnapshot() });
+      audio.uiClick();
+    } else {
+      this.controls.request();
+      audio.uiClick();
+    }
+  }
+
+  /** Re-emits the backpack contents (after an action, or when it opens). */
+  private emitInventory(): void {
+    this.emit({ type: "inventory", snapshot: this.inventorySnapshot() });
+  }
+
+  private inventorySnapshot(): InventorySnapshot {
+    const p = this.player;
+    return snapshotInventory(p, {
+      canHeal: !p.downed && !p.dead && p.hp < p.maxHp && (p.bandages > 0 || p.medkits > 0),
+      canPlate: !p.downed && !p.dead && p.plates > 0 && p.armor < p.maxArmor,
+    });
   }
 
   /** Emits a pause event when the derived pause state changed. */
@@ -417,7 +516,13 @@ export class Game {
     this.scene.add(this.plane);
   }
 
-  startMatch(mode: SquadMode) {
+  /**
+   * Starts a match with the kit chosen in the lobby.
+   *
+   * The loadout only decides what the player *starts* with: it does not touch
+   * the loot tables, so rarer ground weapons remain an upgrade worth chasing.
+   */
+  startMatch(mode: SquadMode, options: MatchStartOptions = {}) {
     audio.ensure();
     this.mode = mode;
     this.rng = mulberry32((Date.now() % 1000000) + 7);
@@ -426,8 +531,15 @@ export class Game {
     this.zone.reset();
     this.zone.wall.visible = false;
     this.bots.clear();
-    this.player.reset();
+    this.loadout = options.loadout
+      ? cloneLoadouts({ loadouts: [options.loadout], activeIndex: 0 }).loadouts[0]
+      : cloneLoadouts(DEFAULT_LOADOUTS).loadouts[0];
+    this.playerLevel = Math.max(1, Math.round(options.level ?? 1));
+    this.xpAtDeploy = Math.max(0, Math.round(options.xp ?? 0));
+    this.player.reset(this.deployKit(this.loadout, this.playerLevel));
     this.grenades = [];
+    this.recentDamage = [];
+    this.inventoryOpen = false;
     this.totalTeams = teamCountForMode(mode);
     // The recon contract binds to a real POI instead of a hard-coded coordinate.
     const reconPoi = pick(this.rng, POIS);
@@ -442,8 +554,8 @@ export class Game {
     this.killId = 1;
     this.skirmishT = 10;
     this.camShake = 0;
-    this.stats = { died: false, headshots: 0, revives: 0, shotsFired: 0, shotsHit: 0 };
     this.pausedByUser = false;
+    this.uiBlocking = false;
 
     // weather
     const wk: WeatherKind =
@@ -506,6 +618,27 @@ export class Game {
     this.announce("INSERTION", `${preset.name} — ${mode.toUpperCase()} — ALL HOSTILES ARE AI COMBATANTS`, "info");
   }
 
+  /**
+   * Turns a loadout into the engine's starting kit.
+   *
+   * Slot 0 is the primary, slot 1 the secondary and slot 2 always holds the
+   * P9 sidearm, so the player can never be left empty-handed by a bad loadout
+   * or by losing both primaries mid-drop. Starting carry is deliberately thin
+   * (one plate, one bandage, one frag): the world is still the supply line.
+   */
+  private deployKit(loadout: Loadout, level: number) {
+    const instances = toWeaponInstances(loadout, level);
+    return {
+      weapons: [instances.primary, instances.secondary, instances.sidearm],
+      slot: 0,
+      reserve: startingReserve(instances),
+      plates: 1,
+      bandages: 1,
+      medkits: 0,
+      grenades: 1,
+    };
+  }
+
   quitToMenu() {
     this.cleanupMatch();
     this.setPhase("menu");
@@ -525,6 +658,9 @@ export class Game {
     this.zone.wall.visible = false;
     this.drivenVehicle = null;
     this.pausedByUser = false;
+    this.inventoryOpen = false;
+    this.uiBlocking = false;
+    this.deathInfo = null;
     this.controls.release();
   }
 
@@ -570,9 +706,12 @@ export class Game {
     healSound: (k) => (k === "plate" ? audio.plate() : audio.heal()),
     landDamage: (dmg) => {
       const r = this.player.applyDamage(dmg);
+      this.recordDamage("FALL", dmg);
       audio.hurt();
       this.camShake = 0.4;
-      if (r.died) this.onPlayerDeath("GRAVITY", "the ground", false);
+      if (r.died) {
+        this.onPlayerDeath({ killer: "THE GROUND", weapon: null, headshot: false });
+      }
     },
     interactPressed: () => this.tryPickup(),
     toggleFire: () => this.tryUse(),
@@ -773,7 +912,8 @@ export class Game {
       }
       case "player": {
         this.fx.blood(hitPoint);
-        let pdmg = dmg * (shooter.bot ? shooter.bot.skill.dmgMult : 1);
+        const pdmg = dmg * (shooter.bot ? shooter.bot.skill.dmgMult : 1);
+        this.recordDamage(shooter.bot?.name ?? "HOSTILE", pdmg);
         const res = this.player.applyDamage(pdmg);
         this.camShake = Math.min(this.camShake + 0.25, 0.6);
         audio.hurt();
@@ -784,7 +924,15 @@ export class Game {
           amount: pdmg,
         };
         this.emit({ type: "damageFlash", ev });
-        if (res.died) this.onPlayerDeath(shooter.bot?.name ?? "HOSTILE", WEAPONS[w.defId].name, headshot);
+        if (res.died) {
+          this.onPlayerDeath({
+            killer: shooter.bot?.name ?? "HOSTILE",
+            weapon: w,
+            headshot,
+            isAi: true,
+            origin: shooter.bot ? shooter.bot.pos.clone() : origin.clone(),
+          });
+        }
         break;
       }
     }
@@ -807,7 +955,10 @@ export class Game {
     this.explosionAt(p, 10, shooter);
     if (this.drivenVehicle === v) {
       const res = this.player.applyDamage(120);
-      if (res.died) this.onPlayerDeath("VEHICLE", "explosion", false);
+      this.recordDamage("VEHICLE EXPLOSION", 120);
+      if (res.died) {
+        this.onPlayerDeath({ killer: "YOUR VEHICLE", weapon: null, headshot: false });
+      }
     }
   }
 
@@ -829,9 +980,18 @@ export class Game {
     // damage player
     if (d2p < radius && this.losClear(pos, this.player.eyePos)) {
       const dmg = lerp(150, 15, d2p / radius);
+      this.recordDamage(shooter.bot?.name ?? (shooter.player ? "OWN EXPLOSIVE" : "EXPLOSION"), dmg);
       const res = this.player.applyDamage(dmg);
       audio.hurt();
-      if (res.died) this.onPlayerDeath(shooter.bot?.name ?? (shooter.player ? "OWN DEMOLITION" : "EXPLOSION"), "explosion", false);
+      if (res.died) {
+        this.onPlayerDeath({
+          killer: shooter.bot?.name ?? (shooter.player ? "OWN EXPLOSIVE" : "EXPLOSION"),
+          weapon: null,
+          headshot: false,
+          isAi: !!shooter.bot,
+          origin: pos.clone(),
+        });
+      }
     }
     // chain vehicles
     for (const v of this.vehicles.vehicles) {
@@ -952,9 +1112,41 @@ export class Game {
     this.emit({ type: "killfeed", entry });
   }
 
-  private onPlayerDeath(killerName: string, weapon: string, headshot: boolean) {
+  /** Appends one hit to the K.I.A. damage recap (rules live in deathRecap.ts). */
+  private recordDamage(source: string, amount: number): void {
+    recordRecap(this.recentDamage, source, amount, this.time);
+  }
+
+  /** Squadmates still on their feet — the spectate roster. */
+  private aliveSquadmates(): Bot[] {
+    return this.bots.bots.filter((b) => b.friendly && b.alive && !b.downed);
+  }
+
+  /**
+   * Builds the structured death payload for the K.I.A. card.
+   *
+   * Environmental deaths have no shooter, so `distance` is 0 and the weapon
+   * reads as an em dash rather than a fabricated gun.
+   */
+  private buildDeathInfo(cause: DeathCause): DeathInfo {
+    const def = cause.weapon ? WEAPONS[cause.weapon.defId] : null;
+    const mates = this.aliveSquadmates();
+    return {
+      killer: cause.killer,
+      killerIsAi: cause.isAi ?? false,
+      weapon: def ? def.name : "—",
+      weaponRarity: cause.weapon?.rarity ?? "common",
+      distance: eliminationDistance(cause.origin ?? null, this.player.pos),
+      headshot: cause.headshot,
+      recap: recapEntries(this.recentDamage),
+      squadmatesAlive: mates.length,
+      canSpectate: mates.length > 0,
+    };
+  }
+
+  private onPlayerDeath(cause: DeathCause) {
     if (this.player.dead) return;
-    const mates = this.bots.bots.filter((b) => b.friendly && b.alive && !b.downed);
+    const mates = this.aliveSquadmates();
     if (!this.player.downed && mates.length > 0 && this.mode !== "solo") {
       // go down
       this.player.downed = true;
@@ -964,35 +1156,57 @@ export class Game {
       audio.stinger(false);
       return;
     }
-    this.killPlayer(killerName, weapon, headshot);
+    this.killPlayer(cause);
   }
 
   /**
    * Final death: sets the `died` flag the API stores, releases the controls and
-   * either hands over to spectating or ends the match.
+   * hands over to the K.I.A. card.
    *
-   * Every path that used to write `player.dead = true` by hand funnels through
-   * here, so `died` can never disagree with `player.dead`.
+   * The card owns the match for a moment (`phase === "dead"`): the world keeps
+   * simulating around it so the squad can still win, and `dismissDeath` then
+   * either starts spectating or ends the match. Every path that used to write
+   * `player.dead = true` by hand funnels through here, so `died` can never
+   * disagree with `player.dead`.
    */
-  private killPlayer(killerName: string, weapon: string, headshot: boolean): void {
+  private killPlayer(cause: DeathCause): void {
     if (this.player.dead) return;
     this.player.dead = true;
     this.player.downed = false;
     this.stats.died = true;
-    this.deathInfo = { killer: killerName, weapon };
+    const info = this.buildDeathInfo(cause);
+    this.deathInfo = info;
     audio.stinger(false);
-    this.emitKillfeed(killerName, this.callsign, weapon, headshot);
+    this.emitKillfeed(cause.killer, this.callsign, info.weapon, cause.headshot);
     this.controls.release();
+    // The card is interactive: the cursor belongs to it until it is dismissed.
+    this.setUiBlocking(true);
+    this.emit({ type: "death", info });
+    this.setPhase("dead");
+    this.announce(
+      "K.I.A.",
+      info.canSpectate
+        ? `Eliminated by ${info.killer} — ${info.squadmatesAlive} squadmate(s) still fighting`
+        : `Eliminated by ${info.killer} — ${info.weapon}`,
+      "warn",
+    );
+  }
 
-    const aliveMates = this.bots.bots.filter((b) => b.friendly && b.alive);
-    if (aliveMates.length > 0) {
-      this.spectateTarget = aliveMates[0];
+  /**
+   * Leaves the K.I.A. card: spectate the squad when anyone is left, otherwise
+   * finish the match. Safe to call twice (the phase guard absorbs a double click).
+   */
+  dismissDeath(): void {
+    if (this.phase !== "dead") return;
+    this.setUiBlocking(false);
+    const mates = this.aliveSquadmates();
+    if (mates.length > 0) {
+      this.spectateTarget = mates[0];
       this.setPhase("spectate");
-      this.announce("K.I.A.", `Eliminated by ${killerName} — spectating ${aliveMates[0].name}`, "warn");
-    } else {
-      this.announce("K.I.A.", `Eliminated by ${killerName} — ${weapon}`, "warn");
-      this.finishMatch(false);
+      this.announce("SPECTATING", `${mates[0].name} — Q/E to cycle`, "info");
+      return;
     }
+    this.finishMatch(false);
   }
 
   /**
@@ -1006,7 +1220,7 @@ export class Game {
   }
 
   private checkMatchEnd() {
-    if (this.phase !== "combat" && this.phase !== "spectate") return;
+    if (this.phase !== "combat" && this.phase !== "spectate" && this.phase !== "dead") return;
     const teams = new Set<number>();
     for (const b of this.bots.bots) if (b.alive) teams.add(b.team);
     if (!this.player.dead) teams.add(0);
@@ -1046,6 +1260,8 @@ export class Game {
       durationSec: Math.floor(this.matchTime),
       xpBreakdown,
       totalXp,
+      levelBefore: this.playerLevel,
+      xpBefore: this.xpAtDeploy,
     };
     this.setPhase(won ? "victory" : "defeat");
     audio.stinger(won);
@@ -1075,21 +1291,19 @@ export class Game {
     const it = this.loot.findNearest(this.player.eyePos, 2.6);
     if (!it) return;
     if (it.spec.kind === "attachment") {
-      // attach to current weapon if slot free
-      const w = this.player.weapon;
-      if (!w) { this.showLootMsg("NO WEAPON EQUIPPED"); return; }
-      const attId = it.spec.attachmentId!;
-      const slot = (attId === "reflex" || attId === "holo2x" || attId === "scope4x") ? "optic"
-        : (attId === "suppressor" || attId === "compensator") ? "muzzle"
-        : attId === "extmag" ? "mag" : "under";
-      if (w.attachments[slot]) { this.showLootMsg(`${slot.toUpperCase()} SLOT OCCUPIED`); return; }
-      w.attachments[slot] = attId;
-      if (slot === "mag") w.magAmmo = Math.min(w.magAmmo + 5, magSizeWith(WEAPONS[w.defId], "extmag"));
+      // `Player.giveLoot` mounts on the active weapon when the slot is free and
+      // stows it otherwise — one rule, shared with the backpack panel.
+      const attMsg = this.player.giveLoot(it.spec);
+      if (!attMsg) {
+        this.showLootMsg(this.player.weapon ? "BACKPACK FULL" : "NO WEAPON EQUIPPED");
+        return;
+      }
       this.loot.take(it);
-      this.vm.setWeapon(w);
+      this.vm.setWeapon(this.player.weapon);
       audio.pickup();
       this.contractProgress("scavenger");
-      this.showLootMsg(`ATTACHED ${it.label}`);
+      this.showLootMsg(attMsg);
+      if (this.inventoryOpen) this.emitInventory();
       return;
     }
     // determine which slot the weapon will occupy (mirrors giveLoot logic)
@@ -1157,6 +1371,183 @@ export class Game {
   private showLootMsg(m: string) {
     this.lootMessage = m;
     this.lootMessageT = 2.2;
+  }
+
+  // ============================================================
+  // BACKPACK ACTIONS (driven by InventoryOverlay)
+  // ============================================================
+  //
+  // Every action mutates live engine state, then re-emits the snapshot and
+  // refreshes the view model when the equipped weapon changed. Invalid actions
+  // are refused with a message instead of half-applying, so the panel can never
+  // show a state the engine does not actually have.
+
+  /** Backpack actions are only legal while the player is on their feet. */
+  private canManageGear(): boolean {
+    return this.phase === "combat" && !this.player.dead && !this.player.downed;
+  }
+
+  /** Drops a pickup at the player's feet, so it is a real world object again. */
+  private dropPickup(spec: LootSpec): void {
+    const { x, z } = this.player.pos;
+    const angle = this.rng() * Math.PI * 2;
+    const radius = 0.45 + this.rng() * 0.7;
+    this.loot.drop(
+      spec,
+      x + Math.cos(angle) * radius,
+      terrainHeight(x, z) + 0.12,
+      z + Math.sin(angle) * radius,
+    );
+  }
+
+  /** Puts a mod back into the backpack, or on the ground when it is full. */
+  private stowOrDrop(attachmentId: string): void {
+    const label = ATTACHMENTS[attachmentId]?.name ?? "ATTACHMENT";
+    if (this.player.looseAttachments.length < CARRY_LIMITS.loose) {
+      this.player.looseAttachments.push(attachmentId);
+      this.showLootMsg(`${label} → BACKPACK`);
+      return;
+    }
+    this.dropPickup({ kind: "attachment", attachmentId });
+    this.showLootMsg(`BACKPACK FULL — ${label} DROPPED`);
+  }
+
+  /** Equips a carried weapon by slot index. */
+  equipSlot(index: number): void {
+    const weapon = this.player.weapons[index];
+    if (!this.canManageGear() || !weapon || this.player.slot === index) return;
+    this.player.slot = index;
+    this.player.switchTimer = 0;
+    this.player.reloading = 0;
+    this.vm.setWeapon(weapon);
+    audio.equip();
+    this.showLootMsg(WEAPONS[weapon.defId].name);
+    this.emitInventory();
+    this.emitHud();
+  }
+
+  /** Starts a plate / bandage / medkit use from the backpack. */
+  useItem(kind: "plate" | "bandage" | "medkit"): void {
+    if (!this.canManageGear()) return;
+    const started = this.player.startHeal(kind);
+    if (!started) {
+      this.showLootMsg(
+        kind === "plate"
+          ? this.player.plates <= 0 ? "NO PLATES" : "ARMOR ALREADY FULL"
+          : this.player[kind === "bandage" ? "bandages" : "medkits"] <= 0
+            ? `NO ${kind.toUpperCase()}S`
+            : "ALREADY AT FULL HEALTH",
+      );
+      return;
+    }
+    audio.heal();
+    this.showLootMsg(kind === "plate" ? "PLATING…" : kind === "bandage" ? "BANDAGING…" : "HEALING…");
+    this.emitInventory();
+  }
+
+  /** Throws a carried weapon into the world. */
+  dropWeapon(index: number): void {
+    if (!this.canManageGear()) return;
+    const wasActive = index === this.player.slot;
+    const dropped = clearWeaponSlot(this.player, index);
+    if (!dropped) return;
+    this.dropPickup({ kind: "weapon", weapon: dropped });
+    if (wasActive || !this.player.weapon) this.vm.setWeapon(this.player.weapon);
+    this.showLootMsg(`DROPPED ${WEAPONS[dropped.defId].name}`);
+    this.emitInventory();
+    this.emitHud();
+  }
+
+  /** Drops one carried consumable. */
+  dropCarry(kind: "plate" | "bandage" | "medkit" | "grenade"): void {
+    if (!this.canManageGear()) return;
+    const counts = {
+      plate: "plates",
+      bandage: "bandages",
+      medkit: "medkits",
+      grenade: "grenades",
+    } as const;
+    const key = counts[kind];
+    if (this.player[key] <= 0) return;
+    this.player[key] -= 1;
+    this.dropPickup({ kind });
+    this.showLootMsg(`DROPPED ${kind.toUpperCase()}`);
+    this.emitInventory();
+    this.emitHud();
+  }
+
+  /** Mounts a loose mod on a carried weapon (replacing what was there). */
+  mountLoose(looseIndex: number, weaponSlot: number): void {
+    if (!this.canManageGear()) return;
+    const weapon = this.player.weapons[weaponSlot];
+    if (!weapon) return;
+    const id = this.player.looseAttachments[looseIndex];
+    if (!id) return;
+    if (!canMount(weapon.defId, id)) {
+      this.showLootMsg(`${ATTACHMENTS[id]?.name ?? "MOD"} DOES NOT FIT`);
+      return;
+    }
+    takeLoose(this.player, looseIndex);
+    const outcome = attachToWeapon(weapon, id);
+    if (!outcome.ok) {
+      this.player.looseAttachments.splice(looseIndex, 0, id);
+      this.showLootMsg(outcome.reason);
+      return;
+    }
+    if (outcome.replaced) this.stowOrDrop(outcome.replaced);
+    if (weaponSlot === this.player.slot) this.vm.setWeapon(weapon);
+    this.showLootMsg(`MOUNTED ${ATTACHMENTS[id].name}`);
+    this.emitInventory();
+    this.emitHud();
+  }
+
+  /** Removes a mounted mod back into the backpack. */
+  unmountAttachment(weaponSlot: number, slot: AttachSlot): void {
+    if (!this.canManageGear()) return;
+    const weapon = this.player.weapons[weaponSlot];
+    if (!weapon) return;
+    const id = detachFromWeapon(weapon, slot);
+    if (!id) return;
+    this.stowOrDrop(id);
+    if (weaponSlot === this.player.slot) this.vm.setWeapon(weapon);
+    this.emitInventory();
+    this.emitHud();
+  }
+
+  /** Moves a mounted mod from one carried weapon to another. */
+  transferAttachment(fromSlot: number, slot: AttachSlot, toSlot: number): void {
+    if (!this.canManageGear() || fromSlot === toSlot) return;
+    const from = this.player.weapons[fromSlot];
+    const to = this.player.weapons[toSlot];
+    if (!from || !to) return;
+    const outcome = moveAttachment(from, slot, to);
+    if (!outcome.ok) {
+      this.showLootMsg(outcome.reason);
+      return;
+    }
+    if (outcome.displaced) this.stowOrDrop(outcome.displaced);
+    if (this.player.slot === fromSlot || this.player.slot === toSlot) {
+      this.vm.setWeapon(this.player.weapon);
+    }
+    this.showLootMsg("MOD TRANSFERRED");
+    this.emitInventory();
+    this.emitHud();
+  }
+
+  /** Throws a loose mod into the world. */
+  dropLoose(looseIndex: number): void {
+    if (!this.canManageGear()) return;
+    const id = takeLoose(this.player, looseIndex);
+    if (!id) return;
+    this.dropPickup({ kind: "attachment", attachmentId: id });
+    this.showLootMsg(`DROPPED ${ATTACHMENTS[id]?.name ?? "MOD"}`);
+    this.emitInventory();
+  }
+
+  /** Free attachment slots on a weapon — the UI asks instead of re-deriving. */
+  attachmentSlotsFor(weaponSlot: number): AttachSlot[] {
+    const weapon = this.player.weapons[weaponSlot];
+    return weapon ? freeAttachmentSlots(weapon) : [];
   }
 
   // ============================================================
@@ -1305,6 +1696,18 @@ export class Game {
       return;
     }
 
+    // ---------- K.I.A. card ----------
+    // The card is on screen, but the match must not stop: the squad is still
+    // fighting, and a squad win (or wipe) has to end the match behind the card.
+    if (this.phase === "dead") {
+      this.updateBots(dt);
+      this.updateGrenades(dt);
+      this.updateZone(dt);
+      this.updateSkirmish(dt);
+      this.checkMatchEnd();
+      return;
+    }
+
     // ---------- spectate ----------
     if (this.phase === "spectate") {
       // The player is dead: no movement, weapons or healing, but the world
@@ -1379,7 +1782,7 @@ export class Game {
     // bleedout
     if (this.player.downed && !this.player.dead && this.player.bleedout <= 0) {
       this.player.hp = 0;
-      this.killPlayer("BLED OUT", "—", false);
+      this.killPlayer({ killer: this.deathInfo?.killer ?? "BLEED OUT", weapon: null, headshot: false });
     }
 
     this.updateBots(dt);
@@ -1492,8 +1895,12 @@ export class Game {
         }
       }
       if (!this.player.dead && this.phase === "combat" && this.zone.isOutside(this.player.pos.x, this.player.pos.z)) {
-        const res = this.player.applyDamage(this.zone.dps() * 0.5);
-        if (res.died) this.onPlayerDeath("THE ZONE", "gas", false);
+        const zoneDmg = this.zone.dps() * 0.5;
+        this.recordDamage("THE ZONE", zoneDmg);
+        const res = this.player.applyDamage(zoneDmg);
+        if (res.died) {
+          this.onPlayerDeath({ killer: "THE ZONE", weapon: null, headshot: false });
+        }
       }
     }
     // storm lightning
@@ -1576,7 +1983,7 @@ export class Game {
    */
   cycleSpectate(step: number): void {
     if (this.phase !== "spectate") return;
-    const alive = this.bots.bots.filter((b) => b.friendly && b.alive);
+    const alive = this.aliveSquadmates();
     if (alive.length === 0) {
       this.finishMatch(false);
       return;
@@ -1595,7 +2002,7 @@ export class Game {
 
   private acquireSpectate() {
     if (this.spectateTarget && this.spectateTarget.alive) return;
-    const alive = this.bots.bots.filter((b) => b.friendly && b.alive);
+    const alive = this.aliveSquadmates();
     this.spectateTarget = alive.length > 0 ? alive[0] : null;
   }
 
@@ -1623,6 +2030,24 @@ export class Game {
       this.camera.updateProjectionMatrix();
       this.vm.root.visible = false;
       audio.setListener(this.camera.position, 0);
+      return;
+    }
+
+    if (this.phase === "dead") {
+      // Hold the death view: a slow settle onto the ground sells the kill
+      // without costing a cutscene, and it keeps the card's backdrop readable.
+      const eye = p.eyePos;
+      this.camera.position.set(eye.x, eye.y + 0.35, eye.z);
+      this.camera.fov = damp(this.camera.fov, this.settings.fov, 5, dt);
+      this.camera.rotation.set(
+        p.pitch - 0.18 + shakeX,
+        p.yaw + shakeY,
+        0,
+        "YXZ",
+      );
+      this.camera.updateProjectionMatrix();
+      this.vm.root.visible = false;
+      audio.setListener(this.camera.position, p.yaw);
       return;
     }
 
@@ -1749,6 +2174,7 @@ export class Game {
       bleedout: Math.max(0, p.bleedout),
       beingRevived: this.bots.bots.some((b) => b.friendly && b.alive && b.state === "revive" && b.reviveTarget === "player"),
       spectating: this.phase === "spectate" ? this.spectateTarget?.name ?? null : null,
+      spectate: this.spectateInfo(),
       contracts: this.contracts,
       teammates: this.bots.bots
         .filter((b) => b.friendly)
@@ -1760,6 +2186,33 @@ export class Game {
       lookMode: this.controls.mode,
     };
     this.emit({ type: "hud", hud });
+  }
+
+  /**
+   * Live read-out for the spectator bar: who is being watched, their health,
+   * kit and score, plus the surviving-team count the bar displays.
+   */
+  private spectateInfo(): SpectateInfo | null {
+    if (this.phase !== "spectate") return null;
+    const target = this.spectateTarget;
+    if (!target) return null;
+    const alive = this.aliveSquadmates();
+    const index = alive.indexOf(target);
+    const teamSet = new Set<number>();
+    for (const b of this.bots.bots) if (b.alive) teamSet.add(b.team);
+    return {
+      name: target.name,
+      hp: Math.max(0, Math.round(target.hp)),
+      maxHp: 100,
+      armor: Math.max(0, Math.round(target.armor)),
+      weaponName: WEAPONS[target.weapon.defId].name,
+      weaponRarity: target.weapon.rarity,
+      kills: target.kills,
+      downed: target.downed,
+      index: index === -1 ? 1 : index + 1,
+      total: Math.max(1, alive.length),
+      teamsAlive: teamSet.size,
+    };
   }
 
   // ============================================================

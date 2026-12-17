@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { World, terrainHeight, surfaceAt, WATER_Y } from "./world";
 import { WeaponInstance, Caliber, LootSpec, Rarity } from "./types";
 import { WEAPONS, magSizeWith, opticZoom, CALIBER_NAMES } from "./weaponsData";
+import { CARRY_LIMITS, stowAttachment } from "./inventory";
 import { clamp, lerp, damp } from "./utils";
 
 export interface InputState {
@@ -32,6 +33,37 @@ export interface PlayerHooks {
 const EYE_STAND = 1.62;
 const EYE_CROUCH = 1.05;
 
+/**
+ * The gear a match starts with.
+ *
+ * Built by `Game.startMatch` from the player's chosen loadout, so a match can
+ * begin with anything from a bare sidearm to a fully kitted M4. `Player` itself
+ * has no opinion about loadouts — it only knows how to hold a kit.
+ */
+export interface StartingKit {
+  /** Slot 0 = primary, 1 = secondary, 2 = sidearm. `null` slots stay empty. */
+  weapons: (WeaponInstance | null)[];
+  slot: number;
+  reserve: Record<Caliber, number>;
+  plates: number;
+  bandages: number;
+  medkits: number;
+  grenades: number;
+}
+
+/** The emergency kit used when no loadout is supplied (tests, legacy paths). */
+export function bareKit(): StartingKit {
+  return {
+    weapons: [null, null, { defId: "p9", rarity: "common", attachments: {}, magAmmo: 15 }],
+    slot: 2,
+    reserve: { "9mm": 60, "556": 0, "762": 0, "12g": 0, "338": 0 },
+    plates: 0,
+    bandages: 0,
+    medkits: 0,
+    grenades: 1,
+  };
+}
+
 export class Player {
   pos = new THREE.Vector3(0, 100, 0); // feet
   vel = new THREE.Vector3();
@@ -55,6 +87,8 @@ export class Player {
   weapons: (WeaponInstance | null)[] = [null, null, null];
   slot = 0;
   reserve: Record<Caliber, number> = { "9mm": 0, "556": 0, "762": 0, "12g": 0, "338": 0 };
+  /** Mods carried but not mounted, in pickup order (see `game/inventory.ts`). */
+  looseAttachments: string[] = [];
 
   fireCooldown = 0;
   reloading = 0;
@@ -108,16 +142,29 @@ export class Player {
     return Math.max(def.zoom, optic);
   }
 
-  reset() {
+  /**
+   * Resets the player for a new match.
+   *
+   * Without a kit the player deploys with the bare sidearm (the pre-Phase-2
+   * behaviour); the game always passes the loadout the player chose in the
+   * lobby, so that path is only used by tests and defensive fallbacks.
+   */
+  reset(kit: StartingKit = bareKit()) {
     this.hp = this.maxHp;
     this.armor = 0;
-    this.plates = 0;
-    this.bandages = 0;
-    this.medkits = 0;
-    this.grenades = 1;
-    this.weapons = [null, null, { defId: "p9", rarity: "common", attachments: {}, magAmmo: 15 }];
-    this.slot = 2;
-    this.reserve = { "9mm": 60, "556": 0, "762": 0, "12g": 0, "338": 0 };
+    this.plates = kit.plates;
+    this.bandages = kit.bandages;
+    this.medkits = kit.medkits;
+    this.grenades = kit.grenades;
+    // Weapons are copied so a live match can never mutate the loadout itself.
+    this.weapons = kit.weapons.map((w) =>
+      w === null
+        ? null
+        : { ...w, attachments: { ...w.attachments } },
+    );
+    this.slot = Math.min(Math.max(kit.slot, 0), this.weapons.length - 1);
+    this.reserve = { ...kit.reserve };
+    this.looseAttachments = [];
     this.downed = false;
     this.dead = false;
     this.kills = 0;
@@ -140,19 +187,19 @@ export class Player {
         return `+${spec.amount} ${CALIBER_NAMES[cal]}`;
       }
       case "plate":
-        if (this.plates >= 5) return null;
+        if (this.plates >= CARRY_LIMITS.plates) return null;
         this.plates++;
         return "+1 ARMOR PLATE";
       case "bandage":
-        if (this.bandages >= 8) return null;
+        if (this.bandages >= CARRY_LIMITS.bandages) return null;
         this.bandages++;
         return "+1 BANDAGE";
       case "medkit":
-        if (this.medkits >= 3) return null;
+        if (this.medkits >= CARRY_LIMITS.medkits) return null;
         this.medkits++;
         return "+1 MEDKIT";
       case "grenade":
-        if (this.grenades >= 4) return null;
+        if (this.grenades >= CARRY_LIMITS.grenades) return null;
         this.grenades++;
         return "+1 FRAG";
       case "weapon": {
@@ -175,8 +222,12 @@ export class Player {
           ? `${def.name} ⇄ ${WEAPONS[replaced.defId].name}`
           : def.name;
       }
-      case "attachment":
-        return "ATTACHMENT"; // handled by game (attaches to current weapon)
+      case "attachment": {
+        // Mounted on the active weapon when the slot is free, otherwise stowed.
+        const id = spec.attachmentId;
+        if (!id) return null;
+        return stowAttachment(this, id);
+      }
     }
     return null;
   }

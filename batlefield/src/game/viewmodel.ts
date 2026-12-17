@@ -3,11 +3,14 @@
 // ============================================================
 import * as THREE from "three";
 import { WeaponInstance, Rarity, RARITY_COLORS } from "./types";
-import { WEAPONS } from "./weaponsData";
+import { WEAPONS, camoDef } from "./weaponsData";
 import { clamp, damp, lerp } from "./utils";
 
 const HIP_POS = new THREE.Vector3(0.26, -0.235, -0.42);
 const ADS_POS = new THREE.Vector3(0, -0.0885, -0.34);
+
+/** Factory finish, restored whenever a weapon without a camo is equipped. */
+const FACTORY_COLORS = { metal: 0x2b2f33, polymer: 0x1a1c1f, wood: 0x6b4a2c } as const;
 
 export class ViewModel {
   root = new THREE.Group();      // attached to camera
@@ -58,11 +61,7 @@ export class ViewModel {
 
   setWeapon(w: WeaponInstance | null) {
     this.weapon = w;
-    // clear gun
-    while (this.gun.children.length > 0) {
-      const c = this.gun.children[0];
-      this.gun.remove(c);
-    }
+    this.clearGun();
     this.gun.add(this.muzzle);
     this.magMesh = null;
     this.boltMesh = null;
@@ -71,6 +70,7 @@ export class ViewModel {
     this.accent.color.set(RARITY_COLORS[w.rarity]);
     this.accent.emissive.set(RARITY_COLORS[w.rarity]);
     this.accent.emissiveIntensity = 0.25;
+    this.applyCamo(w);
 
     const M = this.metal, P = this.polymer, W = this.wood, A = this.accent;
     switch (def.cls) {
@@ -195,6 +195,77 @@ export class ViewModel {
       this.box(this.accent, 0.025, 0.025, 0.04, 0, -0.035, -0.3);
     }
     this.equipT = 0;
+  }
+
+  /**
+   * Removes the current weapon's meshes, releasing their geometries.
+   *
+   * The four body materials are owned by this instance and reused by every
+   * weapon, so they survive a swap; anything created per weapon (scope glass)
+   * is disposed here instead of being leaked on every equip.
+   */
+  private clearGun(): void {
+    const shared = new Set<THREE.Material>([this.metal, this.polymer, this.wood, this.accent]);
+    for (let i = this.gun.children.length - 1; i >= 0; i--) {
+      const child = this.gun.children[i];
+      if (child === this.muzzle) continue;
+      child.traverse((node) => {
+        const mesh = node as THREE.Mesh;
+        if (mesh.geometry) mesh.geometry.dispose();
+        const material = mesh.material;
+        if (Array.isArray(material)) {
+          for (const m of material) if (!shared.has(m)) m.dispose();
+        } else if (material && !shared.has(material)) {
+          material.dispose();
+        }
+      });
+      this.gun.remove(child);
+    }
+  }
+
+  /** Releases every GPU resource this view model owns. */
+  dispose(): void {
+    this.clearGun();
+    this.gun.remove(this.muzzle);
+    this.root.removeFromParent();
+    this.metal.dispose();
+    this.polymer.dispose();
+    this.wood.dispose();
+    this.accent.dispose();
+    this.weapon = null;
+  }
+
+  /**
+   * Tints the view-model's shared materials with the weapon's finish.
+   *
+   * The three body materials are reused across every weapon (one material set,
+   * one shader compile), so the camo is applied to colours rather than swapped
+   * for new materials — equipping a weapon stays allocation-free.
+   */
+  private applyCamo(w: WeaponInstance): void {
+    const camo = w.camo ? camoDef(w.camo) : null;
+    if (!camo) {
+      this.metal.color.setHex(FACTORY_COLORS.metal);
+      this.metal.metalness = 0.65;
+      this.metal.roughness = 0.42;
+      this.polymer.color.setHex(FACTORY_COLORS.polymer);
+      this.polymer.metalness = 0.1;
+      this.polymer.roughness = 0.85;
+      this.wood.color.setHex(FACTORY_COLORS.wood);
+      return;
+    }
+    this.metal.color.set(camo.primary);
+    this.metal.metalness = camo.metallic;
+    this.metal.roughness = camo.roughness;
+    this.polymer.color.set(camo.secondary);
+    this.polymer.metalness = camo.metallic * 0.4;
+    this.polymer.roughness = Math.min(1, camo.roughness + 0.2);
+    this.wood.color.set(camo.secondary);
+    // The trim is the camo's own highlight colour, so a finished weapon reads as
+    // one object instead of a rarity glow stuck to a painted body.
+    this.accent.color.set(camo.accent);
+    this.accent.emissive.set(camo.accent);
+    this.accent.emissiveIntensity = 0.18;
   }
 
   getMuzzleWorld(out: THREE.Vector3): THREE.Vector3 {

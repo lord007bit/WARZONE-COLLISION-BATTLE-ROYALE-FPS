@@ -14,6 +14,8 @@ export interface ProfileWire extends CareerProfile {
   callsign: string;
   /** Stored settings blob; sanitised by the client before use. */
   settings: Record<string, unknown> | null;
+  /** Stored `{ loadouts, activeIndex }` blob; sanitised before use. */
+  loadouts: Record<string, unknown> | null;
   createdAt: string;
   updatedAt: string;
 }

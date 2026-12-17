@@ -7,8 +7,10 @@ import { describeProbe, probeWebGL2 } from "@/game/capabilities";
 import {
   ContractState,
   DEFAULT_SETTINGS,
+  DeathInfo,
   GamePhase,
   HudState,
+  InventorySnapshot,
   KillEntry,
   MatchEndStats,
   SettingsData,
@@ -36,11 +38,20 @@ import {
   type QueuedMatch,
 } from "@/lib/matchQueue";
 import { sanitizeSettings, settingsEqual } from "@/lib/settings";
+import {
+  DEFAULT_LOADOUTS,
+  activeLoadout,
+  loadoutsEqual,
+  sanitizeLoadouts,
+  type Loadouts,
+} from "@/lib/loadouts";
 import Lobby from "./Lobby";
 import Hud from "./Hud";
 import MapOverlay from "./MapOverlay";
 import EndScreen from "./EndScreen";
 import SettingsModal from "./SettingsModal";
+import InventoryOverlay from "./InventoryOverlay";
+import DeathCard from "./DeathCard";
 import FatalScreen from "./FatalScreen";
 import ErrorBoundary from "./ErrorBoundary";
 import { audio } from "@/game/audio";
@@ -73,6 +84,9 @@ const STORAGE = {
   settings: "wc_settings",
   /** Millisecond timestamp of the last settings write the server accepted. */
   settingsSyncedAt: "wc_settings_synced_at",
+  loadouts: "wc_loadouts",
+  /** Millisecond timestamp of the last loadouts write the server accepted. */
+  loadoutsSyncedAt: "wc_loadouts_synced_at",
 } as const;
 
 const HISTORY_LIMIT = 8;
@@ -104,6 +118,12 @@ function loadInitialSettings(): SettingsData {
   const storage = safeStorage();
   const raw = storage?.getItem(STORAGE.settings) ?? null;
   return sanitizeSettings(raw === null ? null : parseJson(raw));
+}
+
+function loadInitialLoadouts(): Loadouts {
+  const storage = safeStorage();
+  const raw = storage?.getItem(STORAGE.loadouts) ?? null;
+  return sanitizeLoadouts(raw === null ? null : parseJson(raw));
 }
 
 function profileFromWire(wire: ProfileWire): ProfileState {
@@ -170,6 +190,14 @@ function GameShell() {
   const settingsRef = useRef<SettingsData>(settings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
+  /** Backpack: the engine emits the snapshot, React only owns "is it open". */
+  const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [inventory, setInventory] = useState<InventorySnapshot | null>(null);
+  /** K.I.A. card payload (null once dismissed). */
+  const [deathInfo, setDeathInfo] = useState<DeathInfo | null>(null);
+  const [loadouts, setLoadouts] = useState<Loadouts>(() => loadInitialLoadouts());
+  /** Loadouts readable from callbacks that must not re-subscribe. */
+  const loadoutsRef = useRef<Loadouts>(loadouts);
   const [profile, setProfile] = useState<ProfileState | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [lastMode, setLastMode] = useState<SquadMode>("solo");
@@ -177,6 +205,10 @@ function GameShell() {
   useEffect(() => {
     profileRef.current = profile;
   }, [profile]);
+
+  useEffect(() => {
+    loadoutsRef.current = loadouts;
+  }, [loadouts]);
 
   // ---------------------------------------------------------------- settings
   /** Applies settings locally (state + cache + engine). Never talks to the API. */
@@ -250,6 +282,74 @@ function GameShell() {
       if (server === null || !settingsEqual(next, server)) void pushSettings(next);
     },
     [applySettings, pushSettings],
+  );
+
+  // ---------------------------------------------------------------- loadouts
+  /**
+   * Applies loadouts locally: React state, the ref the engine reads, and the
+   * `localStorage` cache. Never touches the network.
+   */
+  const applyLoadouts = useCallback((next: Loadouts) => {
+    const clean = sanitizeLoadouts(next);
+    loadoutsRef.current = clean;
+    setLoadouts(clean);
+    safeStorage()?.setItem(STORAGE.loadouts, JSON.stringify(clean));
+  }, []);
+
+  /**
+   * Writes loadouts to the profile. The sync stamp only advances when the
+   * server confirms, exactly like settings, so offline edits stay authoritative
+   * until they are actually stored.
+   */
+  const pushLoadouts = useCallback(async (next: Loadouts) => {
+    const id = profileRef.current?.id;
+    if (!id) return;
+    try {
+      const res = await fetch("/api/profile", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ id, loadouts: next }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as ProfilePostResponse;
+      if (data.offline) return;
+      safeStorage()?.setItem(STORAGE.loadoutsSyncedAt, String(Date.now()));
+    } catch {
+      // Offline: the cache stays authoritative and the next edit retries.
+    }
+  }, []);
+
+  /** Player edit in the armory: apply locally, then push if it changed. */
+  const updateLoadouts = useCallback(
+    (next: Loadouts) => {
+      const clean = sanitizeLoadouts(next);
+      applyLoadouts(clean);
+      void pushLoadouts(clean);
+    },
+    [applyLoadouts, pushLoadouts],
+  );
+
+  /**
+   * Reconciles the cached kits with the server's copy using the same
+   * deterministic precedence as settings: no cache → server; stale cache →
+   * server; newer local copy → local, pushed back up.
+   */
+  const hydrateLoadouts = useCallback(
+    (serverLoadouts: Record<string, unknown> | null, updatedAt: string) => {
+      const storage = safeStorage();
+      const localRaw = storage?.getItem(STORAGE.loadouts) ?? null;
+      const local = localRaw === null ? null : sanitizeLoadouts(parseJson(localRaw));
+      const syncedAt = Number(storage?.getItem(STORAGE.loadoutsSyncedAt) ?? 0);
+      const server = serverLoadouts === null ? null : sanitizeLoadouts(serverLoadouts);
+      const serverTime = Date.parse(updatedAt);
+      const serverIsNewer =
+        server !== null && (local === null || (Number.isFinite(serverTime) && syncedAt < serverTime));
+
+      const next = serverIsNewer && server !== null ? server : local ?? server ?? DEFAULT_LOADOUTS;
+      applyLoadouts(next);
+      if (server === null || !loadoutsEqual(next, server)) void pushLoadouts(next);
+    },
+    [applyLoadouts, pushLoadouts],
   );
 
   // ---------------------------------------------------------------- local progression
@@ -376,7 +476,18 @@ function GameShell() {
           setContracts([]);
           setMapOpen(false);
           setPaused(false);
+          setDeathInfo(null);
+          setInventoryOpen(false);
         }
+        // The card and the backpack belong to a live match; once it is over
+        // the result screen owns the screen.
+        if (ev.phase === "victory" || ev.phase === "defeat") {
+          setDeathInfo(null);
+          setInventoryOpen(false);
+        }
+        // The backpack only exists on the battlefield; leaving it must also
+        // hand the pointer back, or the next phase would stay input-blocked.
+        if (ev.phase !== "combat") setInventoryOpen(false);
         break;
       case "pause":
         setPaused(ev.paused);
@@ -411,6 +522,12 @@ function GameShell() {
         break;
       case "contract":
         setContracts([...ev.contracts]);
+        break;
+      case "inventory":
+        setInventory(ev.snapshot);
+        break;
+      case "death":
+        setDeathInfo(ev.info);
         break;
       case "matchEnd":
         setEndStats(ev.stats);
@@ -447,28 +564,32 @@ function GameShell() {
           setProfile(profileFromWire(data.profile));
           setHistory(data.history ?? []);
           hydrateSettings(data.profile.settings, data.profile.updatedAt);
+          hydrateLoadouts(data.profile.loadouts, data.profile.updatedAt);
           void flushQueue();
           return;
         }
 
-        // First run: create the profile with whatever settings this device has.
+        // First run: create the profile with whatever this device already has.
         const initial = loadInitialSettings();
+        const initialLoadouts = loadInitialLoadouts();
         try {
           await fetch("/api/profile", {
             method: "POST",
             headers: JSON_HEADERS,
-            body: JSON.stringify({ id, callsign, settings: initial }),
+            body: JSON.stringify({ id, callsign, settings: initial, loadouts: initialLoadouts }),
           });
         } catch {
           // Offline: the profile is created on the next successful contact.
         }
         setProfile(fallback);
         applySettings(initial);
+        applyLoadouts(initialLoadouts);
       } catch {
         if (cancelled) return;
-        // API unreachable: play with the local profile and local settings.
+        // API unreachable: play with the local profile, settings and kits.
         setProfile(fallback);
         applySettings(loadInitialSettings());
+        applyLoadouts(loadInitialLoadouts());
       }
     };
 
@@ -476,7 +597,7 @@ function GameShell() {
     return () => {
       cancelled = true;
     };
-  }, [applySettings, flushQueue, hydrateSettings]);
+  }, [applyLoadouts, applySettings, flushQueue, hydrateLoadouts, hydrateSettings]);
 
   // Replay the queue as soon as the browser reports connectivity.
   useEffect(() => {
@@ -521,9 +642,15 @@ function GameShell() {
   }, [handleEvent, isClient, probeFatal, submitMatch]);
 
   // Modal overlays own the keyboard: no pause toggling or firing behind them.
+  // (The backpack also releases the pointer itself — see `setInventoryOpen`.)
   useEffect(() => {
-    gameRef.current?.setUiBlocking(settingsOpen || mapOpen);
-  }, [settingsOpen, mapOpen]);
+    gameRef.current?.setUiBlocking(settingsOpen || mapOpen || inventoryOpen || deathInfo !== null);
+  }, [deathInfo, inventoryOpen, mapOpen, settingsOpen]);
+
+  // Hand the pointer to the backpack while it is open, and take it back after.
+  useEffect(() => {
+    gameRef.current?.setInventoryOpen(inventoryOpen);
+  }, [inventoryOpen]);
 
   const saveCallsign = useCallback((cs: string) => {
     const trimmed = cs.trim().slice(0, 16).toUpperCase();
@@ -545,15 +672,30 @@ function GameShell() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code === "KeyM" && !settingsOpen) setMapOpen((m) => !m);
+      // Backpack: `I` or `Tab`, only while the player is actually on the field.
+      if ((e.code === "KeyI" || e.code === "Tab") && !settingsOpen && !mapOpen) {
+        const playable = phase === "combat";
+        if (playable || inventoryOpen) {
+          e.preventDefault();
+          setInventoryOpen((open) => !open);
+        }
+      }
       if (e.code === "Escape") {
         // The engine pauses during a match; the UI closes its own overlays.
         setSettingsOpen(false);
         setMapOpen(false);
+        setInventoryOpen(false);
+      }
+      // The K.I.A. card is dismissed with Space or Enter as well as the button.
+      if ((e.code === "Space" || e.code === "Enter") && deathInfo) {
+        e.preventDefault();
+        gameRef.current?.dismissDeath();
+        setDeathInfo(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [settingsOpen]);
+  }, [deathInfo, inventoryOpen, mapOpen, phase, settingsOpen]);
 
   const deploy = useCallback((mode: SquadMode) => {
     audio.ensure();
@@ -561,13 +703,28 @@ function GameShell() {
     setLastMode(mode);
     setEndStats(null);
     setKillfeed([]);
-    // `startMatch` asks for pointer lock from inside this click gesture.
-    gameRef.current?.startMatch(mode);
+    setDeathInfo(null);
+    // The chosen kit is cloned inside the engine, so mid-match loot can never
+    // mutate the saved loadout.
+    gameRef.current?.startMatch(mode, {
+      loadout: activeLoadout(loadoutsRef.current),
+      level: profileRef.current?.level ?? 1,
+      xp: profileRef.current?.xp ?? 0,
+    });
   }, []);
 
   const backToLobby = useCallback(() => {
     audio.uiClick();
+    setDeathInfo(null);
+    setInventoryOpen(false);
     gameRef.current?.quitToMenu();
+  }, []);
+
+  /** Leaves the K.I.A. card: spectate the squad, or show the results. */
+  const dismissDeath = useCallback(() => {
+    audio.uiClick();
+    gameRef.current?.dismissDeath();
+    setDeathInfo(null);
   }, []);
 
   const resume = useCallback(() => {
@@ -594,6 +751,8 @@ function GameShell() {
           onDeploy={deploy}
           onOpenSettings={() => setSettingsOpen(true)}
           onSaveCallsign={saveCallsign}
+          loadouts={loadouts}
+          onChangeLoadouts={updateLoadouts}
         />
       )}
 
@@ -611,6 +770,20 @@ function GameShell() {
           mode={lastMode}
           callsign={profile?.callsign}
         />
+      )}
+
+      {/* BACKPACK — the engine owns the contents, this renders the snapshot */}
+      {inventoryOpen && inventory && phase === "combat" && (
+        <InventoryOverlay
+          snapshot={inventory}
+          gameRef={gameRef}
+          onClose={() => setInventoryOpen(false)}
+        />
+      )}
+
+      {/* K.I.A. CARD — shown before spectating (or results) */}
+      {deathInfo && phase === "dead" && (
+        <DeathCard info={deathInfo} callsign={profile?.callsign} onDismiss={dismissDeath} />
       )}
 
       {/* TACTICAL MAP */}

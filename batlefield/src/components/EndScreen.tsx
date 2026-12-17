@@ -1,7 +1,19 @@
 "use client";
 
-import { Trophy, Skull, RotateCcw, Home, ChevronRight } from "lucide-react";
+// ============================================================
+// END SCREEN — the full match report
+// ============================================================
+//
+// Everything here comes from data that is already persisted: `MatchEndStats`
+// is the same object `POST /api/matches` receives, and the level figures come
+// from the profile the rollup produced (or the local rollup, offline). Nothing
+// on this screen is estimated separately, which is what keeps it honest after a
+// reload.
+
+import { useEffect, useState } from "react";
+import { Trophy, Skull, RotateCcw, Home, ChevronRight, Sparkles, TrendingUp } from "lucide-react";
 import { MatchEndStats } from "@/game/types";
+import { camosUnlockedBetween } from "@/lib/loadouts";
 import { ProfileState } from "./GameApp";
 import { fmtTime } from "@/game/utils";
 
@@ -12,48 +24,70 @@ interface Props {
   onAgain: () => void;
 }
 
+function pct(part: number, whole: number): number {
+  if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((part / whole) * 100)));
+}
+
 export default function EndScreen({ stats, profile, onLobby, onAgain }: Props) {
-  const xpPct = profile ? Math.min(100, Math.round((profile.xp / profile.xpForLevel) * 100)) : 0;
+  const levelBefore = stats.levelBefore;
+  const levelAfter = profile?.level ?? levelBefore;
+  const leveledUp = levelAfter > levelBefore;
+  const startingPct = pct(stats.xpBefore, Math.max(1, profile?.xpForLevel ?? 1));
+  const endingPct = profile ? pct(profile.xp, profile.xpForLevel) : startingPct;
+  const unlocked = leveledUp ? camosUnlockedBetween(levelBefore, levelAfter) : [];
+
+  // Animate the bar after mount so the fill is a visible event, not a jump.
+  const [barPct, setBarPct] = useState(startingPct);
+  useEffect(() => {
+    const id = window.setTimeout(() => setBarPct(endingPct), 260);
+    return () => window.clearTimeout(id);
+  }, [endingPct]);
+
   return (
-    <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/75 fade-in">
-      <div className="w-[520px] max-w-[92vw] rise-in">
-        <div className="text-center mb-6">
+    <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/78 fade-in">
+      <div className="w-[540px] max-w-[94vw] rise-in max-h-[94vh] overflow-y-auto">
+        <div className="text-center mb-5">
           {stats.won ? (
             <>
-              <Trophy size={44} className="mx-auto text-[var(--hazard)] mb-3" />
+              <Trophy size={42} className="mx-auto text-[var(--hazard)] mb-2" />
               <div className="font-display text-6xl victory-glow text-[var(--hazard)] tracking-wider">VICTORY</div>
               <div className="text-white/60 tracking-[0.35em] text-xs mt-2">LAST SQUAD STANDING — WARZONE SECURED</div>
             </>
           ) : (
             <>
-              <Skull size={40} className="mx-auto text-[var(--danger)] mb-3" />
+              <Skull size={38} className="mx-auto text-[var(--danger)] mb-2" />
               <div className="font-display text-5xl text-white tracking-wider">OPERATION OVER</div>
-              <div className="text-[var(--danger)] tracking-[0.35em] text-xs mt-2">PLACEMENT #{stats.placement} OF {stats.totalTeams}</div>
+              <div className="text-[var(--danger)] tracking-[0.35em] text-xs mt-2">
+                PLACEMENT #{stats.placement} OF {stats.totalTeams} TEAMS
+              </div>
             </>
           )}
         </div>
 
         <div className="panel clip-corner p-5">
+          {/* -------- headline stats -------- */}
           <div className="grid grid-cols-4 gap-2 mb-2 text-center">
             {[
-              { label: "ELIMS", value: stats.kills },
+              { label: "ELIMINATIONS", value: stats.kills },
               { label: "DAMAGE", value: stats.damage },
-              { label: "TIME", value: fmtTime(stats.durationSec) },
-              { label: "PLACE", value: `#${stats.placement}` },
+              { label: "SURVIVAL", value: fmtTime(stats.durationSec) },
+              { label: "PLACE", value: `#${stats.placement}`, sub: `of ${stats.totalTeams}` },
             ].map((s) => (
               <div key={s.label} className="bg-white/[0.04] py-2.5">
-                <div className="font-display text-xl">{s.value}</div>
+                <div className="font-display text-xl leading-tight">{s.value}</div>
                 <div className="text-[9px] tracking-widest text-white/40 mt-0.5">{s.label}</div>
+                {s.sub && <div className="text-[8px] tracking-widest text-white/25">{s.sub} TEAMS</div>}
               </div>
             ))}
           </div>
 
-          <div className="grid grid-cols-4 gap-2 mb-5 text-center">
+          <div className="grid grid-cols-4 gap-2 mb-4 text-center">
             {[
               { label: "HEADSHOTS", value: stats.headshots },
+              { label: "ACCURACY", value: `${stats.accuracy}%` },
               { label: "CONTRACTS", value: stats.contracts },
               { label: "REVIVES", value: stats.revives },
-              { label: "ACCURACY", value: `${stats.accuracy}%` },
             ].map((s) => (
               <div key={s.label} className="bg-white/[0.02] py-2">
                 <div className="font-display text-base text-white/85">{s.value}</div>
@@ -62,35 +96,90 @@ export default function EndScreen({ stats, profile, onLobby, onAgain }: Props) {
             ))}
           </div>
 
+          {/* -------- XP breakdown -------- */}
           <div className="text-[10px] tracking-[0.25em] text-white/40 font-semibold mb-2">XP BREAKDOWN</div>
-          <div className="flex flex-col gap-1 mb-4">
+          <div className="flex flex-col gap-1 mb-3">
             {stats.xpBreakdown.map((x) => (
               <div key={x.label} className="flex justify-between text-xs">
                 <span className="text-white/65 tracking-wider">{x.label}</span>
-                <span className="text-[var(--hazard)] font-bold">+{x.xp}</span>
+                <span className="text-[var(--hazard)] font-bold tabular-nums">+{x.xp}</span>
               </div>
             ))}
             <div className="h-px bg-white/15 my-1" />
             <div className="flex justify-between text-sm font-bold">
               <span>TOTAL</span>
-              <span className="text-[var(--hazard)]">+{stats.totalXp} XP</span>
+              <span className="text-[var(--hazard)] tabular-nums">+{stats.totalXp} XP</span>
             </div>
           </div>
 
-          {profile && (
-            <div>
-              <div className="flex justify-between text-[11px] text-white/50 mb-1">
-                <span>LEVEL {profile.level}</span>
-                <span>{profile.xp} / {profile.xpForLevel} XP</span>
-              </div>
-              <div className="h-2 bg-white/10 overflow-hidden">
-                <div className="h-full bg-[var(--hazard)] transition-all duration-700" style={{ width: `${xpPct}%` }} />
-              </div>
+          {/* -------- level progress -------- */}
+          <div className="bg-white/[0.03] px-3 py-2.5">
+            <div className="flex items-center justify-between text-[11px] text-white/55 mb-1.5">
+              <span className="flex items-center gap-1.5">
+                <TrendingUp size={12} className="text-[var(--hazard)]" />
+                LEVEL {levelBefore}
+                {leveledUp && (
+                  <>
+                    <ChevronRight size={12} />
+                    <span className="text-[var(--hazard)] font-bold">{levelAfter}</span>
+                  </>
+                )}
+              </span>
+              <span className="tabular-nums">
+                {profile ? `${profile.xp} / ${profile.xpForLevel} XP` : "—"}
+              </span>
             </div>
-          )}
+            <div className="h-2 bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-[var(--hazard)] transition-all duration-[900ms] ease-out"
+                style={{ width: `${barPct}%` }}
+              />
+            </div>
+            {leveledUp ? (
+              <div className="mt-2 flex items-center gap-2">
+                <span className="text-[9px] tracking-[0.3em] px-2 py-1 bg-[var(--hazard)] text-black font-bold">
+                  LEVEL UP
+                </span>
+                <span className="text-[10px] tracking-wider text-white/60">
+                  {levelAfter - levelBefore > 1
+                    ? `+${levelAfter - levelBefore} LEVELS`
+                    : "NEW LEVEL REACHED"}
+                </span>
+              </div>
+            ) : (
+              <div className="mt-1.5 text-[9px] tracking-[0.2em] text-white/30">
+                {profile ? `${Math.max(0, profile.xpForLevel - profile.xp)} XP TO NEXT LEVEL` : ""}
+              </div>
+            )}
+
+            {unlocked.length > 0 && (
+              <div className="mt-2.5 border-t border-white/10 pt-2">
+                <div className="text-[9px] tracking-[0.25em] text-white/40 mb-1 flex items-center gap-1">
+                  <Sparkles size={9} className="text-[var(--hazard)]" /> UNLOCKED IN THE ARMORY
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {unlocked.map((camo) => (
+                    <span
+                      key={camo.id}
+                      className="flex items-center gap-1.5 px-2 py-1 bg-white/[0.05] text-[10px] tracking-wider text-white/80"
+                    >
+                      <span
+                        className="w-2.5 h-2.5"
+                        style={{
+                          background: `linear-gradient(135deg, ${camo.primary}, ${camo.secondary} 60%, ${camo.accent})`,
+                          border: "1px solid rgba(255,255,255,0.15)",
+                        }}
+                      />
+                      {camo.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="flex gap-3 mt-5">
+        <div className="flex gap-3 mt-4">
           <button onClick={onAgain} className="btn-deploy clip-corner flex-1 py-3.5 px-6 text-sm flex items-center justify-center gap-2">
             <RotateCcw size={16} strokeWidth={2.5} /> REDEPLOY
           </button>

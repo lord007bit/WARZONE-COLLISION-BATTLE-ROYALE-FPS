@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import {
-  Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot,
+  Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot, ShieldHalf, LogOut, ChevronLeft, ChevronRight, Backpack,
 } from "lucide-react";
 import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS } from "@/game/types";
 import { Game } from "@/game/game";
@@ -37,6 +37,91 @@ function contractProgressLabel(c: ContractState): string {
     return `${formatContractTime(c.progress)} / ${formatContractTime(c.target)}`;
   }
   return `${Math.round(c.progress)}/${c.target}`;
+}
+
+/**
+ * Spectator bar: who is being watched, their vitals and kit, and the controls.
+ *
+ * Reads everything from `hud.spectate` (a live engine projection) so the bar can
+ * never show a stale name after a target swap.
+ */
+function SpectatorBar(props: {
+  spectate: NonNullable<HudState["spectate"]>;
+  aliveCount: number;
+  onPrev: () => void;
+  onNext: () => void;
+  onLeave: () => void;
+}) {
+  const { spectate, aliveCount, onPrev, onNext, onLeave } = props;
+  const hpPct = Math.max(0, Math.min(100, (spectate.hp / Math.max(1, spectate.maxHp)) * 100));
+  return (
+    <div className="panel clip-corner px-4 py-3 mt-2 pointer-events-auto w-[400px]">
+      <div className="flex items-center justify-between">
+        <div className="text-[9px] tracking-[0.3em] text-white/45">SPECTATING</div>
+        <div className="text-[9px] tracking-[0.25em] text-white/35">
+          {spectate.index} / {spectate.total} · {aliveCount} ALIVE · {spectate.teamsAlive} TEAMS
+        </div>
+      </div>
+      <div className="flex items-baseline gap-2">
+        <div className="font-display text-xl tracking-wider text-white/95 truncate">{spectate.name}</div>
+        {spectate.downed && (
+          <span className="text-[8px] tracking-widest px-1.5 py-0.5 bg-[var(--danger)] text-black font-bold">DOWN</span>
+        )}
+        <span
+          className="ml-auto text-[10px] tracking-wider shrink-0"
+          style={{ color: RARITY_COLORS[spectate.weaponRarity] }}
+        >
+          {spectate.weaponName}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-2 mt-2">
+        <Shield size={12} className={spectate.armor > 0 ? "text-[#6fa8ff]" : "text-white/25"} />
+        <div className="flex-1 h-1.5 bg-white/10 overflow-hidden">
+          <div
+            className={hpPct > 50 ? "h-full bg-[var(--good)]" : hpPct > 25 ? "h-full bg-[var(--hazard)]" : "h-full bg-[var(--danger)]"}
+            style={{ width: `${hpPct}%` }}
+          />
+        </div>
+        <span className="text-[10px] text-white/70 tabular-nums w-14 text-right">
+          {spectate.hp} HP
+        </span>
+        <span className="flex items-center gap-1 text-[10px] text-white/55 tabular-nums">
+          <ShieldHalf size={10} /> {spectate.armor}
+        </span>
+        <span className="flex items-center gap-1 text-[10px] text-white/55 tabular-nums">
+          <Skull size={10} className="text-red-400" /> {spectate.kills}
+        </span>
+      </div>
+
+      <div className="flex items-center justify-center gap-1.5 mt-2.5">
+        <button
+          onClick={onPrev}
+          className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold flex items-center gap-0.5"
+          aria-label="Spectate previous squadmate"
+        >
+          <ChevronLeft size={11} /> PREV
+        </button>
+        <button
+          onClick={onNext}
+          className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold flex items-center gap-0.5"
+          aria-label="Spectate next squadmate"
+        >
+          NEXT <ChevronRight size={11} />
+        </button>
+        <button
+          onClick={onLeave}
+          className="btn-ghost px-2.5 py-1 text-[10px] tracking-wider font-semibold text-red-400 hover:text-red-300 flex items-center gap-1"
+          aria-label="Leave the match"
+        >
+          <LogOut size={11} /> LEAVE MATCH
+        </button>
+      </div>
+      <div className="text-[9px] tracking-[0.2em] text-white/30 mt-1.5 text-center">
+        Q / E OR ← / → TO CYCLE · ESC FOR MENU
+      </div>
+    </div>
+  );
 }
 
 function wrapDeg(d: number) {
@@ -264,37 +349,14 @@ export default function Hud(props: Props) {
             </div>
           </div>
         )}
-        {hud.spectating && (
-          <div className="panel inline-block px-4 py-2.5 mt-2 pointer-events-auto">
-            <div className="text-[10px] tracking-[0.3em] text-white/50">SPECTATING</div>
-            <div className="font-display text-lg tracking-wider text-white/90">{hud.spectating}</div>
-            <div className="flex items-center justify-center gap-1.5 mt-2">
-              <button
-                onClick={() => gameRef.current?.cycleSpectate(-1)}
-                className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold"
-                aria-label="Spectate previous squadmate"
-              >
-                ◀ PREV
-              </button>
-              <button
-                onClick={() => gameRef.current?.cycleSpectate(1)}
-                className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold"
-                aria-label="Spectate next squadmate"
-              >
-                NEXT ▶
-              </button>
-              <button
-                onClick={() => gameRef.current?.exitSpectate()}
-                className="btn-ghost px-2 py-1 text-[10px] tracking-wider font-semibold text-red-400 hover:text-red-300"
-                aria-label="Leave spectating"
-              >
-                LEAVE
-              </button>
-            </div>
-            <div className="text-[9px] tracking-[0.2em] text-white/35 mt-1.5">
-              Q / E OR ARROWS · ESC FOR MENU
-            </div>
-          </div>
+        {hud.spectate && (
+          <SpectatorBar
+            spectate={hud.spectate}
+            aliveCount={hud.aliveCount}
+            onPrev={() => gameRef.current?.cycleSpectate(-1)}
+            onNext={() => gameRef.current?.cycleSpectate(1)}
+            onLeave={() => gameRef.current?.exitSpectate()}
+          />
         )}
       </div>
 
@@ -348,6 +410,10 @@ export default function Hud(props: Props) {
         <div className="panel px-2.5 py-1.5 text-center opacity-60">
           <MapIcon size={13} className="mx-auto text-white/60" />
           <div className="text-[8px] tracking-widest text-white/40 mt-1">[M] MAP</div>
+        </div>
+        <div className="panel px-2.5 py-1.5 text-center opacity-60">
+          <Backpack size={13} className="mx-auto text-white/60" />
+          <div className="text-[8px] tracking-widest text-white/40 mt-1">[I] PACK</div>
         </div>
       </div>
 

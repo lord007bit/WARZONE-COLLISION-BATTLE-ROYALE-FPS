@@ -3,11 +3,14 @@
 import { useState } from "react";
 import {
   User, Users, UsersRound, Settings, Trophy, Crosshair, Target, Skull,
-  ChevronRight, Pencil, Check, Medal, Clock, Bot, Keyboard,
+  ChevronRight, Pencil, Check, Medal, Clock, Bot, Keyboard, Layers, Crosshair as CrosshairIcon,
 } from "lucide-react";
 import { SquadMode } from "@/game/types";
+import { WEAPONS, camoDef } from "@/game/weaponsData";
+import { activeLoadout, type Loadouts } from "@/lib/loadouts";
 import { ProfileState, HistoryItem } from "./GameApp";
 import { audio } from "@/game/audio";
+import Armory from "./Armory";
 
 interface Props {
   profile: ProfileState | null;
@@ -15,6 +18,8 @@ interface Props {
   onDeploy: (mode: SquadMode) => void;
   onOpenSettings: () => void;
   onSaveCallsign: (cs: string) => void;
+  loadouts: Loadouts;
+  onChangeLoadouts: (next: Loadouts) => void;
 }
 
 const MODES: { id: SquadMode; name: string; icon: typeof User; desc: string; count: string }[] = [
@@ -23,13 +28,27 @@ const MODES: { id: SquadMode; name: string; icon: typeof User; desc: string; cou
   { id: "squad", name: "SQUAD", icon: UsersRound, desc: "You + 3 AI squadmates. Full fireteam.", count: "15 SQUADS" },
 ];
 
-export default function Lobby({ profile, history, onDeploy, onOpenSettings, onSaveCallsign }: Props) {
+type Tab = "deploy" | "armory";
+
+export default function Lobby({
+  profile,
+  history,
+  onDeploy,
+  onOpenSettings,
+  onSaveCallsign,
+  loadouts,
+  onChangeLoadouts,
+}: Props) {
+  const [tab, setTab] = useState<Tab>("deploy");
   const [mode, setMode] = useState<SquadMode>("squad");
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [deploying, setDeploying] = useState(false);
 
   const lvl = profile?.level ?? 1;
+  const kit = activeLoadout(loadouts);
+  const kitPrimary = WEAPONS[kit.primary.defId];
+  const kitSecondary = WEAPONS[kit.secondary.defId];
   const xpPct = profile ? Math.min(100, Math.round((profile.xp / profile.xpForLevel) * 100)) : 0;
   const kd = profile && profile.deaths > 0 ? (profile.kills / profile.deaths).toFixed(2) : String(profile?.kills ?? 0);
 
@@ -59,6 +78,29 @@ export default function Lobby({ profile, history, onDeploy, onOpenSettings, onSa
 
       {/* ============ LEFT: title + modes ============ */}
       <div className="relative flex-1 flex flex-col justify-between p-10 lg:p-14">
+        {/* view switch */}
+        <div className="flex items-center gap-2 rise-in">
+          {([
+            { id: "deploy" as const, label: "DEPLOY", icon: Layers },
+            { id: "armory" as const, label: "ARMORY", icon: CrosshairIcon },
+          ]).map((t) => (
+            <button
+              key={t.id}
+              onClick={() => { setTab(t.id); audio.uiClick(); }}
+              className={`clip-corner px-4 py-2 text-[11px] tracking-[0.25em] font-semibold flex items-center gap-2 transition ${
+                tab === t.id
+                  ? "bg-[var(--hazard)] text-black"
+                  : "btn-ghost text-white/60 hover:text-white"
+              }`}
+            >
+              <t.icon size={13} /> {t.label}
+            </button>
+          ))}
+          <span className="ml-auto text-[10px] tracking-[0.25em] text-white/35">
+            ACTIVE KIT · <span className="text-white/70">{kit.name}</span>
+          </span>
+        </div>
+
         <div className="rise-in">
           <div className="flex items-center gap-3 mb-4">
             <div className="h-[2px] w-10 bg-[var(--hazard)]" />
@@ -132,6 +174,37 @@ export default function Lobby({ profile, history, onDeploy, onOpenSettings, onSa
           <span>4/5/6 ARMOR & MEDS</span>
         </div>
       </div>
+
+      {/* ============ ARMORY (tab view) ============ */}
+      {tab === "armory" && (
+        <div className="absolute inset-0 z-20 bg-[#060907]/96 flex flex-col p-8 lg:p-10 fade-in">
+          <div className="flex items-center gap-2 mb-5">
+            {([
+              { id: "deploy" as const, label: "DEPLOY", icon: Layers },
+              { id: "armory" as const, label: "ARMORY", icon: CrosshairIcon },
+            ]).map((t) => (
+              <button
+                key={t.id}
+                onClick={() => { setTab(t.id); audio.uiClick(); }}
+                className={`clip-corner px-4 py-2 text-[11px] tracking-[0.25em] font-semibold flex items-center gap-2 transition ${
+                  tab === t.id ? "bg-[var(--hazard)] text-black" : "btn-ghost text-white/60 hover:text-white"
+                }`}
+              >
+                <t.icon size={13} /> {t.label}
+              </button>
+            ))}
+            <div className="ml-auto flex items-center gap-4">
+              <span className="text-[10px] tracking-[0.25em] text-white/35">
+                LEVEL <span className="text-white/75">{lvl}</span> · FINISHES UNLOCK AS YOU RANK UP
+              </span>
+              <button onClick={onOpenSettings} className="btn-ghost clip-corner p-2" aria-label="Settings">
+                <Settings size={16} />
+              </button>
+            </div>
+          </div>
+          <Armory loadouts={loadouts} level={lvl} onChange={onChangeLoadouts} />
+        </div>
+      )}
 
       {/* ============ RIGHT: operator panel ============ */}
       <div className="relative w-[340px] p-8 lg:p-10 flex flex-col gap-4 rise-in" style={{ animationDelay: "0.08s" }}>
@@ -211,6 +284,36 @@ export default function Lobby({ profile, history, onDeploy, onOpenSettings, onSa
             </div>
           ))}
         </div>
+
+        {/* active loadout */}
+        <button
+          onClick={() => { setTab("armory"); audio.uiClick(); }}
+          className="panel clip-corner p-3 text-left hover:border-white/30 transition"
+        >
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-[10px] tracking-[0.25em] text-white/40 font-semibold">ACTIVE LOADOUT</span>
+            <span className="text-[9px] tracking-widest text-[var(--hazard)]">EDIT ▸</span>
+          </div>
+          <div className="text-[11px] tracking-wider text-white/85 truncate">{kit.name}</div>
+          <div className="flex items-center gap-2 mt-1">
+            <span
+              className="w-2 h-2 shrink-0"
+              style={{ background: camoDef(kit.primary.camo).primary, border: "1px solid rgba(255,255,255,0.2)" }}
+            />
+            <span className="text-[10px] tracking-wider truncate text-white/85">
+              {kitPrimary?.name ?? "—"}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 mt-0.5">
+            <span
+              className="w-2 h-2 shrink-0"
+              style={{ background: camoDef(kit.secondary.camo).primary, border: "1px solid rgba(255,255,255,0.2)" }}
+            />
+            <span className="text-[10px] tracking-wider text-white/55 truncate">
+              {kitSecondary?.name ?? "—"}
+            </span>
+          </div>
+        </button>
 
         {/* history */}
         <div className="panel clip-corner p-3 flex-1 min-h-[120px]">
