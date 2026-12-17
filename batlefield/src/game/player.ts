@@ -3,10 +3,26 @@
 // ============================================================
 import * as THREE from "three";
 import { terrainHeight, surfaceAt, WATER_Y } from "./world";
-import { WeaponInstance, Caliber, LootSpec, Rarity } from "./types";
-import { WEAPONS, magSizeWith, opticZoom, CALIBER_NAMES } from "./weaponsData";
+import { WeaponInstance, Caliber, LootSpec, Rarity, type WeaponClass } from "./types";
+import { WEAPONS, magSizeWith, CALIBER_NAMES } from "./weaponsData";
+import {
+  BREATH,
+  BURST_RESET,
+  CAMERA_FEEL,
+  INSPECT,
+  PERMANENT_CLIMB,
+  SPRINT_TO_FIRE,
+  SWAY,
+  cameraPunch,
+  recoilStep,
+  stepBreath,
+  swayScale,
+  sprintToFirePenalty,
+  type BreathState,
+} from "./feel";
+import { opticMagnification, opticSteadiness } from "@/lib/optics";
 import { CARRY_LIMITS, stowAttachment } from "./inventory";
-import { clamp, lerp, damp, type AABB } from "./utils";
+import { clamp, lerp, damp, mulberry32, type AABB } from "./utils";
 import { DEFAULT_KEYBINDS, held, pressed, type Keybinds } from "@/lib/keybinds";
 import type { AdsMode } from "@/lib/accessibility";
 import type { FootstepSurface } from "./audio";
@@ -44,6 +60,12 @@ export interface PlayerHooks {
   landDamage: (dmg: number) => void;
   interactPressed: () => void;
   toggleFire: () => void;
+  /**
+   * Optional: one beat of the weapon-inspect animation (task 5A). Optional so
+   * the soak stub and older call sites keep working — an inspect with no audio
+   * is still an inspect.
+   */
+  inspectBeat?: (beat: number) => void;
 }
 
 const EYE_STAND = 1.62;
@@ -130,6 +152,46 @@ export class Player {
   fallPeak = 0;
   stepAcc = 0;
   adsAmt = 0;
+
+  // ================= Phase 5A: gunfeel state =================
+  /**
+   * Shot index within the current burst. Recoil is a function of this number
+   * (`feel.recoilStep`), so the tenth bullet of a spray always goes where the
+   * player learned it goes; a pause longer than `BURST_RESET` resets it.
+   */
+  burstIndex = 0;
+  private burstTimer = 0;
+  /** Camera punch in radians — added to the camera, never to the aim. */
+  punchP = 0;
+  punchY = 0;
+  punchRoll = 0;
+  /** Seconds of sprint-to-fire accuracy penalty left. */
+  sprintFire = 0;
+  private sprintLockArmed = false;
+  /** Steady-aim budget (1 = full breath) and whether it is being held now. */
+  breath: BreathState = { amount: 1, holding: false };
+  /** Seconds of inspect animation left, and the last beat that fired. */
+  inspectT = 0;
+  private inspectBeat = 0;
+  /** 0..1 slide/bolt reciprocation for the view model (1 = fully to the rear). */
+  bolt = 0;
+  /** Idle sway, radians — the reason a 6× scope needs a held breath. */
+  swayPitch = 0;
+  swayYaw = 0;
+  private swayT = 0;
+  /** Settings mirrors, pushed in by `Game.bindSettings` (task 5A). */
+  cameraShake = 1;
+  recoilScale = 1;
+  /**
+   * Deterministic RNG for spread and horizontal jitter. Seeded per player, so
+   * a match replays identically instead of depending on `Math.random()`.
+   */
+  private readonly rand: () => number;
+
+  constructor(seed = 0x5eed1e) {
+    this.rand = mulberry32(seed);
+  }
+
   /** Key map for this match (rebindable in settings, task 3.5). */
   binds: Keybinds = DEFAULT_KEYBINDS;
   /** Hold or toggle aim-down-sights. */
@@ -169,8 +231,31 @@ export class Player {
   adsZoom(): number {
     const def = this.weaponDef;
     if (!def || this.adsAmt < 0.5) return 1;
-    const optic = opticZoom(this.weapon?.attachments.optic);
-    return Math.max(def.zoom, optic);
+    // Magnification lives in `lib/optics.ts`, where the sniper's 4x scope
+    // resolves to 6x. The weapon's own fallback zoom still applies for irons.
+    return Math.max(def.zoom, opticMagnification(this.weapon?.attachments.optic, def.cls));
+  }
+
+  /** Class of the held weapon, for recoil patterns and sprint-to-fire timing. */
+  get weaponClass(): WeaponClass {
+    return this.weaponDef?.cls ?? "pistol";
+  }
+
+  /** Optic id of the held weapon (`"iron"` when none is fitted). */
+  get opticId(): string {
+    return this.weapon?.attachments.optic ?? "iron";
+  }
+
+  /** 0..1 progress through the inspect animation (0 when idle). */
+  getInspectProgress(): number {
+    if (this.inspectT <= 0) return 0;
+    return clamp(1 - this.inspectT / INSPECT.duration, 0, 1);
+  }
+
+  /** 0..1 sprint-to-fire penalty remaining, for the HUD's "settling" pip. */
+  getSprintLock(): number {
+    const total = SPRINT_TO_FIRE[this.weaponClass] ?? SPRINT_TO_FIRE.ar;
+    return total > 0 ? clamp(this.sprintFire / total, 0, 1) : 0;
   }
 
   /**
@@ -210,6 +295,21 @@ export class Player {
     this.adsToggle = false;
     this.adsAmt = 0;
     this.fireMode = "auto";
+    // Phase 5A feel state: a fresh match never inherits last match's spray.
+    this.burstIndex = 0;
+    this.burstTimer = 0;
+    this.punchP = 0;
+    this.punchY = 0;
+    this.punchRoll = 0;
+    this.sprintFire = 0;
+    this.sprintLockArmed = false;
+    this.breath = { amount: 1, holding: false };
+    this.inspectT = 0;
+    this.inspectBeat = 0;
+    this.bolt = 0;
+    this.swayPitch = 0;
+    this.swayYaw = 0;
+    this.swayT = 0;
   }
 
   // ---------------- inventory ----------------
@@ -309,9 +409,21 @@ export class Player {
       this.pitch -= input.lookDY * sens;
       this.pitch = clamp(this.pitch, -1.45, 1.45);
     }
-    // recoil recovery
+    // recoil recovery: the aim kick returns, the permanent climb in `pitch` does not
     this.recoilP = damp(this.recoilP, 0, 7, dt);
     this.recoilY = damp(this.recoilY, 0, 7, dt);
+
+    // ---- Phase 5A timers ----
+    if (this.burstTimer > 0) {
+      this.burstTimer -= dt;
+      if (this.burstTimer <= 0) this.burstIndex = 0;
+    }
+    if (this.sprintFire > 0) this.sprintFire = Math.max(0, this.sprintFire - dt);
+    this.punchP = damp(this.punchP, 0, CAMERA_FEEL.punchRecovery, dt);
+    this.punchY = damp(this.punchY, 0, CAMERA_FEEL.punchRecovery, dt);
+    this.punchRoll = damp(this.punchRoll, 0, CAMERA_FEEL.rollRecovery, dt);
+    const cycle = def ? Math.min(0.18, 60 / def.rpm) : 0.1;
+    if (this.bolt > 0) this.bolt = Math.max(0, this.bolt - dt / cycle);
 
     // ---- ADS (hold or toggle, per settings) ----
     if (locked && this.adsMode === "toggle" && input.justPressed.has("__rmb")) {
@@ -319,8 +431,54 @@ export class Player {
       hooks.equipSound();
     }
     const adsHeld = this.adsMode === "toggle" ? this.adsToggle : input.rmb;
-    const wantAds = adsHeld && !!def && !this.downed && this.chute === "off" && !this.inVehicle && this.reloading <= 0;
+    const wantAds =
+      adsHeld && !!def && !this.downed && this.chute === "off" && !this.inVehicle &&
+      this.reloading <= 0 && this.inspectT <= 0;
     this.adsAmt = damp(this.adsAmt, wantAds ? 1 : 0, 12, dt);
+
+    // ---- weapon inspect (task 5A) ----
+    // Bound to `inspect` (default Y). `I` is inventory and stays that way.
+    if (
+      locked && pressed(input.justPressed, this.binds, "inspect") && this.inspectT <= 0 &&
+      this.reloading <= 0 && this.healKind === "" && !this.inVehicle && this.chute === "off" &&
+      !this.downed && !this.isSprinting && !!this.weapon
+    ) {
+      this.inspectT = INSPECT.duration;
+      this.inspectBeat = 0;
+      this.adsToggle = false;
+      hooks.inspectBeat?.(0);
+    }
+    if (this.inspectT > 0) {
+      this.inspectT = Math.max(0, this.inspectT - dt);
+      const elapsed = INSPECT.duration - this.inspectT;
+      while (
+        this.inspectBeat + 1 < INSPECT.beats.length &&
+        elapsed >= INSPECT.beats[this.inspectBeat + 1]
+      ) {
+        this.inspectBeat += 1;
+        hooks.inspectBeat?.(this.inspectBeat);
+      }
+    }
+
+    // ---- breath hold (task 5A) ----
+    // Shares Shift with sprint by design: it only drains while the sight is up,
+    // and the sprint check below requires `adsAmt < 0.4`, so the two can never
+    // both be true on the same frame.
+    const wantsBreath =
+      locked && this.adsAmt > 0.55 && held(input.keys, this.binds, "holdBreath") &&
+      this.weaponClass !== "shotgun" && this.chute === "off";
+    stepBreath(this.breath, dt, wantsBreath, this.adsAmt > 0.35 && !this.isSprinting);
+
+    // ---- idle sway ----
+    // Breathing sway, scaled by optic steadiness, movement and the held breath.
+    // It is added to the camera only: the shot direction uses the unswayed aim,
+    // so sway is a readability cost, never a hit-registration cost.
+    this.swayT += dt;
+    const steadiness = opticSteadiness(this.opticId, this.weaponClass);
+    const swayAmp = swayScale(this.breath, steadiness, Math.hypot(this.vel.x, this.vel.z), this.adsAmt);
+    const swayAds = this.adsAmt;
+    this.swayPitch = Math.sin(this.swayT * SWAY.rate) * SWAY.vertical * swayAmp * lerp(1, SWAY.adsMult, swayAds) * swayAds;
+    this.swayYaw = Math.cos(this.swayT * SWAY.rate * 0.78) * SWAY.horizontal * swayAmp * lerp(1, SWAY.adsMult, swayAds) * swayAds;
 
     // ---- weapon switching ----
     if (locked && !this.inVehicle && this.chute === "off") {
@@ -393,6 +551,9 @@ export class Player {
       const isAuto = def.auto && this.fireMode === "auto";
       const wantsFire = isAuto ? input.lmb : input.justPressed.has("__lmb");
       if (wantsFire && this.fireCooldown <= 0) {
+        // Firing interrupts an inspect animation — the animation is a flourish,
+        // never a lockout.
+        if (this.inspectT > 0) this.inspectT = 0;
         if (this.weapon!.magAmmo <= 0) {
           // dry fire → auto reload
           if (this.reserve[def.caliber] > 0) {
@@ -403,26 +564,48 @@ export class Player {
           this.weapon!.magAmmo--;
           this.fireCooldown = 60 / def.rpm;
           this.spreadBloom = Math.min(this.spreadBloom + 0.14, 1);
-          // recoil to camera
-          const adsRed = 1 - this.adsAmt * 0.35;
           const under = this.weapon!.attachments.under;
           const muzzle = this.weapon!.attachments.muzzle;
-          const redV = (muzzle === "compensator" ? 0.7 : 1) * adsRed;
-          const redH = (under === "grip" ? 0.65 : 1) * adsRed;
-          this.recoilP += def.recoilV * 0.011 * redV;
-          this.recoilY += (Math.random() - 0.5) * def.recoilH * 0.014 * redH;
-          this.pitch += def.recoilV * 0.0045 * redV;
+
+          // ---- patterned recoil (task 5A) ----
+          // The kick is a pure function of (class, shot index, attachment, ads),
+          // so it is learnable, identical on a replay and testable head-lessly.
+          if (this.burstTimer <= 0) this.burstIndex = 0;
+          const step = recoilStep(def.cls, this.burstIndex, this.adsAmt, {
+            compensator: muzzle === "compensator",
+            suppressor: muzzle === "suppressor",
+            grip: under === "grip",
+            scale: this.recoilScale,
+          });
+          this.burstIndex += 1;
+          this.burstTimer = BURST_RESET;
+          const kick = (step.pitch * Math.PI) / 180;
+          this.recoilP += kick;
+          this.recoilY += (step.yaw * Math.PI) / 180;
+          // Part of the climb is permanent: the player still has to pull down.
+          this.pitch += kick * PERMANENT_CLIMB;
+          this.bolt = 1; // slide/bolt cycles with the shot
+
+          // ---- camera punch (clamped so a long burst cannot spin the frame) ----
+          const punch = cameraPunch(step, this.cameraShake);
+          this.punchP = clamp(this.punchP + punch.pitch, -CAMERA_FEEL.punchMax, CAMERA_FEEL.punchMax);
+          this.punchY = clamp(this.punchY + punch.yaw, -CAMERA_FEEL.punchMax, CAMERA_FEEL.punchMax);
+          this.punchRoll = clamp(this.punchRoll + punch.roll, -CAMERA_FEEL.rollMax, CAMERA_FEEL.rollMax);
+
           // compute shot direction
           const origin = this.eyePos;
+          // Sprint-to-fire and held breath both move the cone, not the camera.
+          const settle = sprintToFirePenalty(this.sprintFire, def.cls) * (this.breath.holding ? BREATH.spreadMult : 1);
           const spreadDeg = lerp(def.spreadHip * (under === "laser" ? 0.6 : 1), def.spreadAds, this.adsAmt)
-            * (1 + this.spreadBloom * 1.6);
+            * (1 + this.spreadBloom * 1.6) * settle;
           const dir = this.shotDir
             .set(0, 0, -1)
             .applyEuler(this.shotEuler.set(this.pitch + this.recoilP, this.yaw + this.recoilY, 0, "YXZ"));
           const spreadRad = (spreadDeg * Math.PI) / 180;
-          dir.x += (Math.random() - 0.5) * spreadRad * 2;
-          dir.y += (Math.random() - 0.5) * spreadRad * 2;
-          dir.z += (Math.random() - 0.5) * spreadRad * 2;
+          // Seeded, not `Math.random()`: the same seed replays the same match.
+          dir.x += (this.rand() - 0.5) * spreadRad * 2;
+          dir.y += (this.rand() - 0.5) * spreadRad * 2;
+          dir.z += (this.rand() - 0.5) * spreadRad * 2;
           dir.normalize();
           hooks.fire(origin, dir, this.weapon!);
         }
@@ -470,6 +653,14 @@ export class Player {
     const sprinting = held(input.keys, this.binds, "sprint") && fwd > 0 && this.adsAmt < 0.4 && !this.crouched;
     this.crouched = held(input.keys, this.binds, "crouch") || this.downed;
     this.isSprinting = sprinting && !this.downed;
+    // Sprint-to-fire: the penalty starts the frame a sprint ends, and its
+    // length depends on the weapon class (a sniper takes 0.42 s to settle).
+    if (this.isSprinting) {
+      this.sprintLockArmed = true;
+    } else if (this.sprintLockArmed) {
+      this.sprintLockArmed = false;
+      this.sprintFire = SPRINT_TO_FIRE[this.weaponClass] ?? SPRINT_TO_FIRE.ar;
+    }
 
     let speed = this.downed ? 1.3 : this.crouched ? 2.4 : sprinting ? 6.8 : 4.4;
     speed *= this.speedMult();

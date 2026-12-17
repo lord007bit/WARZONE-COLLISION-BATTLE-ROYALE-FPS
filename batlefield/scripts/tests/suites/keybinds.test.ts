@@ -18,6 +18,7 @@ import {
   defaultKeybinds,
   describeKey,
   findConflicts,
+  SHARED_KEY_GROUPS,
   held,
   isBindableCode,
   keybindsEqual,
@@ -25,6 +26,7 @@ import {
   pressed,
   sanitizeKeybinds,
   withBinding,
+  type KeyAction,
 } from "../../../src/lib/keybinds";
 import { suite, section, test } from "../harness";
 
@@ -34,15 +36,31 @@ section("the shipped defaults");
 
 test("every action has a unique, bindable default", () => {
   assert.equal(new Set(KEY_ACTIONS).size, KEY_ACTIONS.length, "action ids must be unique");
-  const codes = new Set<string>();
+  const byCode = new Map<string, string[]>();
   for (const action of KEY_ACTIONS) {
     const code = DEFAULT_KEYBINDS[action];
     assert.ok(code, `${action} has no default`);
     assert.ok(isBindableCode(code), `${action} defaults to unbindable ${code}`);
-    assert.ok(!codes.has(code), `${action} duplicates default ${code}`);
-    codes.add(code);
+    byCode.set(code, [...(byCode.get(code) ?? []), action]);
+  }
+  // Two actions may ship on one key only when they are declared as a shared
+  // group (sprint + hold breath on Shift): the engine resolves the pair from
+  // context, so the player never has to pick.
+  for (const [code, actions] of byCode) {
+    if (actions.length === 1) continue;
+    assert.ok(
+      SHARED_KEY_GROUPS.some((group) => actions.every((action) => group.includes(action as KeyAction))),
+      `${code} is shared by ${actions.join(" + ")} without a declared group`,
+    );
   }
   assert.deepEqual(findConflicts(DEFAULT_KEYBINDS), [], "the shipped defaults must never conflict");
+});
+
+test("inspect is not on the inventory key", () => {
+  // Inventory owns I; the inspects animation must never steal it.
+  assert.equal(DEFAULT_KEYBINDS.inspect, "KeyY");
+  assert.notEqual(DEFAULT_KEYBINDS.inspect, DEFAULT_KEYBINDS.inventory);
+  assert.equal(DEFAULT_KEYBINDS.holdBreath, "ShiftLeft", "breath hold shares shift with sprint");
 });
 
 test("the movement defaults are the ones the engine reads", () => {
@@ -158,7 +176,11 @@ test("findConflicts reports every shared code in action order", () => {
   const conflicts = findConflicts(binds);
   assert.equal(conflicts.length, 1);
   assert.equal(conflicts[0].code, "ShiftLeft");
-  assert.deepEqual(conflicts[0].actions, ["sprint", "crouch"], "actions are in KEY_ACTIONS order");
+  assert.deepEqual(
+    conflicts[0].actions,
+    ["sprint", "crouch", "holdBreath"],
+    "actions are in KEY_ACTIONS order; a group only excuses its own members",
+  );
 
   const triple = withBinding(withBinding(DEFAULT_KEYBINDS, "heal", "KeyG"), "medkit", "KeyG");
   const grouped = findConflicts(triple);

@@ -312,20 +312,8 @@ canvas.game-canvas {
   mask-image: linear-gradient(90deg, transparent, black 18%, black 82%, transparent);
 }
 
-/* scope overlay */
-.scope-overlay {
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(circle at center, transparent 32%, rgba(0, 0, 0, 0.97) 34%);
-  pointer-events: none;
-}
-.scope-cross-h,
-.scope-cross-v {
-  position: absolute;
-  background: rgba(0, 0, 0, 0.9);
-}
-.scope-cross-h { left: 50%; top: 0; bottom: 0; width: 1px; transform: translateX(-50%); }
-.scope-cross-v { top: 50%; left: 0; right: 0; height: 1px; transform: translateY(-50%); }
+/* Sight pictures moved to `components/OpticOverlay.tsx` in Phase 5A: the scope
+   vignette is now per-optic geometry, not one hard-coded circle. */
 
 /* range inputs */
 input[type="range"] {

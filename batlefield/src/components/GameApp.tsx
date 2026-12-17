@@ -50,6 +50,7 @@ import {
 } from "@/lib/loadouts";
 import Lobby from "./Lobby";
 import Hud from "./Hud";
+import { PerfOverlay } from "./PerfOverlay";
 import MapOverlay from "./MapOverlay";
 import EndScreen from "./EndScreen";
 import SettingsModal from "./SettingsModal";
@@ -210,6 +211,8 @@ function GameShell() {
    */
   const settingsRef = useRef<SettingsData>(settings);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** F1 frame-budget overlay (task 5A). Dev tool: never persisted. */
+  const [perfOpen, setPerfOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
   /** Backpack: the engine emits the snapshot, React only owns "is it open". */
   const [inventoryOpen, setInventoryOpen] = useState(false);
@@ -647,6 +650,9 @@ function GameShell() {
     // React-sanctioned route for "this subtree cannot render".
     const game = new Game(canvas, handleEvent, initial);
     gameRef.current = game;
+    // F1 flips the overlay inside the engine (it owns the keyboard); React only
+    // mirrors the flag so the panel can mount.
+    game.onPerfToggle = setPerfOpen;
     const cs = safeStorage()?.getItem(STORAGE.callsign);
     if (cs) game.callsign = cs;
     game.onMatchEnd = (stats) => {
@@ -663,6 +669,7 @@ function GameShell() {
     }
 
     return () => {
+      game.onPerfToggle = null;
       game.dispose();
       gameRef.current = null;
     };
@@ -881,6 +888,14 @@ function GameShell() {
           }}
         />
       )}
+
+      {/* F1 frame budget: mounts only while open, and only a match has one. */}
+      <PerfOverlay
+        visible={perfOpen}
+        gameRef={gameRef}
+        preset={settings.quality}
+        onClose={() => gameRef.current?.setPerfVisible(false)}
+      />
 
       {/* BACKPACK — the engine owns the contents, this renders the snapshot */}
       {inventoryOpen && inventory && phase === "combat" && (

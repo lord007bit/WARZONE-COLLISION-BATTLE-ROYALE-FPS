@@ -23,6 +23,10 @@ import { disposeSoldierLibrary } from "./soldierRig";
 import { VehicleManager, Vehicle } from "./vehicles";
 import { Zone } from "./zone";
 import { Player, InputState, PlayerHooks } from "./player";
+import { PerfMonitor } from "./perf";
+import { adsFov, opticFor, opticMagnification, type OpticSpec } from "@/lib/optics";
+import { CAMERA_SHAKE_GAIN } from "./feel";
+import { REDUCED_MOTION_SHAKE } from "@/lib/accessibility";
 import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
@@ -158,6 +162,17 @@ export class Game {
   lastFrame = 0;
   raf = 0;
   hudAcc = 0;
+  /** Frame budget meter behind the F1 overlay (task 5A). */
+  readonly perf = new PerfMonitor();
+  /** True while the F1 overlay is on screen. Not persisted: it is a dev tool. */
+  perfVisible = false;
+  /** Called by the F1 overlay toggle so React can re-render its HUD layer. */
+  onPerfToggle: ((visible: boolean) => void) | null = null;
+  /** What the optic overlay should draw this frame (published to the HUD). */
+  opticFx: { spec: OpticSpec; ads: number; scale: number } | null = null;
+  /** Damped look velocity, for the reticle's parallax drift (task 5A). */
+  private opticPX = 0;
+  private opticPY = 0;
   killId = 1;
 
   // match state
@@ -380,6 +395,38 @@ export class Game {
     this.binds = s.keybinds;
     this.player.binds = s.keybinds;
     this.player.adsMode = s.adsMode;
+    // Phase 5A feel settings. Camera shake is clamped by the OS-level
+    // reduced-motion preference: the slider can only make it gentler than that.
+    this.player.cameraShake = this.shakeScale(s);
+    this.player.recoilScale = s.recoilScale;
+  }
+
+  /**
+   * Effective camera-shake multiplier.
+   *
+   * `prefers-reduced-motion` is a medical-ish signal, so it is a ceiling, not a
+   * suggestion: a player who asks the OS for less motion never gets more than
+   * {@link REDUCED_MOTION_SHAKE}, whatever the slider says. Read lazily and
+   * guarded, because `matchMedia` does not exist in the head-less tests.
+   */
+  /** Arm/disarm the frame-budget overlay (F1). */
+  setPerfVisible(visible: boolean): void {
+    if (visible === this.perfVisible) return;
+    this.perfVisible = visible;
+    this.perf.reset();
+    this.onPerfToggle?.(visible);
+  }
+
+  private shakeScale(s: SettingsData = this.settings): number {
+    const base = Math.max(0, Math.min(1.5, s.cameraShake));
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return base;
+    try {
+      return window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? Math.min(base, REDUCED_MOTION_SHAKE)
+        : base;
+    } catch {
+      return base;
+    }
   }
 
   // ============================================================
@@ -391,6 +438,13 @@ export class Game {
     this.input.justPressed.add(e.code);
     // Swallow the browser defaults for the keys the game actually owns.
     if (this.ownsKey(e.code)) e.preventDefault();
+    // F1 is the frame-budget overlay. It works even while a modal owns the
+    // keyboard, because measuring the frame you are stuck on is the point.
+    if (e.code === "F1") {
+      e.preventDefault();
+      this.setPerfVisible(!this.perfVisible);
+      return;
+    }
     if (this.uiBlocking) return;
 
     // Escape pauses from every playable phase (infil, drop, combat, spectate),
@@ -1068,6 +1122,12 @@ export class Game {
     },
     interactPressed: () => this.tryPickup(),
     toggleFire: () => this.tryUse(),
+    // Four beats over 2.6 s: the magazine tap, the charging-handle check, the
+    // optic wipe and the safety click.
+    inspectBeat: (beat) => {
+      if (beat === 0) audio.equip();
+      else audio.reload(beat === 1 ? 0 : beat === 2 ? 1 : 2);
+    },
   };
 
   private botHooks: BotHooks = {
@@ -1101,9 +1161,11 @@ export class Game {
     for (let p = 0; p < pellets; p++) {
       const d = dir.clone();
       if (pellets > 1) {
-        d.x += (Math.random() - 0.5) * 0.09;
-        d.y += (Math.random() - 0.5) * 0.09;
-        d.z += (Math.random() - 0.5) * 0.09;
+        // Seeded: a bot's aim error is part of the simulated match, not the
+        // rendering of it.
+        d.x += (this.rng() - 0.5) * 0.09;
+        d.y += (this.rng() - 0.5) * 0.09;
+        d.z += (this.rng() - 0.5) * 0.09;
         d.normalize();
       }
       this.traceBullet(origin, d, w, shooter);
@@ -1278,7 +1340,7 @@ export class Game {
           b.lastSeenT = this.time;
           if (!b.target && b.state !== "drop") {
             b.target = { pos: this.player.pos.clone(), vel: this.player.vel.clone(), isPlayer: true, dist: b.pos.distanceTo(this.player.pos) };
-            if (b.state !== "engage" && Math.random() < 0.6) b.state = "engage";
+            if (b.state !== "engage" && this.rng() < 0.6) b.state = "engage";
           }
         } else if (shooter.bot) {
           b.lastSeenPos.copy(shooter.bot.pos);
@@ -2071,11 +2133,19 @@ export class Game {
       lookDY: this.input.lookDY,
       reloading: this.player.reloading > 0,
       sprinting: this.player.isSprinting,
+      bolt: this.player.bolt,
+      inspect: this.player.getInspectProgress(),
     });
 
     this.world.update(dt);
     this.renderCamera(dt);
+    const cpuStart = performance.now();
     this.pipeline.render();
+    // F1 overlay: one cheap sample per frame, and only while it is open.
+    if (this.perfVisible) {
+      this.perf.frame(dt, (performance.now() - cpuStart) / 1000);
+      this.perf.countersFrom(this.renderer.info);
+    }
 
     // HUD at ~12Hz
     this.hudAcc += dt;
@@ -2444,8 +2514,11 @@ export class Game {
   private renderCamera(dt: number) {
     const p = this.player;
     this.camShake = damp(this.camShake, 0, 6, dt);
-    const shakeX = (Math.random() - 0.5) * this.camShake * 0.05;
-    const shakeY = (Math.random() - 0.5) * this.camShake * 0.05;
+    // Shake magnitude is the event strength times the player's preference; the
+    // jitter itself comes from the match RNG so a replay shakes identically.
+    const shakeAmt = this.camShake * this.shakeScale() * CAMERA_SHAKE_GAIN;
+    const shakeX = (this.rng() - 0.5) * shakeAmt * 0.05;
+    const shakeY = (this.rng() - 0.5) * shakeAmt * 0.05;
 
     if (this.phase === "menu") {
       this.camera.fov = damp(this.camera.fov, 62, 4, dt);
@@ -2518,16 +2591,31 @@ export class Game {
     if (p.chute === "chute") this.camera.position.y += 0.4;
     const dip = p.getLandDip();
     this.camera.position.y -= dip * 0.35;
-    this.camera.rotation.set(p.pitch + p.recoilP + shakeX, p.yaw + p.recoilY + shakeY, 0, "YXZ");
+    // Punch + sway are camera-only: the shot cone uses the unswayed aim, so
+    // what the frame does can never move the crosshair off the target.
+    this.camera.rotation.set(
+      p.pitch + p.recoilP + p.punchP + p.swayPitch + shakeX,
+      p.yaw + p.recoilY + p.punchY + p.swayYaw + shakeY,
+      p.punchRoll,
+      "YXZ",
+    );
     // subtle roll while strafing
     const strafe = (held(this.input.keys, this.binds, "right") ? 1 : 0) - (held(this.input.keys, this.binds, "left") ? 1 : 0);
-    this.camera.rotation.z = damp(this.camera.rotation.z, -strafe * 0.008, 8, dt);
-    // FOV
-    const zoom = p.adsZoom();
+    this.camera.rotation.z = damp(this.camera.rotation.z, p.punchRoll - strafe * 0.008, 8, dt);
+    // FOV: the optic decides how much of the scene the sight picture owns.
     const baseFov = this.settings.fov;
-    const targetFov = p.chute === "freefall" ? baseFov + 14 : baseFov / (1 + (zoom - 1) * p.adsAmt);
+    const optic = opticFor(p.weaponClass, p.opticId);
+    const adsFovDeg = adsFov(baseFov, opticMagnification(p.opticId, p.weaponClass));
+    const hipFov = p.chute === "freefall" ? baseFov + 14 : baseFov;
+    const targetFov = lerp(hipFov, adsFovDeg, p.adsAmt * (p.chute === "freefall" ? 0 : 1));
     this.camera.fov = damp(this.camera.fov, targetFov, 10, dt);
     this.camera.updateProjectionMatrix();
+    // The sight picture's reticle scale follows the optic and the setting.
+    this.opticFx = { spec: optic, ads: p.adsAmt, scale: this.settings.reticleScale };
+    // Parallax needs a *velocity*, not a position: damp the raw look delta so a
+    // flick drags the reticle a few pixels and a hold lets it settle.
+    this.opticPX = damp(this.opticPX, clamp(this.input.lookDX * 0.08, -1, 1), 10, dt);
+    this.opticPY = damp(this.opticPY, clamp(this.input.lookDY * 0.08, -1, 1), 10, dt);
     // hide viewmodel in drop & spectate
     this.vm.root.visible = p.chute === "off" && this.phase === "combat";
     audio.setListener(this.camera.position, p.yaw);
@@ -2615,6 +2703,18 @@ export class Game {
       headshotMark: false,
       adsZoom: p.adsAmt > 0.5 ? p.adsZoom() : 0,
       suppressed: !!w?.attachments.muzzle,
+      breath: this.player.breath.amount,
+      holdingBreath: this.player.breath.holding,
+      inspect: this.player.getInspectProgress(),
+      sprintLock: this.player.getSprintLock(),
+      optic: {
+        id: this.player.opticId,
+        cls: this.player.weaponClass,
+        ads: this.player.adsAmt,
+        scale: this.settings.reticleScale,
+        px: this.opticPX,
+        py: this.opticPY,
+      },
       lookMode: this.controls.mode,
       net: this.netActive
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }

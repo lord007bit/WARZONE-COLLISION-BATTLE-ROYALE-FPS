@@ -21,6 +21,14 @@ export const COLORBLIND_MODES = ["default", "deuteranopia", "protanopia", "trita
 export type ColorblindMode = (typeof COLORBLIND_MODES)[number];
 
 /** How aim-down-sights behaves. */
+/**
+ * Ceiling for camera shake when the player's OS asks for reduced motion.
+ *
+ * Not zero: a completely frozen frame loses the hit feedback that a shake is
+ * meant to carry, so the build keeps a third of the motion.
+ */
+export const REDUCED_MOTION_SHAKE = 0.35;
+
 export const ADS_MODES = ["hold", "toggle"] as const;
 export type AdsMode = (typeof ADS_MODES)[number];
 

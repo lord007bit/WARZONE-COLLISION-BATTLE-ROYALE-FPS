@@ -168,7 +168,17 @@ export class Bot {
   everDowned = false;
   deathProcessed = false;
 
+  /**
+   * The match RNG, retained for the bot's whole life.
+   *
+   * It used to be used only for the opening kit and then dropped, so every
+   * decision after spawn (reaction time, strafe, aim error, repositioning) read
+   * `Math.random()` — which made a "deterministic" soak run only accidentally so.
+   */
+  private readonly rand: () => number;
+
   constructor(name: string, team: number, difficulty: Difficulty, friendly: boolean, rng: () => number) {
+    this.rand = rng;
     this.name = name;
     this.team = team;
     this.difficulty = difficulty;
@@ -282,7 +292,7 @@ export class Bot {
     this.thinkT -= dt;
     if (this.thinkT <= 0) {
       const pd = this.pos.distanceTo(sensors.playerPos());
-      this.thinkT = pd < 160 ? 0.16 + Math.random() * 0.1 : pd < 320 ? 0.4 + Math.random() * 0.2 : 0.85 + Math.random() * 0.4;
+      this.thinkT = pd < 160 ? 0.16 + this.rand() * 0.1 : pd < 320 ? 0.4 + this.rand() * 0.2 : 0.85 + this.rand() * 0.4;
       this.think(world, sensors, squadmates, time);
     }
 
@@ -326,8 +336,8 @@ export class Bot {
           // strafe
           this.strafeT -= dt;
           if (this.strafeT <= 0) {
-            this.strafeDir = Math.random() < 0.5 ? -1 : 1;
-            this.strafeT = 0.5 + Math.random() * 0.9;
+            this.strafeDir = this.rand() < 0.5 ? -1 : 1;
+            this.strafeT = 0.5 + this.rand() * 0.9;
           }
           moveSpeed = t.dist > 40 ? 4.8 : 2.6;
           const away = t.dist < 12 ? -1 : t.dist > 60 && this.def.cls !== "sniper" ? 1 : 0;
@@ -435,7 +445,7 @@ export class Bot {
         this.pos.z = clamp(this.pos.z, -600, 600);
         if (this.state !== "engage") this.targetYaw = Math.atan2(mx, mz) + Math.PI;
         // stride is driven inside the rig from `speed`
-        if (Math.random() < dt * moveSpeed * 0.4) hooks.footstep(this.pos);
+        if (this.rand() < dt * moveSpeed * 0.4) hooks.footstep(this.pos);
       }
       this.pos.y = world.groundHeight(this.pos.x, this.pos.z, this.pos.y + 0.7, 0.7);
     } else {
@@ -453,9 +463,9 @@ export class Bot {
       this.target = t;
       this.lastSeenPos.copy(t.pos);
       this.lastSeenT = time;
-      if (isNew) this.reactT = this.skill.reaction * (0.7 + Math.random() * 0.6);
+      if (isNew) this.reactT = this.skill.reaction * (0.7 + this.rand() * 0.6);
       // flee logic
-      if (this.hp < 34 && Math.random() < 0.5 && this.state !== "flee" && this.state !== "heal") {
+      if (this.hp < 34 && this.rand() < 0.5 && this.state !== "flee" && this.state !== "heal") {
         this.state = "flee";
         this.stateT = 0;
         const away = this.scratchA.subVectors(this.pos, t.pos).normalize();
@@ -502,7 +512,7 @@ export class Bot {
     } else {
       // enemy squads revive each other
       const downedMate = squadmates.find((b) => b.downed && b.alive && b.pos.distanceTo(this.pos) < 60);
-      if (downedMate && this.state !== "revive" && this.state !== "engage" && Math.random() < 0.6) {
+      if (downedMate && this.state !== "revive" && this.state !== "engage" && this.rand() < 0.6) {
         this.reviveTarget = downedMate;
         this.reviveT = 0;
         this.state = "revive";
@@ -517,8 +527,8 @@ export class Bot {
       if (d > zone.r - 12 && this.state !== "engage" && this.state !== "revive") {
         this.state = "rotate";
         // pick point inside zone
-        const ang = Math.random() * Math.PI * 2;
-        const rr = Math.random() * zone.r * 0.6;
+        const ang = this.rand() * Math.PI * 2;
+        const rr = this.rand() * zone.r * 0.6;
         this.destination.set(zone.x + Math.cos(ang) * rr, 0, zone.z + Math.sin(ang) * rr);
         return;
       }
@@ -551,8 +561,8 @@ export class Bot {
     const cx = zone.active ? zone.x : 0;
     const cz = zone.active ? zone.z : 0;
     const cr = zone.active ? zone.r : 500;
-    const ang = Math.random() * Math.PI * 2;
-    const rr = Math.sqrt(Math.random()) * cr * 0.85;
+    const ang = this.rand() * Math.PI * 2;
+    const rr = Math.sqrt(this.rand()) * cr * 0.85;
     this.destination.set(cx + Math.cos(ang) * rr, 0, cz + Math.sin(ang) * rr);
   }
 
@@ -600,7 +610,7 @@ export class Bot {
     if (this.fireT <= 0) {
       if (this.burstLeft <= 0) {
         this.burstLeft = Math.min(this.skill.burst, this.def.auto ? 12 : 1);
-        this.fireT = 0.35 + Math.random() * 0.5;
+        this.fireT = 0.35 + this.rand() * 0.5;
         return;
       }
       this.burstLeft--;
@@ -618,9 +628,9 @@ export class Bot {
       const dist = tgt.dist;
       aimPoint.addScaledVector(tgt.vel, dist / 300 * 0.5);
       const err = this.skill.aimErr * (1 + dist / 120) * (tgt.vel.lengthSq() > 4 ? 1.5 : 1);
-      aimPoint.x += (Math.random() - 0.5) * err * dist;
-      aimPoint.y += (Math.random() - 0.5) * err * dist * 0.6;
-      aimPoint.z += (Math.random() - 0.5) * err * dist;
+      aimPoint.x += (this.rand() - 0.5) * err * dist;
+      aimPoint.y += (this.rand() - 0.5) * err * dist * 0.6;
+      aimPoint.z += (this.rand() - 0.5) * err * dist;
       const dir = aimPoint.sub(origin).normalize();
       hooks.resolveShot(this, dir);
     }

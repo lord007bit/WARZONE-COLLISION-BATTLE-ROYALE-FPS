@@ -11,6 +11,7 @@ import { fmtTime } from "@/game/utils";
 import { formatContractTime } from "@/game/contracts";
 import type { HudPalette } from "@/lib/accessibility";
 import { bindingHint, type Keybinds } from "@/lib/keybinds";
+import { OpticOverlay } from "./OpticOverlay";
 
 /** Player-facing presentation options that are not engine state (task 3.5). */
 export interface HudAccessibility {
@@ -195,12 +196,15 @@ export default function Hud(props: Props) {
     <div className="absolute inset-0 z-20 pointer-events-none" style={paletteVars}>
       {lowHp && <div className="lowhp" />}
       {hud.downed && <div className="downed-overlay" />}
-      {hud.adsZoom >= 3.5 && (
-        <div className="scope-overlay">
-          <div className="scope-cross-h" />
-          <div className="scope-cross-v" />
-        </div>
-      )}
+      {/* Phase 5A: the real sight picture replaces the two-line "scope". It
+          draws only while aiming, and the crosshair below yields to it. */}
+      <OpticOverlay
+        optic={hud.optic}
+        palette={palette}
+        breath={hud.breath}
+        holdingBreath={hud.holdingBreath}
+        sprintLock={hud.sprintLock}
+      />
 
       {/* ============ TOP LEFT: minimap + zone ============ */}
       <div className="absolute left-4 top-4">
@@ -342,7 +346,7 @@ export default function Hud(props: Props) {
       )}
 
       {/* ============ CENTER: crosshair + hitmarker + damage arcs ============ */}
-      {!hud.downed && hud.adsZoom < 3.5 && hud.phase === "combat" && (
+      {!hud.downed && hud.adsZoom < 3.5 && (hud.optic?.ads ?? 0) < 0.5 && hud.phase === "combat" && (
         <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
           <div className="crosshair-dot w-[3px] h-[3px] rounded-full absolute -translate-x-1/2 -translate-y-1/2 left-0 top-0" style={{ background: palette.crosshair }} />
           <div className="crosshair-line absolute w-[2px] h-[7px] left-[-1px] top-[-14px]" style={{ background: palette.crosshair }} />

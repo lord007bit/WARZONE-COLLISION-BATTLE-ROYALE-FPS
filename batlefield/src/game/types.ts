@@ -206,6 +206,32 @@ export interface HudState {
   net: NetState | null;
   /** Recent engine callouts for the subtitle strip (newest last). */
   callouts: CalloutLine[];
+  // ---- Phase 5A feel read-outs ----
+  /** Remaining steady-aim breath, 0..1 (1 = full). */
+  breath: number;
+  /** True while the breath is actively being held. */
+  holdingBreath: boolean;
+  /** 0..1 inspect animation progress (0 = idle). */
+  inspect: number;
+  /** 0..1 sprint-to-fire penalty remaining, for the "settling" pip. */
+  sprintLock: number;
+  /** Sight picture the overlay should draw, or `null` when not aiming. */
+  optic: OpticView | null;
+}
+
+/** The optic overlay's input: which reticle, how far into the sight, how big. */
+export interface OpticView {
+  /** Optic id (`reflex`, `holo2x`, `scope4x`) or `iron`. */
+  id: string;
+  /** Weapon class, because a sniper's irons are not an SMG's. */
+  cls: string;
+  /** 0..1 ADS blend. */
+  ads: number;
+  /** Player's reticle-size setting, 0.6 - 1.4. */
+  scale: number;
+  /** Smoothed look velocity, −1..1, for the optic's parallax drift. */
+  px: number;
+  py: number;
 }
 
 /**
@@ -336,6 +362,17 @@ export interface SettingsData {
   colorblind: ColorblindMode;
   /** Print engine callouts as a subtitle strip (audio is never the only cue). */
   subtitles: boolean;
+  /**
+   * Camera-shake multiplier, 0 – 1.5 (task 5A). 1 is the shipped "punchy but
+   * readable" feel; 0 disables shake entirely for players who feel motion sick,
+   * and `prefers-reduced-motion` caps it at {@link REDUCED_MOTION_SHAKE} no
+   * matter what this says.
+   */
+  cameraShake: number;
+  /** Reticle/optic overlay scale, 0.6 – 1.4. Does not change spread, only pixels. */
+  reticleScale: number;
+  /** Recoil punch multiplier, 0.5 – 1.5. Client-side feel only: the server's hit rules are unchanged. */
+  recoilScale: number;
   /** Per-action key map; always complete (see `lib/keybinds.ts`). */
   keybinds: Keybinds;
 }
@@ -353,6 +390,9 @@ export const DEFAULT_SETTINGS: SettingsData = {
   adsMode: "hold",
   colorblind: "default",
   subtitles: true,
+  cameraShake: 1,
+  reticleScale: 1,
+  recoilScale: 1,
   keybinds: defaultKeybinds(),
 };
 

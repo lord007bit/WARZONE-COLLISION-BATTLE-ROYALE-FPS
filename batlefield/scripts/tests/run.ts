@@ -47,6 +47,11 @@ import "./suites/soldier-rig.test";
 import "./suites/vehicles.test";
 import "./suites/vfx-pooling.test";
 
+// ---- Phase 5A: feel, optics, the frame budget ----
+import "./suites/feel.test";
+import "./suites/optics.test";
+import "./suites/perf.test";
+
 // Optional filter: `npx tsx scripts/tests/run.ts spatial` runs one suite by name.
 const filter = process.argv[2]?.toLowerCase();
 
