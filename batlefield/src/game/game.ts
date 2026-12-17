@@ -3,7 +3,18 @@
 // ============================================================
 import * as THREE from "three";
 import { World, terrainHeight, POIS, ISLAND_R } from "./world";
-import { SkyEnv, WEATHERS, WeatherKind } from "./sky";
+import { SkyEnv } from "./sky";
+import {
+  WEATHERS,
+  buildWeatherTimeline,
+  normalizeWeatherSetting,
+  weatherLabel,
+  weatherParams,
+  weatherParamsAt,
+  type WeatherKind,
+  type WeatherParams,
+  type WeatherTimeline,
+} from "./weather";
 import { ParticleFX } from "./particles";
 import { LootManager, LootEntity } from "./loot";
 import { Bot, BotManager, BotSensors, BotHooks, TargetInfo, Difficulty, BOT_NAMES } from "./bots";
@@ -14,7 +25,7 @@ import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
   SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
-  AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo,
+  AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo, NetState,
 } from "./types";
 import { WEAPONS, ATTACHMENTS, magSizeWith, rarityDmgMult } from "./weaponsData";
 import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, pick, fmtTime } from "./utils";
@@ -42,6 +53,10 @@ import {
 import {
   eliminationDistance, recapEntries, recordRecap, type DamageRecap,
 } from "./deathRecap";
+import { PeerRenderer } from "./peers";
+import type {
+  LocalStateWire, NetEventType, NetEventWire, PeerWire,
+} from "@/lib/netcode";
 
 type Emit = (ev: UIEvent) => void;
 
@@ -71,6 +86,17 @@ interface DeathCause {
 /** Everything `startMatch` needs from the lobby. */
 export interface MatchStartOptions {
   loadout?: Loadout;
+  /**
+   * Deterministic world/weather seed. An online room broadcasts one seed so
+   * every client builds the same bots and the same weather schedule.
+   */
+  seed?: number;
+  /**
+   * Human operators in the room (including the local player). Used to leave
+   * squad slots free for them instead of filling them with AI, and to keep the
+   * "all hostiles are AI" disclosure honest.
+   */
+  humans?: number;
   /** Career level, used for camo unlocking. */
   level?: number;
   /** Banked XP, echoed back to the end screen for the progress animation. */
@@ -154,8 +180,30 @@ export class Game {
   lootMessageT = 0;
   skirmishT = 8;
   engineLoop: { stop: () => void; setParam?: (k: string, v: number) => void } | null = null;
-  windLoop: { stop: () => void } | null = null;
-  rainLoop: { stop: () => void } | null = null;
+  windLoop: { stop: () => void; setParam?: (k: string, v: number) => void; setLevel?: (l: number) => void } | null = null;
+  rainLoop: { stop: () => void; setParam?: (k: string, v: number) => void; setLevel?: (l: number) => void } | null = null;
+  /** Dynamic weather schedule for this match (pure data — see weather.ts). */
+  private weatherTimeline: WeatherTimeline = buildWeatherTimeline("clear", 1);
+  /** Last blended weather actually applied to the scene. */
+  private weatherNow: WeatherParams = weatherParams("clear");
+  /** Dominant condition, for lightning and the shift announcement. */
+  private weatherKind: WeatherKind = "clear";
+  /** Throttle for the weather driver (10 Hz is plenty for a 20 s blend). */
+  private weatherAcc = 0;
+  /** Human operators in this match (1 = offline/solo; drives the HUD chip). */
+  private onlineHumans = 1;
+  /** Remote human peers in the world (owned renderer, disposed with the game). */
+  private peerNet: PeerRenderer;
+  /** Latest peer list from the poller, reused by combat and audio. */
+  private onlinePeers: PeerWire[] = [];
+  /** Local operator id inside an online room (null offline). */
+  private onlineSelfId: string | null = null;
+  /** Last measured round-trip time, shown on the HUD. */
+  private netPingMs = 0;
+  /** True while a poller is feeding this game (drives the HUD chip + events). */
+  private netActive = false;
+  /** Sink for outgoing combat events (set by the multiplayer session). */
+  private netEventSink: ((type: NetEventType, data: Record<string, unknown>) => void) | null = null;
   planeLoop: { stop: () => void } | null = null;
   private rng = mulberry32(Date.now() % 100000);
   private tmpV = new THREE.Vector3();
@@ -187,6 +235,7 @@ export class Game {
     this.bots = new BotManager(this.scene);
     this.vehicles = new VehicleManager(this.scene);
     this.zone = new Zone(this.scene, this.rng);
+    this.peerNet = new PeerRenderer(this.scene);
     this.player = new Player();
     this.vm = new ViewModel(this.camera);
     this.zone.wall.visible = false;
@@ -240,6 +289,8 @@ export class Game {
     this.detachInput();
     this.controls.dispose();
     this.vm.dispose();
+    this.peerNet.dispose();
+    this.netEventSink = null;
     audio.stopAllLoops();
     this.renderer.dispose();
   }
@@ -557,19 +608,20 @@ export class Game {
     this.pausedByUser = false;
     this.uiBlocking = false;
 
-    // weather
-    const wk: WeatherKind =
-      this.settings.weather === "random"
-        ? pick(this.rng, ["clear", "clear", "dusk", "rain", "fog"] as WeatherKind[])
-        : (this.settings.weather as WeatherKind);
-    const preset = WEATHERS[wk];
-    this.sky.setWeather(preset, this.renderer);
-    this.fx.setRain(preset.rain, this.settings.quality);
-    this.world.windowMat.emissiveIntensity = wk === "dusk" ? 1.4 : wk === "rain" || wk === "fog" ? 0.5 : 0.05;
-    this.world.lampMat.emissiveIntensity = wk === "dusk" ? 2.2 : 0.15;
+    // ---- weather ----
+    // `dynamic`/`random` build a seeded schedule that transitions mid-match;
+    // a locked preset builds a single-segment timeline, so the player who chose
+    // "RAIN" gets rain for the whole match. Both paths run the same apply code.
+    const seed = Number.isFinite(options.seed)
+      ? Math.trunc(options.seed as number)
+      : Math.floor(this.rng() * 1_000_000);
+    this.weatherTimeline = buildWeatherTimeline(normalizeWeatherSetting(this.settings.weather), seed);
+    this.weatherAcc = 0;
+    const opening = weatherParamsAt(this.weatherTimeline, 0);
     audio.stopAllLoops();
-    this.windLoop = audio.startWind(wk === "rain" ? 0.9 : 0.4);
-    if (preset.rain) this.rainLoop = audio.startRain();
+    this.rainLoop = null;
+    this.windLoop = audio.startWind(0.45);
+    this.applyWeather(opening.params, opening.sample.kind, true);
 
     // ---- spawn bots ----
     const squadSize = squadSizeForMode(mode);
@@ -580,8 +632,11 @@ export class Game {
     for (let t = 0; t < teamCount; t++) {
       const friendly = t === 0;
       const poi = POIS[Math.floor(this.rng() * POIS.length)];
+      // Squad slots held by human peers stay empty of AI: with 2 humans in a
+      // DUO room there are no AI squadmates at all.
+      const friendlyBots = friendly ? Math.max(0, squadSize - Math.max(1, Math.trunc(options.humans ?? 1))) : squadSize;
       for (let m = 0; m < squadSize; m++) {
-        if (friendly && m === 0) continue; // the human player
+        if (friendly && (m === 0 || m > friendlyBots)) continue; // player / human peer
         const diff: Difficulty = this.rng() < 0.3 ? 0 : this.rng() < 0.72 ? 1 : 2;
         const name = `${names[ni % names.length]}-${Math.floor(this.rng() * 89 + 10)}`;
         ni++;
@@ -615,7 +670,12 @@ export class Game {
     // refuses, PointerControl drops to the drag fallback on its own.
     this.controls.request();
     this.emit({ type: "contract", contracts: this.contracts });
-    this.announce("INSERTION", `${preset.name} — ${mode.toUpperCase()} — ALL HOSTILES ARE AI COMBATANTS`, "info");
+    const humans = Math.max(1, Math.trunc(options.humans ?? 1));
+    this.onlineHumans = humans;
+    const disclosure = humans > 1
+      ? `${humans} HUMAN OPERATORS · AI BACKFILL`
+      : "ALL HOSTILES ARE AI COMBATANTS";
+    this.announce("INSERTION", `${weatherLabel(this.weatherKind)} — ${mode.toUpperCase()} — ${disclosure}`, "info");
   }
 
   /**
@@ -639,6 +699,204 @@ export class Game {
     };
   }
 
+  /**
+   * Applies one blended weather state to every system that reacts to it.
+   *
+   * One write path for the initial state, the dynamic transitions and a locked
+   * preset: the sky uniforms, fog, hemisphere/sun light, exposure, rain
+   * particles, building windows, street lamps and the rain/wind loops.
+   */
+  private applyWeather(params: WeatherParams, kind: WeatherKind, initial: boolean) {
+    this.weatherNow = params;
+    this.sky.setWeatherParams(params, WEATHERS[kind], this.renderer);
+    this.fx.setRain(params.rainLevel, this.settings.quality);
+    this.world.windowMat.emissiveIntensity = params.windowGlow;
+    this.world.lampMat.emissiveIntensity = params.lampGlow;
+
+    // The rain loop is created when rain becomes audible and torn down after it
+    // has faded out; the 0.08/0.02 hysteresis stops it thrashing at the edge.
+    if (params.rainLevel > 0.08 && !this.rainLoop) this.rainLoop = audio.startRain();
+    this.rainLoop?.setLevel?.(params.rainLevel);
+    if (params.rainLevel <= 0.02 && this.rainLoop) {
+      this.rainLoop.stop();
+      this.rainLoop = null;
+    }
+    this.windLoop?.setLevel?.(0.35 + 0.65 * params.rainLevel);
+
+    const changed = kind !== this.weatherKind;
+    this.weatherKind = kind;
+    if (changed && !initial && this.isInMatch()) {
+      this.announce("WEATHER SHIFT", weatherLabel(kind), "info");
+    }
+  }
+
+  /**
+   * Advances the dynamic schedule. A locked preset returns immediately — it was
+   * applied once at deploy and must never drift.
+   */
+  private updateWeather(dt: number) {
+    if (!this.weatherTimeline.dynamic) return;
+    this.weatherAcc += dt;
+    if (this.weatherAcc < 0.1) return;
+    this.weatherAcc = 0;
+    const { params, sample } = weatherParamsAt(this.weatherTimeline, this.matchTime);
+    this.applyWeather(params, sample.kind, false);
+  }
+
+  // ============================================================
+  // ONLINE SESSION (transport lives in game/multiplayer.ts)
+  // ============================================================
+
+  /**
+   * Binds the engine to an online room.
+   *
+   * Called with `(selfId, peers)` on every poll and with `(null, [])` when the
+   * session ends. The engine never fetches: the poller owns the network, this
+   * only renders and consumes what it reports.
+   */
+  setOnlineSession(selfId: string | null, peers: PeerWire[]) {
+    this.onlineSelfId = selfId;
+    this.onlinePeers = peers;
+    this.netActive = selfId !== null;
+    // The local player is always team 0, so a peer on team 0 is a squadmate.
+    this.peerNet.setPeers(this.netActive ? peers : [], selfId ?? "", 0);
+    // The room reports the *other* humans; the local player is the +1.
+    this.onlineHumans = this.netActive ? peers.length + 1 : 1;
+  }
+
+  /** Latest round-trip time from the poller (shown on the HUD). */
+  setNetPing(ms: number) {
+    this.netPingMs = Number.isFinite(ms) ? Math.max(0, Math.min(5000, Math.round(ms))) : 0;
+  }
+
+  /** Registers the room event sink (null tears it down). */
+  setNetEventSink(sink: ((type: NetEventType, data: Record<string, unknown>) => void) | null) {
+    this.netEventSink = sink;
+  }
+
+  /** Local combat state published by the poller ~8 times a second. */
+  netState(): LocalStateWire | null {
+    if (!this.netActive || !this.isInMatch()) return null;
+    const p = this.player;
+    return {
+      x: p.pos.x,
+      y: p.pos.y,
+      z: p.pos.z,
+      yaw: p.yaw,
+      pitch: p.pitch,
+      hp: p.hp,
+      armor: p.armor,
+      alive: !p.dead,
+      downed: p.downed,
+      crouched: p.crouched,
+      chute: p.chute,
+      weaponId: p.weapon?.defId ?? "p9",
+      inVehicle: !!this.drivenVehicle,
+      kills: p.kills,
+    };
+  }
+
+  /**
+   * Consumes remote combat events.
+   *
+   * Shots and explosions are cosmetic (positioned audio + FX). Hits are
+   * authoritative for the *local* player only: a peer can damage me, and if that
+   * kills me I publish a `kill` event so every client's killfeed agrees.
+   */
+  applyPeerEvents(events: NetEventWire[]) {
+    if (!this.netActive) return;
+    for (const ev of events) {
+      const data = ev.data;
+      const num = (key: string): number => {
+        const value = data[key];
+        return typeof value === "number" && Number.isFinite(value) ? value : 0;
+      };
+      switch (ev.type) {
+        case "shot": {
+          const origin = this.tmpV.set(num("x"), num("y"), num("z"));
+          const dist = origin.distanceTo(this.player.pos);
+          const defId = typeof data.weaponId === "string" ? data.weaponId : "";
+          const cls = WEAPONS[defId]?.cls ?? "ar";
+          if (dist < 340) audio.gunshot(cls, origin.clone());
+          else audio.distantShot(origin.clone());
+          if (dist < 220) {
+            const dir = this.tmpV2.set(num("dx"), num("dy"), num("dz")).normalize();
+            this.fx.muzzle(origin.clone().addScaledVector(dir, 0.7), false, false);
+          }
+          break;
+        }
+        case "hit": {
+          if (data.target !== this.onlineSelfId) break;
+          if (this.player.dead || this.phase !== "combat") break;
+          const dmg = clamp(num("damage"), 0, 140);
+          if (dmg <= 0) break;
+          const headshot = data.headshot === true;
+          const killer = typeof data.from === "string" && data.from.length > 0
+            ? data.from.slice(0, 16).toUpperCase()
+            : this.peerById(ev.from)?.callsign ?? "HUMAN OPERATOR";
+          const origin = this.peerNet.positionOf(ev.from) ?? this.player.pos.clone();
+          this.recordDamage(killer, dmg);
+          const res = this.player.applyDamage(dmg);
+          this.camShake = Math.min(this.camShake + 0.3, 0.7);
+          audio.hurt();
+          if (res.broke) audio.armorCrack();
+          const flash: DamageEvent = {
+            dirX: origin.x - this.player.pos.x,
+            dirZ: origin.z - this.player.pos.z,
+            amount: dmg,
+          };
+          this.emit({ type: "damageFlash", ev: flash });
+          if (res.died) {
+            const weaponId = typeof data.weaponId === "string" ? data.weaponId : "";
+            const def = WEAPONS[weaponId];
+            this.netEventSink?.("kill", {
+              victim: this.callsign,
+              killer: killer,
+              weapon: typeof data.weapon === "string" ? data.weapon : def?.name ?? "UNKNOWN",
+              headshot,
+            });
+            this.onPlayerDeath({
+              killer,
+              weapon: def
+                ? { defId: weaponId, rarity: (data.rarity as Rarity) ?? "common", magAmmo: 0, attachments: {} }
+                : null,
+              headshot,
+              isAi: false,
+              origin,
+            });
+          }
+          break;
+        }
+        case "kill": {
+          const killer = typeof data.killer === "string" ? data.killer : "OPERATOR";
+          const victim = typeof data.victim === "string" ? data.victim : "OPERATOR";
+          const weapon = typeof data.weapon === "string" ? data.weapon : "UNKNOWN";
+          const headshot = data.headshot === true;
+          this.emitKillfeed(killer, victim, weapon, headshot, true);
+          if (killer.toUpperCase() === this.callsign.toUpperCase()) {
+            this.emit({ type: "killConfirm", victim, headshot });
+          }
+          break;
+        }
+        case "grenade": {
+          const at = new THREE.Vector3(num("x"), num("y"), num("z"));
+          if (at.lengthSq() === 0) break;
+          this.fx.explosion(at, 8);
+          audio.explosion(at);
+          const d = at.distanceTo(this.player.pos);
+          if (d < 40) this.camShake = Math.min(this.camShake + (1 - d / 40) * 0.7, 1);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  private peerById(id: string): PeerWire | null {
+    return this.onlinePeers.find((p) => p.id === id) ?? null;
+  }
+
   quitToMenu() {
     this.cleanupMatch();
     this.setPhase("menu");
@@ -654,7 +912,8 @@ export class Game {
     this.bots.clear();
     this.loot.clear();
     this.vehicles.clear();
-    this.fx.setRain(false, this.settings.quality);
+    this.fx.setRain(0, this.settings.quality);
+    this.peerNet.setPeers([], "");
     this.zone.wall.visible = false;
     this.drivenVehicle = null;
     this.pausedByUser = false;
@@ -690,6 +949,11 @@ export class Game {
   private playerHooks: PlayerHooks = {
     fire: (origin, dir, w) => {
       this.resolveShot(origin, dir, w, { player: true });
+      this.netEventSink?.("shot", {
+        weaponId: w.defId,
+        x: origin.x, y: origin.y, z: origin.z,
+        dx: dir.x, dy: dir.y, dz: dir.z,
+      });
       const def = WEAPONS[w.defId];
       audio.gunshot(def.cls, undefined, w.attachments.muzzle === "suppressor");
       const mp = this.vm.getMuzzleWorld(this.tmpV);
@@ -699,6 +963,9 @@ export class Game {
     },
     throwGrenade: (origin, dir) => {
       this.spawnGrenade(origin, dir, true);
+      this.netEventSink?.("grenade", {
+        x: origin.x + dir.x * 2, y: origin.y + dir.y * 2, z: origin.z + dir.z * 2,
+      });
     },
     reloadSound: (s) => audio.reload(s),
     equipSound: () => audio.equip(),
@@ -770,7 +1037,8 @@ export class Game {
     // world hit
     const wHit = this.world.raycast(origin, dir, maxT);
     let bestT = wHit.t;
-    let hitKind: "world" | "bot" | "player" | "vehicle" | "explosive" = "world";
+    let hitKind: "world" | "bot" | "player" | "vehicle" | "explosive" | "peer" = "world";
+    let hitPeer: { id: string; x: number; y: number; z: number } | null = null;
     let hitBot: Bot | null = null;
     let hitVehicle: Vehicle | null = null;
     let headshot = false;
@@ -800,6 +1068,24 @@ export class Game {
       const tl = raySphere(origin, dir, legs, 0.36, bestT);
       if (tl < bestT) {
         bestT = tl; hitBot = b; headshot = false; hitKind = "bot";
+      }
+    }
+    // remote human peers: the local player can shoot them. Damage is resolved
+    // by the victim's client (we only publish the hit), which is what keeps two
+    // browsers from applying the same bullet twice.
+    if (shooter.player && this.netActive) {
+      for (const c of this.peerNet.colliders()) {
+        const ph = this.tmpV.set(c.x, c.y + 1.62, c.z);
+        const th = raySphere(origin, dir, ph, 0.22, bestT);
+        if (th < bestT) {
+          bestT = th; hitPeer = c; headshot = true; hitBot = null; hitKind = "peer";
+          continue;
+        }
+        const pc = this.tmpV.set(c.x, c.y + 1.05, c.z);
+        const tc = raySphere(origin, dir, pc, 0.42, bestT);
+        if (tc < bestT) {
+          bestT = tc; hitPeer = c; headshot = false; hitBot = null; hitKind = "peer";
+        }
       }
     }
     // player (only bots can hit player)
@@ -907,6 +1193,27 @@ export class Game {
             b.target = { pos: shooter.bot.pos.clone(), vel: shooter.bot.vel.clone(), isPlayer: false, bot: shooter.bot, dist: b.pos.distanceTo(shooter.bot.pos) };
             if (b.state !== "engage") b.state = "engage";
           }
+        }
+        break;
+      }
+      case "peer": {
+        this.fx.blood(hitPoint);
+        if (shooter.player && hitPeer) {
+          this.stats.shotsHit += 1;
+          this.player.damageDealt += Math.round(dmg);
+          this.emit({ type: "shotHit", headshot, killed: false });
+          audio.hitmarker(headshot, false);
+          // Publish the hit; the victim's client applies it and reports the
+          // kill back if it dies, so kill credit lands in every killfeed.
+          this.netEventSink?.("hit", {
+            target: hitPeer.id,
+            damage: Math.round(dmg),
+            headshot,
+            weapon: def.name,
+            weaponId: w.defId,
+            rarity: w.rarity,
+            from: this.callsign,
+          });
         }
         break;
       }
@@ -1107,8 +1414,15 @@ export class Game {
     }
   }
 
-  private emitKillfeed(killer: string, victim: string, weapon: string, headshot: boolean) {
-    const entry: KillEntry = { id: this.killId++, killer, victim, weapon, headshot, t: this.time };
+  /**
+   * One killfeed line. `human` marks a line where one side is a real operator,
+   * so the HUD can print a HUMAN tag instead of the AI icon — bots are never
+   * presented as people.
+   */
+  private emitKillfeed(killer: string, victim: string, weapon: string, headshot: boolean, human = false) {
+    const entry: KillEntry = {
+      id: this.killId++, killer, victim, weapon, headshot, human, t: this.time,
+    };
     this.emit({ type: "killfeed", entry });
   }
 
@@ -1177,7 +1491,7 @@ export class Game {
     const info = this.buildDeathInfo(cause);
     this.deathInfo = info;
     audio.stinger(false);
-    this.emitKillfeed(cause.killer, this.callsign, info.weapon, cause.headshot);
+    this.emitKillfeed(cause.killer, this.callsign, info.weapon, cause.headshot, cause.isAi === false);
     this.controls.release();
     // The card is interactive: the cursor belongs to it until it is dismissed.
     this.setUiBlocking(true);
@@ -1627,12 +1941,14 @@ export class Game {
     if (inMatch && !this.paused) {
       this.matchTime += dt;
       this.updateMatch(dt);
+      this.updateWeather(dt);
     } else if (this.phase === "menu") {
       this.updateMenu(dt);
     }
 
     // shared updates
     this.sky.update(dt, this.camera.position);
+    this.peerNet.update(dt);
     this.fx.update(dt, this.camera.position);
     this.loot.update(dt, this.camera.position);
     this.vm.update(dt, {
@@ -1904,7 +2220,7 @@ export class Game {
       }
     }
     // storm lightning
-    if (this.sky.preset.rain && Math.random() < dt * 0.025) {
+    if (this.weatherKind === "rain" && this.weatherNow.rainLevel > 0.4 && Math.random() < dt * 0.025) {
       this.sky.flash();
       audio.thunder();
     }
@@ -2184,6 +2500,9 @@ export class Game {
       adsZoom: p.adsAmt > 0.5 ? p.adsZoom() : 0,
       suppressed: !!w?.attachments.muzzle,
       lookMode: this.controls.mode,
+      net: this.netActive
+        ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }
+        : null,
     };
     this.emit({ type: "hud", hud });
   }

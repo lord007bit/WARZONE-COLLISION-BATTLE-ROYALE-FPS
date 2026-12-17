@@ -95,6 +95,70 @@ export function applyXp(state: LevelState, gained: number): XpResult {
   return { level, xp, leveledUp: levelsGained > 0, levelsGained };
 }
 
+/* -------------------------------- ranks ------------------------------- */
+
+/**
+ * Career rank ladder.
+ *
+ * One table, one function: the lobby, the barracks screen, the leaderboard and
+ * the verification script all read the rank title from here, so a title can
+ * never disagree with the level that produced it. Every entry is a *minimum*
+ * level; the last entry covers everything up to `MAX_LEVEL`.
+ */
+export const RANKS: readonly { minLevel: number; title: string }[] = [
+  { minLevel: 1, title: "RECRUIT" },
+  { minLevel: 3, title: "PRIVATE" },
+  { minLevel: 6, title: "SPECIALIST" },
+  { minLevel: 10, title: "CORPORAL" },
+  { minLevel: 14, title: "SERGEANT" },
+  { minLevel: 19, title: "STAFF SERGEANT" },
+  { minLevel: 25, title: "LIEUTENANT" },
+  { minLevel: 32, title: "CAPTAIN" },
+  { minLevel: 40, title: "MAJOR" },
+  { minLevel: 50, title: "COLONEL" },
+  { minLevel: 60, title: "COMMANDER" },
+  { minLevel: 75, title: "WARLORD" },
+  { minLevel: 90, title: "LEGEND" },
+];
+
+export interface RankInfo {
+  title: string;
+  /** Level at which the current rank was earned. */
+  minLevel: number;
+  /** Next rank's title, or `null` at the top of the ladder. */
+  nextTitle: string | null;
+  /** Level required for the next rank, or `null` at the top of the ladder. */
+  nextLevel: number | null;
+  /** Whole levels still needed for the next rank (0 when there is none). */
+  levelsToNext: number;
+}
+
+/**
+ * Rank for a level. Non-finite or out-of-range input is clamped to the ladder,
+ * so a corrupted profile row can never produce `undefined` in the UI.
+ */
+export function rankTitle(level: number): string {
+  return rankInfo(level).title;
+}
+
+/** Full rank read-out for a level, including the next rung for the progress bar. */
+export function rankInfo(level: number): RankInfo {
+  const lvl = clampInt(level, 1, MAX_LEVEL);
+  let index = 0;
+  for (let i = 0; i < RANKS.length; i++) {
+    if (lvl >= RANKS[i].minLevel) index = i;
+  }
+  const current = RANKS[index];
+  const next = RANKS[index + 1] ?? null;
+  return {
+    title: current.title,
+    minLevel: current.minLevel,
+    nextTitle: next ? next.title : null,
+    nextLevel: next ? next.minLevel : null,
+    levelsToNext: next ? Math.max(0, next.minLevel - lvl) : 0,
+  };
+}
+
 /* ------------------------------ career -------------------------------- */
 
 /**

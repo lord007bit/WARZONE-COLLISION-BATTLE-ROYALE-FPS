@@ -4,13 +4,19 @@ import { useState } from "react";
 import {
   User, Users, UsersRound, Settings, Trophy, Crosshair, Target, Skull,
   ChevronRight, Pencil, Check, Medal, Clock, Bot, Keyboard, Layers, Crosshair as CrosshairIcon,
+  Wifi,
 } from "lucide-react";
 import { SquadMode } from "@/game/types";
 import { WEAPONS, camoDef } from "@/game/weaponsData";
 import { activeLoadout, type Loadouts } from "@/lib/loadouts";
+import { rankTitle } from "@/lib/progression";
+import type { MultiplayerClient } from "@/game/multiplayer";
+import type { RoomWire } from "@/lib/netcode";
 import { ProfileState, HistoryItem } from "./GameApp";
 import { audio } from "@/game/audio";
 import Armory from "./Armory";
+import CareerPanel from "./CareerPanel";
+import OnlineLobby from "./OnlineLobby";
 
 interface Props {
   profile: ProfileState | null;
@@ -20,6 +26,10 @@ interface Props {
   onSaveCallsign: (cs: string) => void;
   loadouts: Loadouts;
   onChangeLoadouts: (next: Loadouts) => void;
+  /** Shared polling client (the ONLINE tab drives it, the match syncs through it). */
+  net: MultiplayerClient;
+  /** Deploys into an online room the ONLINE tab has joined. */
+  onDeployOnline: (room: RoomWire) => void;
 }
 
 const MODES: { id: SquadMode; name: string; icon: typeof User; desc: string; count: string }[] = [
@@ -28,7 +38,42 @@ const MODES: { id: SquadMode; name: string; icon: typeof User; desc: string; cou
   { id: "squad", name: "SQUAD", icon: UsersRound, desc: "You + 3 AI squadmates. Full fireteam.", count: "15 SQUADS" },
 ];
 
-type Tab = "deploy" | "armory";
+type Tab = "deploy" | "armory" | "barracks" | "online";
+
+const TABS: { id: Tab; label: string; icon: typeof Layers }[] = [
+  { id: "deploy", label: "DEPLOY", icon: Layers },
+  { id: "armory", label: "ARMORY", icon: CrosshairIcon },
+  { id: "barracks", label: "BARRACKS", icon: Medal },
+  { id: "online", label: "ONLINE", icon: Wifi },
+];
+
+/** Single tab strip, reused by the deploy view and every overlay. */
+function TabBar({
+  tab,
+  onSelect,
+  right,
+}: {
+  tab: Tab;
+  onSelect: (t: Tab) => void;
+  right?: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center gap-2 rise-in">
+      {TABS.map((t) => (
+        <button
+          key={t.id}
+          onClick={() => { onSelect(t.id); audio.uiClick(); }}
+          className={`clip-corner px-4 py-2 text-[11px] tracking-[0.25em] font-semibold flex items-center gap-2 transition ${
+            tab === t.id ? "bg-[var(--hazard)] text-black" : "btn-ghost text-white/60 hover:text-white"
+          }`}
+        >
+          <t.icon size={13} /> {t.label}
+        </button>
+      ))}
+      {right && <div className="ml-auto flex items-center gap-4">{right}</div>}
+    </div>
+  );
+}
 
 export default function Lobby({
   profile,
@@ -38,6 +83,8 @@ export default function Lobby({
   onSaveCallsign,
   loadouts,
   onChangeLoadouts,
+  net,
+  onDeployOnline,
 }: Props) {
   const [tab, setTab] = useState<Tab>("deploy");
   const [mode, setMode] = useState<SquadMode>("squad");
@@ -71,6 +118,51 @@ export default function Lobby({
     }, 1400);
   };
 
+  const headerRight = (
+    <>
+      <span className="text-[10px] tracking-[0.25em] text-white/35">
+        {tab === "armory" ? (
+          <>LEVEL <span className="text-white/75">{lvl}</span> · FINISHES UNLOCK AS YOU RANK UP</>
+        ) : tab === "online" ? (
+          <>ROOMS ARE PER-SERVER · HUMANS ARE ALWAYS LABELLED</>
+        ) : (
+          <>OPERATOR <span className="text-white/75">{profile?.callsign ?? "—"}</span> · {rankTitle(lvl)}</>
+        )}
+      </span>
+      <button onClick={onOpenSettings} className="btn-ghost clip-corner p-2" aria-label="Settings">
+        <Settings size={16} />
+      </button>
+    </>
+  );
+
+  /* ------------------------------- overlays ------------------------------ */
+  if (tab !== "deploy") {
+    return (
+      <div className="absolute inset-0 z-30 flex flex-col p-8 lg:p-10 bg-[#060907]/96 fade-in">
+        <div className="mb-5">
+          <TabBar tab={tab} onSelect={setTab} right={headerRight} />
+        </div>
+        <div className="flex-1 min-h-0">
+          {tab === "armory" && (
+            <Armory loadouts={loadouts} level={lvl} onChange={onChangeLoadouts} />
+          )}
+          {tab === "barracks" && (
+            <CareerPanel profile={profile} history={history} viewerId={profile?.id ?? null} />
+          )}
+          {tab === "online" && (
+            <OnlineLobby
+              client={net}
+              playerId={profile?.id ?? null}
+              onDeploy={onDeployOnline}
+              onLeftRoom={() => undefined}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  /* -------------------------------- deploy ------------------------------- */
   return (
     <div className="absolute inset-0 z-30 flex fade-in">
       {/* gradient wash */}
@@ -78,24 +170,8 @@ export default function Lobby({
 
       {/* ============ LEFT: title + modes ============ */}
       <div className="relative flex-1 flex flex-col justify-between p-10 lg:p-14">
-        {/* view switch */}
         <div className="flex items-center gap-2 rise-in">
-          {([
-            { id: "deploy" as const, label: "DEPLOY", icon: Layers },
-            { id: "armory" as const, label: "ARMORY", icon: CrosshairIcon },
-          ]).map((t) => (
-            <button
-              key={t.id}
-              onClick={() => { setTab(t.id); audio.uiClick(); }}
-              className={`clip-corner px-4 py-2 text-[11px] tracking-[0.25em] font-semibold flex items-center gap-2 transition ${
-                tab === t.id
-                  ? "bg-[var(--hazard)] text-black"
-                  : "btn-ghost text-white/60 hover:text-white"
-              }`}
-            >
-              <t.icon size={13} /> {t.label}
-            </button>
-          ))}
+          <TabBar tab={tab} onSelect={setTab} />
           <span className="ml-auto text-[10px] tracking-[0.25em] text-white/35">
             ACTIVE KIT · <span className="text-white/70">{kit.name}</span>
           </span>
@@ -105,7 +181,7 @@ export default function Lobby({
           <div className="flex items-center gap-3 mb-4">
             <div className="h-[2px] w-10 bg-[var(--hazard)]" />
             <span className="text-[11px] tracking-[0.35em] text-[var(--hazard)] font-semibold">
-              TACTICAL OPERATION // SEASON 01
+              TACTICAL OPERATION // ISLAND DROP
             </span>
           </div>
           <h1 className="font-display leading-[0.92] text-[64px] lg:text-[92px] text-stroke">
@@ -160,7 +236,10 @@ export default function Lobby({
 
           <div className="mt-6 flex items-center gap-2 text-[11px] text-white/40">
             <Bot size={13} className="text-[var(--info)]" />
-            <span>All 59 opposing combatants and any squadmates are <b className="text-white/60">AI-controlled</b>. No real players in this build.</span>
+            <span>
+              Offline deployment: all 59 opposing combatants and any squadmates are{" "}
+              <b className="text-white/60">AI-controlled</b>. Use the ONLINE tab to play with another operator.
+            </span>
           </div>
         </div>
 
@@ -171,40 +250,10 @@ export default function Lobby({
           <span>F VEHICLE / REVIVE</span>
           <span>M MAP</span>
           <span>G GRENADE</span>
+          <span>I BACKPACK</span>
           <span>4/5/6 ARMOR & MEDS</span>
         </div>
       </div>
-
-      {/* ============ ARMORY (tab view) ============ */}
-      {tab === "armory" && (
-        <div className="absolute inset-0 z-20 bg-[#060907]/96 flex flex-col p-8 lg:p-10 fade-in">
-          <div className="flex items-center gap-2 mb-5">
-            {([
-              { id: "deploy" as const, label: "DEPLOY", icon: Layers },
-              { id: "armory" as const, label: "ARMORY", icon: CrosshairIcon },
-            ]).map((t) => (
-              <button
-                key={t.id}
-                onClick={() => { setTab(t.id); audio.uiClick(); }}
-                className={`clip-corner px-4 py-2 text-[11px] tracking-[0.25em] font-semibold flex items-center gap-2 transition ${
-                  tab === t.id ? "bg-[var(--hazard)] text-black" : "btn-ghost text-white/60 hover:text-white"
-                }`}
-              >
-                <t.icon size={13} /> {t.label}
-              </button>
-            ))}
-            <div className="ml-auto flex items-center gap-4">
-              <span className="text-[10px] tracking-[0.25em] text-white/35">
-                LEVEL <span className="text-white/75">{lvl}</span> · FINISHES UNLOCK AS YOU RANK UP
-              </span>
-              <button onClick={onOpenSettings} className="btn-ghost clip-corner p-2" aria-label="Settings">
-                <Settings size={16} />
-              </button>
-            </div>
-          </div>
-          <Armory loadouts={loadouts} level={lvl} onChange={onChangeLoadouts} />
-        </div>
-      )}
 
       {/* ============ RIGHT: operator panel ============ */}
       <div className="relative w-[340px] p-8 lg:p-10 flex flex-col gap-4 rise-in" style={{ animationDelay: "0.08s" }}>
@@ -233,7 +282,9 @@ export default function Lobby({
             <div className="flex items-center justify-between">
               <div>
                 <div className="font-display text-2xl tracking-wider">{profile?.callsign ?? "…"}</div>
-                <div className="text-[10px] tracking-[0.25em] text-white/40 mt-0.5">CALLSIGN</div>
+                <div className="text-[10px] tracking-[0.25em] text-white/40 mt-0.5">
+                  CALLSIGN · <span className="text-[var(--hazard)]">{rankTitle(lvl)}</span>
+                </div>
               </div>
               <button onClick={startEdit} className="btn-ghost p-2" aria-label="Edit callsign">
                 <Pencil size={14} />
@@ -317,7 +368,15 @@ export default function Lobby({
 
         {/* history */}
         <div className="panel clip-corner p-3 flex-1 min-h-[120px]">
-          <div className="text-[10px] tracking-[0.25em] text-white/40 font-semibold mb-2 px-1">RECENT OPERATIONS</div>
+          <div className="flex items-center justify-between mb-2 px-1">
+            <span className="text-[10px] tracking-[0.25em] text-white/40 font-semibold">RECENT OPERATIONS</span>
+            <button
+              onClick={() => { setTab("barracks"); audio.uiClick(); }}
+              className="text-[9px] tracking-widest text-[var(--hazard)] hover:text-white transition"
+            >
+              BARRACKS ▸
+            </button>
+          </div>
           {history.length === 0 && (
             <div className="text-white/30 text-xs px-1 py-4 text-center">No operations on record. Deploy to begin your service history.</div>
           )}
@@ -326,7 +385,7 @@ export default function Lobby({
               <div key={h.id} className={`hist-row ${h.won ? "win" : ""} flex items-center justify-between px-2 py-1.5 bg-white/[0.03] text-xs`}>
                 <span className="uppercase tracking-wider text-white/60">{h.mode}</span>
                 <span className={h.won ? "text-[var(--hazard)] font-bold" : "text-white/70"}>
-                  {h.won ? "VICTORY" : `#${h.placement}`}
+                  {h.won ? "VICTORY" : `#${h.placement} OF ${h.totalTeams}`}
                 </span>
                 <span className="text-white/40">{h.kills} elims</span>
               </div>

@@ -253,3 +253,40 @@ those files. See `COMPLETION_TRACKER.md` §0.2 for verification.
 **Not started (explicitly out of scope):** 2.4 Barracks/leaderboard UI, 2.3 online multiplayer
 client, 2.7 dynamic weather. The v2 quarantine (`src/engine/**`, `Gunsmith.tsx`, `Overlays.tsx`,
 `Barracks.tsx`, `weaponIcon.tsx`, `lib/rooms.ts`) is unchanged — still excluded, still not deleted.
+
+---
+
+## Phase 2B addendum (2026-12-17)
+
+Same baseline note as the Phase 2A addendum: the tables above describe `d4925fe` + Phase 0. This
+section records what Phase 2B (tasks 2.4, 2.3, 2.7) added or changed.
+
+**New modules (6)**
+
+| Path | Lines | Purpose |
+|---|---|---|
+| `batlefield/src/game/weather.ts` | 369 | Pure weather domain: presets, `WeatherSetting`, seeded deterministic timeline, `weatherAt`, `blendWeather`/`weatherParams`, derived rain/emissive levels |
+| `batlefield/src/game/multiplayer.ts` | 448 | HTTP polling client (lobby actions + 8 Hz in-match sync, ping, abortable requests, clean teardown) |
+| `batlefield/src/lib/netcode.ts` | 420 | Pure wire contract + maths: strict room/sync parsers, event cursor/dedupe, peer interpolation, room readiness, bot backfill, local-state sanitising |
+| `batlefield/src/game/peers.ts` | 272 | Three.js peer figures with `[HUMAN]` nameplates, interpolated movement and full disposal |
+| `batlefield/src/components/OnlineLobby.tsx` | 438 | ONLINE tab: room browser, create/quick match, code join, roster, ready/host flow |
+| `batlefield/src/components/CareerPanel.tsx` | 346 | BARRACKS tab: rank, career aggregates, finish tracker, match history, live leaderboard |
+
+`CareerPanel` is deliberately **not** called `Barracks.tsx`: the quarantined v2 `src/components/
+Barracks.tsx` (still excluded from TS/ESLint) had to remain untouched.
+
+**Changed modules**
+
+| Path | Lines | Change |
+|---|---|---|
+| `batlefield/src/game/game.ts` | 2612 | Weather driver + `applyWeather`/`updateWeather`, peer renderer, online session API (`setOnlineSession`/`setNetPing`/`setNetEventSink`/`netState`/`applyPeerEvents`), peer hit registration, `seed`/`humans` match options, human killfeed flags |
+| `batlefield/src/components/{GameApp,Lobby,Hud}.tsx` | 945 / 398 / 490 | Online client lifecycle + deploy, four-tab lobby, ping/humans chip, HUMAN killfeed tag |
+| `batlefield/src/game/{sky,particles,audio}.ts` | 194 / 433 / 443 | Sky applies blended params; rain became a 0..1 level (texture leak fixed); rain/wind loops gained click-free `setLevel` |
+| `batlefield/src/lib/{progression,leaderboard,settings}.ts` | 300 / 103 / 161 | `RANKS`/`rankTitle`/`rankInfo`, leaderboard row formatting + panel states, `dynamic` weather option (legacy `random` kept) |
+| `batlefield/src/game/types.ts` | 410 | `WeatherSetting` on `SettingsData`, `NetState` on `HudState`, `KillEntry.human` |
+| `batlefield/src/app/api/multiplayer/route.ts` | 207 | Payload hardening (finite/range-checked state, event whitelist + caps, normalisation) |
+| `batlefield/scripts/verify-logic.ts` | 1258 | 51 → **64** checks (ranks/leaderboard, weather, netcode) |
+
+**Still not started (Phase 3):** audio asset pipeline, Playwright e2e suite, keybinding remapper,
+SpatialHash/soak/perf work. The v2 quarantine is unchanged — excluded from `tsconfig.json` and
+`eslint.config.mjs`, present in the tree, never imported.

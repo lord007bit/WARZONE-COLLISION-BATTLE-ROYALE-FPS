@@ -2,6 +2,8 @@
 // WARZONE COLLISION — shared types
 // ============================================================
 
+import type { WeatherSetting } from "./weather";
+
 export type GamePhase =
   | "menu"
   | "deploy"      // loading / plane intro
@@ -129,6 +131,8 @@ export interface KillEntry {
   weapon: string;
   headshot: boolean;
   teamKill?: boolean;
+  /** True when either side is a real human operator (online rooms only). */
+  human?: boolean;
   t: number;
 }
 
@@ -196,6 +200,18 @@ export interface HudState {
   adsZoom: number; // 0 none
   suppressed: boolean;
   lookMode: LookMode;
+  /** Live online read-out; `null` in offline play. */
+  net: NetState | null;
+}
+
+/**
+ * Network chip data for the HUD. `humans` counts every human in the room,
+ * including the local player, and never includes the AI backfill.
+ */
+export interface NetState {
+  pingMs: number;
+  humans: number;
+  peers: number;
 }
 
 export interface MatchEndStats {
@@ -283,7 +299,13 @@ export interface SettingsData {
   volumeMusic: number;
   quality: "low" | "medium" | "high";
   invertY: boolean;
-  weather: "random" | "clear" | "rain" | "dusk" | "fog";
+  /**
+   * `dynamic` runs the mid-match weather scheduler; `clear|rain|dusk|fog` lock
+   * that exact preset for the whole match. `random` is the legacy value of the
+   * pre-2B build: still accepted (and treated as `dynamic`) so a saved profile
+   * never loses its setting.
+   */
+  weather: WeatherSetting;
 }
 
 export const DEFAULT_SETTINGS: SettingsData = {
@@ -294,7 +316,7 @@ export const DEFAULT_SETTINGS: SettingsData = {
   volumeMusic: 0.5,
   quality: "high",
   invertY: false,
-  weather: "random",
+  weather: "dynamic",
 };
 
 export interface ProfileData {

@@ -3,6 +3,8 @@
 import { X } from "lucide-react";
 import { SettingsData } from "@/game/types";
 import { audio } from "@/game/audio";
+import { isDynamicWeather } from "@/game/weather";
+import { WEATHER_CHOICES } from "@/lib/settings";
 
 interface Props {
   settings: SettingsData;
@@ -75,12 +77,20 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
             <div>
               <div className="text-xs text-white/60 tracking-wider mb-1.5">WEATHER</div>
               <div className="grid grid-cols-3 gap-1">
-                {(["random", "clear", "rain", "dusk", "fog"] as const).map((w) => (
-                  <button key={w} onClick={() => set("weather", w)}
-                    className={`py-1.5 text-[10px] tracking-wider font-semibold btn-ghost ${settings.weather === w ? "!border-[var(--hazard)] text-[var(--hazard)]" : ""}`}>
-                    {w.toUpperCase()}
-                  </button>
-                ))}
+                {WEATHER_CHOICES.map((w) => {
+                  // A profile saved by an older build holds "random"; show it as
+                  // the DYNAMIC choice it now means instead of a dead button.
+                  const active = w === "dynamic" ? isDynamicWeather(settings.weather) : settings.weather === w;
+                  return (
+                    <button key={w} onClick={() => set("weather", w)}
+                      className={`py-1.5 text-[10px] tracking-wider font-semibold btn-ghost ${active ? "!border-[var(--hazard)] text-[var(--hazard)]" : ""}`}>
+                      {w.toUpperCase()}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="text-[9px] text-white/30 mt-1 leading-snug">
+                DYNAMIC rotates conditions mid-match · a fixed preset locks the whole match
               </div>
             </div>
           </div>
@@ -97,7 +107,7 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
 
           <div className="text-[10px] text-white/30 leading-relaxed border-t border-white/10 pt-3">
             Settings auto-save to your operator profile. Quality changes apply immediately;
-            weather applies on next deployment when set to a specific condition.
+            weather is resolved at deployment — DYNAMIC then keeps shifting it through the match.
           </div>
         </div>
       </div>

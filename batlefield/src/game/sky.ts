@@ -4,57 +4,19 @@
 import * as THREE from "three";
 import { clamp, lerp } from "./utils";
 
-export type WeatherKind = "clear" | "rain" | "dusk" | "fog";
+import {
+  WEATHERS,
+  weatherParams,
+  type WeatherKind,
+  type WeatherParams,
+  type WeatherPreset,
+} from "./weather";
 
-export interface WeatherPreset {
-  kind: WeatherKind;
-  name: string;
-  sunElev: number;      // degrees
-  sunAzim: number;      // degrees
-  sunColor: number;
-  sunIntensity: number;
-  skyTop: number;
-  skyHorizon: number;
-  fogColor: number;
-  fogDensity: number;
-  hemiSky: number;
-  hemiGround: number;
-  hemiIntensity: number;
-  rain: boolean;
-  cloud: number;        // 0..1
-  exposure: number;
-}
-
-export const WEATHERS: Record<WeatherKind, WeatherPreset> = {
-  clear: {
-    kind: "clear", name: "CLEAR SKIES",
-    sunElev: 52, sunAzim: 35, sunColor: 0xfff2d8, sunIntensity: 2.6,
-    skyTop: 0x2e6fb8, skyHorizon: 0xbfd9e8, fogColor: 0xc3d8e2, fogDensity: 0.00085,
-    hemiSky: 0x9fc4e8, hemiGround: 0x54604a, hemiIntensity: 0.85,
-    rain: false, cloud: 0.25, exposure: 1.0,
-  },
-  rain: {
-    kind: "rain", name: "STORM FRONT",
-    sunElev: 38, sunAzim: 60, sunColor: 0xcfd8dd, sunIntensity: 0.9,
-    skyTop: 0x3a4550, skyHorizon: 0x77828a, fogColor: 0x6d7982, fogDensity: 0.0022,
-    hemiSky: 0x7d8894, hemiGround: 0x3c4438, hemiIntensity: 0.65,
-    rain: true, cloud: 1.0, exposure: 0.9,
-  },
-  dusk: {
-    kind: "dusk", name: "GOLDEN HOUR",
-    sunElev: 9, sunAzim: 268, sunColor: 0xff9c4a, sunIntensity: 2.1,
-    skyTop: 0x2c3a6e, skyHorizon: 0xff9e5e, fogColor: 0xc98d6a, fogDensity: 0.0013,
-    hemiSky: 0x6a5f9e, hemiGround: 0x4a3c30, hemiIntensity: 0.55,
-    rain: false, cloud: 0.35, exposure: 1.05,
-  },
-  fog: {
-    kind: "fog", name: "DENSE FOG",
-    sunElev: 30, sunAzim: 120, sunColor: 0xd8ddd8, sunIntensity: 0.8,
-    skyTop: 0x8d969c, skyHorizon: 0xb8bebd, fogColor: 0xaeb6b4, fogDensity: 0.005,
-    hemiSky: 0xa8b0b2, hemiGround: 0x555c50, hemiIntensity: 0.8,
-    rain: false, cloud: 0.9, exposure: 0.95,
-  },
-};
+// Weather presets, kinds and blending live in the pure `weather.ts` domain
+// module (Phase 2B) so the schedule and the interpolation can be verified
+// without a WebGL context. This file only applies them to the scene.
+export { WEATHERS } from "./weather";
+export type { WeatherKind, WeatherParams, WeatherPreset } from "./weather";
 
 const SKY_VERT = `
 varying vec3 vDir;
@@ -117,6 +79,10 @@ export class SkyEnv {
   amb: THREE.AmbientLight;
   mat: THREE.ShaderMaterial;
   preset: WeatherPreset = WEATHERS.clear;
+  /** Flattened, interpolatable form of the current condition (weather.ts). */
+  params: WeatherParams = weatherParams("clear");
+  /** 0..1 rain intensity currently applied (drives lightning + ripples). */
+  rainLevel = 0;
   time = 0;
   dayProgress = 0; // 0..1 over match, sun slowly sets
   lightning = 0;
@@ -166,24 +132,40 @@ export class SkyEnv {
     scene.fog = new THREE.FogExp2(0xc3d8e2, 0.00085);
   }
 
+  /**
+   * Applies a locked preset immediately (match start, locked weather).
+   * Delegates to `setWeatherParams` so there is exactly one write path.
+   */
   setWeather(p: WeatherPreset, renderer: THREE.WebGLRenderer) {
-    this.preset = p;
-    this.mat.uniforms.topColor.value.set(p.skyTop);
-    this.mat.uniforms.horizonColor.value.set(p.skyHorizon);
-    this.mat.uniforms.sunColor.value.set(p.sunColor);
-    this.mat.uniforms.cloud.value = p.cloud;
-    (this.scene.fog as THREE.FogExp2).color.set(p.fogColor);
-    (this.scene.fog as THREE.FogExp2).density = p.fogDensity;
-    this.hemi.color.set(p.hemiSky);
-    this.hemi.groundColor.set(p.hemiGround);
-    this.hemi.intensity = p.hemiIntensity;
-    this.sun.color.set(p.sunColor);
-    renderer.toneMappingExposure = p.exposure;
+    this.setWeatherParams(weatherParams(p.kind), p, renderer);
+  }
+
+  /**
+   * Applies already-blended weather. Called by the dynamic scheduler as a
+   * transition progresses: it writes the same handful of uniforms regardless of
+   * how large the change is, so a transition costs no more than a steady frame.
+   */
+  setWeatherParams(params: WeatherParams, preset: WeatherPreset, renderer: THREE.WebGLRenderer) {
+    this.params = params;
+    this.preset = preset;
+    this.rainLevel = params.rainLevel;
+    this.mat.uniforms.topColor.value.set(params.skyTop);
+    this.mat.uniforms.horizonColor.value.set(params.skyHorizon);
+    this.mat.uniforms.sunColor.value.set(params.sunColor);
+    this.mat.uniforms.cloud.value = params.cloud;
+    const fog = this.scene.fog as THREE.FogExp2;
+    fog.color.set(params.fogColor);
+    fog.density = params.fogDensity;
+    this.hemi.color.set(params.hemiSky);
+    this.hemi.groundColor.set(params.hemiGround);
+    this.hemi.intensity = params.hemiIntensity;
+    this.sun.color.set(params.sunColor);
+    renderer.toneMappingExposure = params.exposure;
     this.updateSun(new THREE.Vector3());
   }
 
   updateSun(focus: THREE.Vector3) {
-    const p = this.preset;
+    const p = this.params;
     const elev = (p.sunElev - this.dayProgress * 14) * (Math.PI / 180);
     const azim = p.sunAzim * (Math.PI / 180);
     const dir = new THREE.Vector3(

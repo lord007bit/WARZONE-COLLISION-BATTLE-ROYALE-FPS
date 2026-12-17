@@ -188,6 +188,10 @@ export class ParticleFX {
   flashes: Flash[] = [];
   rain: THREE.Points | null = null;
   rainPos: Float32Array | null = null;
+  /** Canvas texture owned by the rain material, disposed with it. */
+  rainTex: THREE.CanvasTexture | null = null;
+  /** 0..1 current rain intensity (driven by the dynamic weather scheduler). */
+  rainLevel = 0;
   rainVel = 0;
   flashLight: THREE.PointLight;
   flashLightLife = 0;
@@ -325,7 +329,18 @@ export class ParticleFX {
     });
   }
 
-  setRain(on: boolean, quality: string) {
+  /**
+   * Sets the rain intensity, 0..1.
+   *
+   * Phase 2B turns this from a boolean into a level so a weather transition can
+   * fade rain in and out instead of popping a 1400-point system into the scene.
+   * The system is only created/removed at the edges (0.02 threshold), and while
+   * it exists the level drives opacity directly — no allocation per frame.
+   */
+  setRain(level: number, quality: string) {
+    const target = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+    this.rainLevel = target;
+    const on = target > 0.02;
     if (on && !this.rain) {
       const n = quality === "low" ? 500 : quality === "medium" ? 900 : 1400;
       this.rainPos = new Float32Array(n * 3);
@@ -346,6 +361,7 @@ export class ParticleFX {
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, 8, 32);
       const tex = new THREE.CanvasTexture(cv);
+      this.rainTex = tex;
       const mat = new THREE.PointsMaterial({
         size: 1.4, map: tex, transparent: true, opacity: 0.5,
         depthWrite: false, color: 0xaebfd0,
@@ -357,8 +373,14 @@ export class ParticleFX {
       this.scene.remove(this.rain);
       this.rain.geometry.dispose();
       (this.rain.material as THREE.Material).dispose();
+      this.rainTex?.dispose();
+      this.rainTex = null;
       this.rain = null;
       this.rainPos = null;
+    }
+    if (this.rain) {
+      const mat = this.rain.material as THREE.PointsMaterial;
+      mat.opacity = 0.15 + 0.55 * target;
     }
   }
 
@@ -395,7 +417,7 @@ export class ParticleFX {
     }
     if (this.rain && this.rainPos) {
       const n = this.rainPos.length / 3;
-      const fall = 34 * dt;
+      const fall = (18 + 22 * this.rainLevel) * dt;
       for (let i = 0; i < n; i++) {
         this.rainPos[i * 3 + 1] -= fall;
         this.rainPos[i * 3] += dt * 3;

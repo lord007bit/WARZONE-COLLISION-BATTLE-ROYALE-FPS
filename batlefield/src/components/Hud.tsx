@@ -2,7 +2,8 @@
 
 import { useEffect, useRef } from "react";
 import {
-  Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot, ShieldHalf, LogOut, ChevronLeft, ChevronRight, Backpack,
+  Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot, ShieldHalf, LogOut,
+  ChevronLeft, ChevronRight, Backpack, Wifi,
 } from "lucide-react";
 import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS } from "@/game/types";
 import { Game } from "@/game/game";
@@ -190,6 +191,25 @@ export default function Hud(props: Props) {
           </span>
           <span className="text-white/40 text-[10px] tracking-wider">{hud.teamCount} TEAMS</span>
         </div>
+        {hud.net && (
+          <div className="panel clip-corner mt-2 px-3 py-1.5 flex items-center gap-2 text-[10px] tracking-wider">
+            <Wifi
+              size={11}
+              className={
+                hud.net.pingMs < 90 ? "text-[var(--good)]"
+                  : hud.net.pingMs < 180 ? "text-[var(--hazard)]"
+                    : "text-[var(--danger)]"
+              }
+            />
+            <span className="text-white/75 tabular-nums">{hud.net.pingMs} MS</span>
+            <span className="text-white/25">·</span>
+            <span className="text-white/60">
+              {hud.net.humans} HUMAN{hud.net.humans === 1 ? "" : "S"}
+            </span>
+            <span className="text-white/25">·</span>
+            <span className="text-[var(--info)]">LIVE</span>
+          </div>
+        )}
       </div>
 
       {/* ============ TOP CENTER: compass ============ */}
@@ -239,7 +259,11 @@ export default function Hud(props: Props) {
             <span className={k.killer === callsign ? "text-[var(--hazard)] font-bold" : "text-white/85"}>{k.killer}</span>
             <span className="text-white/35 text-[10px]">[{k.weapon}{k.headshot ? " • HEADSHOT" : ""}]</span>
             <span className="text-red-400">{k.victim}</span>
-            <Bot size={11} className="text-white/30 shrink-0" />
+            {k.human ? (
+              <span className="text-[8px] tracking-widest px-1 bg-[var(--hazard)] text-black font-bold shrink-0">HUMAN</span>
+            ) : (
+              <Bot size={11} className="text-white/30 shrink-0" />
+            )}
           </div>
         ))}
         {contracts.length > 0 && (
