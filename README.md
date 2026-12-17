@@ -65,6 +65,20 @@ The build is fully offline-capable: fonts are self-hosted (see
 [`batlefield/public/fonts/README.md`](batlefield/public/fonts/README.md)) and no asset is
 fetched at build time.
 
+### Previewing through a proxy or tunnel
+
+`next dev` answers cross-origin requests to its dev-only assets and hot-reload socket with
+HTTP 403. If you open the dev server through a proxy (for example an Arena preview URL
+`https://<port>-<sandbox>.e2b.app`), allow that origin:
+
+```bash
+ALLOWED_DEV_ORIGINS="*.e2b.app" npm run dev
+```
+
+`*.e2b.app` is the default, so the Arena preview works without configuration; set
+`ALLOWED_DEV_ORIGINS` to a comma-separated list for any other proxy domain. Development
+only — it has no effect on `next build` / `next start`.
+
 ---
 
 ## Scripts
