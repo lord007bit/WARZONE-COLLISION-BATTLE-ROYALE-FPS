@@ -34,7 +34,7 @@ export default function EndScreen({ stats, profile, onLobby, onAgain }: Props) {
         </div>
 
         <div className="panel clip-corner p-5">
-          <div className="grid grid-cols-4 gap-2 mb-5 text-center">
+          <div className="grid grid-cols-4 gap-2 mb-2 text-center">
             {[
               { label: "ELIMS", value: stats.kills },
               { label: "DAMAGE", value: stats.damage },
@@ -44,6 +44,20 @@ export default function EndScreen({ stats, profile, onLobby, onAgain }: Props) {
               <div key={s.label} className="bg-white/[0.04] py-2.5">
                 <div className="font-display text-xl">{s.value}</div>
                 <div className="text-[9px] tracking-widest text-white/40 mt-0.5">{s.label}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-4 gap-2 mb-5 text-center">
+            {[
+              { label: "HEADSHOTS", value: stats.headshots },
+              { label: "CONTRACTS", value: stats.contracts },
+              { label: "REVIVES", value: stats.revives },
+              { label: "ACCURACY", value: `${stats.accuracy}%` },
+            ].map((s) => (
+              <div key={s.label} className="bg-white/[0.02] py-2">
+                <div className="font-display text-base text-white/85">{s.value}</div>
+                <div className="text-[9px] tracking-widest text-white/35 mt-0.5">{s.label}</div>
               </div>
             ))}
           </div>

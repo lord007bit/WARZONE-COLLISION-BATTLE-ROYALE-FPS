@@ -47,11 +47,17 @@ That is the whole setup for offline play: no `.env`, no database, no API keys.
 cd batlefield
 cp .env.example .env          # then edit DATABASE_URL for your instance
 npm run db:push               # create/update the schema from src/db/schema.ts
+# or, if you prefer versioned migrations:
+npm run db:migrate            # applies drizzle/*.sql in order
 npm run dev
 ```
 
 `DATABASE_URL` is read by both the Next.js API routes (`src/db/index.ts`) and
-drizzle-kit (`drizzle.config.ts`). **No credentials are committed.**
+drizzle-kit (`drizzle.config.ts`). **No credentials are committed.** `db:push` and
+`db:migrate` are both verified against PostgreSQL; the checked-in migration
+`drizzle/0000_tranquil_speed.sql` creates the same schema `db:push` does. Every schema change is
+additive (new columns carry defaults), so applying it to an existing database never rewrites rows.
+`db:generate` works without `DATABASE_URL` because it only reads `src/db/schema.ts`.
 
 ### Production build
 
@@ -93,8 +99,10 @@ Run from `batlefield/`.
 | `typecheck` | `tsc --noEmit` | Strict TypeScript check across the app |
 | `lint` | `eslint .` | ESLint (flat config, Next core-web-vitals) |
 | `db:push` | `drizzle-kit push` | Apply `src/db/schema.ts` to the database |
-| `db:generate` | `drizzle-kit generate` | Write SQL migrations to `drizzle/` |
+| `db:generate` | `drizzle-kit generate` | Write SQL migrations to `drizzle/` (no database needed) |
+| `db:migrate` | `drizzle-kit migrate` | Apply the committed migrations in order |
 | `db:studio` | `drizzle-kit studio` | Browse tables |
+| `verify:logic` | `tsx scripts/verify-logic.ts` | Head-less proof of placement, XP, career rollups, contracts and settings (31 checks) |
 | `smoke` | `node smoke.mjs` | Playwright walkthrough that captures lobby → match screenshots |
 
 ---
@@ -116,7 +124,17 @@ Run from `batlefield/`.
 | `F` | Enter or exit vehicle — revive a downed squadmate |
 | `M` | Tactical map |
 | `C` / `Ctrl` | Crouch |
-| `Esc` | Release pointer lock (pause panel in combat) |
+| `Esc` | Pause / resume — available in **every** phase (infil, drop, combat, spectate) |
+| `Q` / `E` or `←` / `→` | While spectating: cycle through living squadmates |
+| `M` | Tactical map (any phase) |
+
+### If pointer lock is unavailable
+
+Inside a sandboxed iframe (embedded previews) the browser can refuse pointer lock. The game detects
+that three ways — the API is missing, the request is rejected, or no lock arrives within 1.5 s — and
+switches to a **drag-to-look** fallback: hold any mouse button and move to aim, `LMB` still fires,
+`RMB` still aims. A one-line hint on the HUD shows which mode is active, and the simulation never
+stalls. Mouse capture returns to native pointer lock automatically whenever the browser allows it.
 
 ---
 
@@ -134,7 +152,12 @@ instead of failing:
 | `GET /api/health` | `503 { ok: false, configured: false }` |
 
 The client keeps a local profile id, callsign and settings in `localStorage`, so the game is
-fully playable — progression is simply local-only.
+fully playable. A finished match is rolled up locally with exactly the same function the API uses
+(`src/lib/progression.ts`), then queued in `localStorage` under `wc_match_queue` with a stable
+`clientMatchId`. The queue is replayed automatically when the API is reachable again — on load, on
+the browser `online` event, and after each successful match — and `POST /api/matches` deduplicates
+on that id, so a retry can never double-count a match. Payloads the API permanently rejects are
+dropped instead of being retried forever.
 
 ---
 
@@ -162,6 +185,14 @@ batlefield/
 | `loot.ts`, `vehicles.ts`, `zone.ts` | Loot rolls, ground vehicles, collapsing safe zone |
 | `viewmodel.ts`, `particles.ts`, `sky.ts`, `audio.ts` | First-person weapon animation, FX, weather, procedural sound |
 | `weaponsData.ts`, `types.ts`, `utils.ts` | Weapon/attachment data, shared types, math |
+| `placement.ts`, `contracts.ts` | Pure ranking maths and contract definitions/progression (no three.js, unit-testable) |
+| `controls.ts` | Pointer-lock acquisition with the drag-to-look fallback |
+| `capabilities.ts` | WebGL 2 probe and the typed initialisation error |
+
+Shared, framework-free logic used by both the client and the API lives in `src/lib/`:
+`progression.ts` (XP curve + career rollup), `validation.ts` (payload reader), `settings.ts`
+(settings validation), `matchQueue.ts` (offline queue), `matches.ts` / `profile.ts` /
+`leaderboard.ts` (wire types).
 
 Rendering follows the performance conventions established by the original author: merged
 geometries and `InstancedMesh` for world props, distance-culled loot updates, HUD emitted at
@@ -184,8 +215,8 @@ without reconciling its internal API drift (audit sections C-1/C-2).
 |---|---|---|
 | `GET` | `/api/health` | Liveness + database readiness |
 | `GET` | `/api/profile?id=` | Profile + recent match history |
-| `POST` | `/api/profile` | Upsert callsign/settings |
-| `POST` | `/api/matches` | Record a match, roll up XP/level/aggregates |
+| `POST` | `/api/profile` | Upsert callsign/settings (validated: callsign 3–16 chars, settings strictly checked) |
+| `POST` | `/api/matches` | Record a match, roll up XP/level/aggregates. Validated + idempotent on `clientMatchId` |
 | `GET` | `/api/leaderboard` | Top 20 operators by level → XP → wins → kills |
 | `GET` | `/api/multiplayer?action=list\|poll` | Room list / room state + events |
 | `POST` | `/api/multiplayer` | `create`, `join`, `quickmatch`, `leave`, `ready`, `config`, `start`, `sync` |

@@ -4,7 +4,7 @@ Legend: ✅ **Complete** (implemented + reachable; code-traced, runtime unverifi
 
 "Live" = reachable from `src/app/page.tsx`. "Dead" = unreachable code (see audit §3.2).
 Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-royal`.
-**Phase 0 remediation is applied on top of that baseline — see §0.** Statuses below are updated accordingly.
+**Phase 0 and Phase 1 remediation are applied on top of that baseline — see §0 and §0.1.** Statuses below are updated accordingly.
 
 ---
 
@@ -53,6 +53,99 @@ No gameplay logic was changed. No v2 file was deleted.
 
 ---
 
+---
+
+## 0.1 Phase 1 remediation — COMPLETE (2026-12-17)
+
+Scope approved by the owner: **Phase 1 only (tasks 1.1–1.10)**. Phase 2 features (inventory UI,
+Gunsmith/loadouts, Barracks, multiplayer client, dynamic weather) were **not** started.
+The v2 quarantine is unchanged (excluded, not deleted) and `allowedDevOrigins` (from the Phase 0
+preview fix) is intact.
+
+### Verification (exact commands; every one below was executed)
+
+| Command / probe | Environment | Result |
+|---|---|---|
+| `npx tsc --noEmit` | — | **exit 0**, zero output |
+| `npx eslint .` | — | **exit 0**, zero output |
+| `npm run build` | `DATABASE_URL` **unset** | **exit 0** — `✓ Compiled successfully in 7.2s`, `Finished TypeScript in 6.4s`, 5/5 static pages, 7 routes |
+| `npm run verify:logic` | no browser, no DB | **31/31 checks passed** (`scripts/verify-logic.ts`) |
+| `npm run db:push` | **real PostgreSQL 19** on an already-populated schema | `ALTER TABLE … ADD COLUMN died/headshots/contracts/revives/accuracy/total_teams/xp_gained` + unique index → `[✓] Changes applied` (additive, no data loss) |
+| `npm run db:push` | **real PostgreSQL**, empty database | tables + FK created from the schema |
+| `npm run db:generate` | offline | `drizzle/0000_tranquil_speed.sql` + `meta/` written (17 columns per table, 1 FK, 1 unique) |
+| `npm run db:migrate` | **real PostgreSQL**, empty database | `[✓] migrations applied successfully!` — same 34 columns as `db:push` |
+| `GET /api/health` | DB up | **200** `{"ok":true,"configured":true}` |
+| `POST /api/profile` (callsign + partial settings) | DB up | **200** — callsign uppercased (`nightowl` → `NIGHTOWL`), settings merged into a complete object (missing volumes filled with defaults) |
+| `GET /api/profile?id=…` | DB up | **200** — profile + settings round-trip byte-identical |
+| `POST /api/matches` **win** (`won:true, died:false`) | DB up | **200**, `leveledUp:true`; profile → `level 2, xp 700, kills 3, deaths 0, wins 1, topFives 1, matchesPlayed 1, bestPlacement 1, headshots 2, contracts 1, revives 2` — **`deaths` stayed 0** |
+| same `clientMatchId` replayed | DB up | **200** `{"ok":true,"duplicate":true}` — aggregates unchanged, still 2 match rows in SQL |
+| `POST /api/matches` **loss** (`died:true`, placement 5) | DB up | **200** → `deaths 1, wins 1 (unchanged), matchesPlayed 2, topFives 2, bestPlacement 1 (unchanged)` |
+| `GET /api/leaderboard` | DB up | **200**, `offline:false`, 1 entry: `rank 1 · NIGHTOWL · level 2 · xp 1120 · wins 1 · kills 4 · deaths 1 · kd 4` |
+| direct SQL inspection | DB up | `profiles` row and 2 `matches` rows match the API output exactly (unique `client_match_id`, per-match `died/headshots/contracts/revives/accuracy/total_teams/xp_gained`) |
+| 10 malformed match payloads | DB up | **all HTTP 400** with a precise field list (see below) |
+| malformed JSON body | DB up | **400** `{"error":"invalid JSON body"}` |
+| 7 malformed profile payloads (long/short/illegal callsign, `NaN` sensitivity, out-of-range FOV, unknown enum, illegal id) | DB up | **all HTTP 400** with field-level messages |
+| database **stopped** mid-run | `DATABASE_URL` set | health **503** `database unreachable`; profile/matches/leaderboard **200** with `offline:true`; page **200**; responses in **9 ms** (no hang, no crash, no stack dump) |
+| database **restarted** | `DATABASE_URL` set | health **200** again and the profile read succeeds **without restarting Next** (pool self-heals) |
+| dev server + preview proxy headers (`Origin: https://<port>.e2b.app`) | DB up | `/` **200**, 21 `/_next/static/*` assets, no cross-origin block warnings |
+
+Field-level rejections actually observed:
+
+```
+kills: null                400  kills: must be a finite number
+kills: 999999              400  kills: must be between 0 and 100
+kills: 2.5                 400  kills: must be an integer
+damage: -500               400  damage: must be between 0 and 100000
+xpGained: 1e12             400  xpGained: must be between 0 and 50000
+xpGained: 1e999            400  xpGained: must be a finite number
+durationSec: 99999         400  durationSec: must be between 0 and 7200
+accuracy: 200              400  accuracy: must be between 0 and 100
+contracts: 999             400  contracts: must be between 0 and 20
+headshots > kills          400  headshots: must not exceed kills
+won + placement 5          400  placement: a won match must be placement 1
+mode: "trios"              400  mode: must be one of solo, duo, squad
+```
+
+### Tasks delivered
+
+| Task | Change | Files |
+|---|---|---|
+| 1.1 | Placement maths extracted to a pure module: `enemyTeamsAlive + 1`, floored at #2 for a defeat, clamped to the lobby size. `Game` counts enemy teams (excluding team 0) and `totalTeams` now comes from `teamCountForMode`. `checkMatchEnd` no longer declares a mutual wipe a victory. | `src/game/placement.ts` (new), `src/game/game.ts` |
+| 1.2 | Additive columns (`died`, `headshots`, `contracts`, `revives`, `accuracy`, `total_teams`, `xp_gained` on `matches`; `headshots`, `contracts`, `revives` on `profiles`) plus unique `matches.client_match_id` for idempotency. The engine tracks `died/headshots/revives/shotsFired/shotsHit`, computes accuracy per projectile and reports it through `MatchEndStats`. `deaths` advances **only** when `died === true`. | `src/db/schema.ts`, `drizzle/*`, `src/app/api/matches/route.ts`, `src/game/{types,game}.ts`, `src/components/{GameApp,EndScreen}.tsx` |
+| 1.3 | Deterministic settings precedence: no local cache → server wins; local cache older than the server's `updatedAt` → server wins; local newer → local wins and is pushed back. Every edit writes `localStorage` + posts the full patch; `SettingsModal` stays driven by the same state. The sync timestamp only advances when the server acknowledges. | `src/components/GameApp.tsx`, `src/lib/settings.ts` (new) |
+| 1.4 | `prevIsProfile()` deleted. The shared `rollUpCareer` applies XP/level/aggregates on `offline: true` **and** in the network-failure `catch`. Unsynced matches are queued in `localStorage` with their `clientMatchId` and replayed on load, on `online`, and after each successful match; the queue is bounded, validated on read, and drops payloads the API permanently rejects. | `src/components/GameApp.tsx`, `src/lib/matchQueue.ts` (new), `src/lib/progression.ts` (new) |
+| 1.5 | Pause/abandon available in `infil`, `drop`, `combat` and `spectate` via `Escape` and the pause panel; pause state is emitted by the engine (`{type:"pause"}`) instead of being guessed from `document.pointerLockElement`. Spectate cycling (`Q`/`E`, arrow keys, HUD buttons) plus `LEAVE` → result screen. Spectating skips player movement but keeps bots/zone running so the squad can still win. | `src/game/game.ts`, `src/components/{GameApp,Hud}.tsx` |
+| 1.6 | `PointerControl`: native pointer lock untouched; denial detected three ways (feature probe, promise rejection / `pointerlockerror`, 1.5 s watchdog) and answered with drag-to-look via `setPointerCapture`. Look deltas for both modes now come from one place; the HUD shows a non-intrusive "FALLBACK LOOK — DRAG TO AIM · LMB FIRE · RMB AIM" hint and the engine announces why. | `src/game/controls.ts` (new), `src/game/game.ts`, `src/components/Hud.tsx` |
+| 1.7 | `probeWebGL2()` runs before construction (derived on the client, no cascading effect state); `Game.createRenderer` throws a typed `GameInitError`; a React `ErrorBoundary` + `FatalScreen` render a military-styled explanation instead of a black canvas. | `src/game/capabilities.ts` (new), `src/components/{ErrorBoundary,FatalScreen}.tsx` (new), `src/components/GameApp.tsx` |
+| 1.8 | One XP curve for client, API and engine: `xpForLevel`, bounded `applyXp`, placement bands, `rollUpCareer`, `accuracyPercent`. Every previous duplicate removed (`GameApp`, `api/matches`, `finishMatch`). | `src/lib/progression.ts` (new) + consumers |
+| 1.9 | `updateContractsPassive()` is a real timed-contract tick (SURVIVOR, 3:00) and the recon contract binds to a POI chosen at match start with a 25 m radius — the hard-coded `(300,-350)` + `y > 40` check is gone. Contract definitions/maths live in a pure module; rewards stay in `Game`. | `src/game/contracts.ts` (new), `src/game/game.ts`, `src/components/Hud.tsx` |
+| 1.10 | `PayloadReader` validates every inbound field (type, finiteness, integer-ness, range) and collects all issues; caps are enforced as ranges; cross-field rules (`placement ≤ totalTeams`, `headshots ≤ kills`, win ⇒ placement 1) return 400 with a field list. The level-up loop is bounded and `MAX_XP_GAIN` is a hard ceiling. | `src/lib/validation.ts` (new), `src/app/api/{matches,profile}/route.ts` |
+| — | Logic harness, needed to *prove* 1.1/1.8/1.9 without a browser: 31 assertions over the shipping modules. | `scripts/verify-logic.ts` (new), `tsx` devDependency, `verify:logic` script |
+
+### Notes, limits and deliberate choices
+
+- **Verified without a browser.** Everything above is HTTP/SQL/unit level. The pointer-lock
+  fallback, the WebGL failure screens and the offline queue's browser behaviour are code-traced but
+  **not** exercised in a real browser in this sandbox (no WebGL, no Chromium) — marked ⚠️ above
+  rather than ✅.
+- **The "real PostgreSQL" used for verification** was `PGlite` (Postgres 19 compiled to WASM)
+  exposed over the actual Postgres wire protocol on `127.0.0.1:55432`, installed **outside the
+  repository**. `pg`, `drizzle-kit push` and `drizzle-kit migrate` talked to it unmodified; it is
+  not a repo dependency and nothing about it is committed. `db:push` was additionally exercised
+  against the *previous* schema, which is what proves the migration is additive.
+- **`clientMatchId` is now required** by `POST /api/matches`. A client that omits it gets a 400;
+  the shipped client always sends one.
+- **A squad win while dead is legitimate**: `won` and `died` may both be true (the team won, the
+  player did not). Only `won` + `placement !== 1` is rejected.
+- **`db:generate` no longer needs `DATABASE_URL`** (it is a local schema→SQL operation); every
+  command that connects still refuses to run without it, with an actionable message.
+- **Pool error handler** added in `src/db/index.ts`: an idle client losing its connection now logs
+  one line instead of an unhandled `error` event stack dump, and the pool reconnects by itself.
+- **Still open after Phase 1** (unchanged, by scope): inventory UI, loadouts/Gunsmith, Barracks
+  career screen, multiplayer client, dynamic weather, keybinding remap, audio pass, browser e2e.
+
+---
+
 ## 1. Build, tooling, repository
 
 | ID | Item | Status | Evidence | Notes |
@@ -62,11 +155,11 @@ No gameplay logic was changed. No v2 file was deleted.
 | BUILD-3 | Lint | ✅ | `eslint .` → exit 0, 0 errors | **Phase 0:** v2 ignored, GameApp ref fixed (U-6/U-7) |
 | BUILD-4 | Dev server boot / page render | ✅ | 200, 11,093 B HTML, 61,999 B CSS compiled | verified with patched config in isolated copy |
 | BUILD-5 | Reproducible install | ✅ | `package-lock.json` committed, root `.gitignore` added | **Phase 0** (B-6) |
-| BUILD-6 | DB schema sync | 🟡 | `drizzle.config.ts` reads `DATABASE_URL`; script `db:push` exists | **Phase 0** fixed config, not yet run against a live DB (B-6) |
+| BUILD-6 | DB schema sync | ✅ | `db:push` **and** `db:migrate` executed against real PostgreSQL; 34 columns verified by SQL; `drizzle/0000` committed | **Phase 1**: additive columns + unique `client_match_id` (B-6, B-11) |
 | BUILD-7 | Env configuration | ✅ | lazy `getDb()` + `isDatabaseConfigured()`; offline responses verified; `.env.example` added | **Phase 0** (B-6) |
 | BUILD-8 | Offline/air-gapped build | ✅ | build succeeds with no network: fonts vendored in `public/fonts` | **Phase 0** (B-5) |
 | BUILD-9 | Docs | ✅ | `README.md` rewritten: setup, offline mode, scripts, controls, architecture, API, limitations | **Phase 0** |
-| BUILD-10 | Tests / CI | ⛔ | no test runner, no `test` script, no workflow; only `smoke.mjs` | `smoke.mjs` is a screenshot walkthrough (Q) |
+| BUILD-10 | Tests / CI | 🟡 | `npm run verify:logic` → 31/31 assertions over placement, XP, rollups, contracts, settings | still no browser e2e, no CI workflow (Phase 3.2) |
 | BUILD-11 | Git history / traceability | ❌ | history still thin (audit + Phase 0 commits only) | chronology of v1/v2 remains unrecoverable (§3.3) |
 
 ---
@@ -119,7 +212,7 @@ No gameplay logic was changed. No v2 file was deleted.
 | GP-22 | Compass + bearing strip | ✅ | `Hud.tsx:98-102` |
 | GP-23 | Ground vehicles | 🟡 | 2 kinds only (truck, buggy) `world.ts:937-944`; drive, exit, run-over, engine loop | handling ⚠️ |
 | GP-24 | Vehicles: variety (rover/heli/boat) | ⛔ | v2 `VEHICLE_SPECS` foresaw more (`entities.ts:193 "rover"`) |
-| GP-25 | Contracts (bounty/scavenger/recon/supply) | 🟡 | rolled `game.ts:288`, progressed; `updateContractsPassive` is a **noop** (G-5); recon hardcoded to one coordinate |
+| GP-25 | Contracts (bounty/scavenger/recon/supply/survivor) | ✅ | **Phase 1**: `game/contracts.ts` — timed SURVIVOR contract, recon bound to a rolled POI (25 m), no noop left (G-5) |
 | GP-26 | Supply drops | ✅ | 75 % chance per zone close `game.ts:1330-1340`; crate gives legendary `loot.ts:264-276` |
 | GP-27 | Squad down/revive | ✅ | down at `game.ts:801-806`, player revive channel 3.5 s `1164-1185`, bot revive `988-996` |
 | GP-28 | Bleedout timer | ✅ | 30 s `game.ts:803`, HUD `bleedout` |
@@ -129,9 +222,9 @@ No gameplay logic was changed. No v2 file was deleted.
 | GP-32 | Off-screen combat simulation | 🟡 | `updateSkirmish()` fabricates distant damage `game.ts:1349-1366` (G-10) |
 | GP-33 | **Networked multiplayer (playable)** | 🟠 | backend ✅ verified (`create/join/sync/poll`), **no client**: 0 calls from live app (G-7) |
 | GP-34 | Matchmaking (quick match) | 🟠 | `mpServer.quickMatch` + `action:"quickmatch"` ✅; unreachable from UI |
-| GP-35 | Spectator mode | 🟡 | squad-only fly-cam `game.ts:1406-1420`; no target cycling, no exit control (G-2) |
+| GP-35 | Spectator mode | ✅ | **Phase 1**: `cycleSpectate()` (Q/E, arrows, HUD buttons), `exitSpectate()`, squad can still win (G-2) |
 | GP-36 | Final match resolution / victory | ✅ | `checkMatchEnd` `game.ts:828-838`, `finishMatch` |
-| GP-37 | **Correct placement value** | ❌ | off-by-one and `#1` on defeat `game.ts:841-845` (G-1) |
+| GP-37 | **Correct placement value** | ✅ | **Phase 1**: `game/placement.ts` — `enemiesAlive + 1`, defeat floored at #2; proven by `verify:logic` (4 teams → #5, final 2 → #2, win → #1) (G-1) |
 | GP-38 | XP breakdown (placement/kills/damage/contracts/survival) | ✅ | `finishMatch` `game.ts:854-861` |
 | GP-39 | Killstreaks / UAV / airstrike | ⛔ | v2 only (`engine/weapons.ts` BUY_CATALOG, `game.ts` killstreak refs) |
 | GP-40 | Buy stations / cash economy | ⛔ | v2 only (`engine/world.ts BuyStationSpawn`, `BuyStationEntity`) |
@@ -170,17 +263,17 @@ No gameplay logic was changed. No v2 file was deleted.
 | UI-3 | Lobby → Career / leaderboard | ⛔ | v2 `Barracks.tsx` orphaned; `engine/types` lacks even `LeaderboardEntry` |
 | UI-4 | Matchmaking UI (browse/join/create rooms) | ⛔ | backend only (GP-34) |
 | UI-5 | In-match HUD | ✅ | `Hud.tsx` |
-| UI-6 | Pause / resume / abandon | 🟡 | works in `combat`/`drop` only (`GameApp.tsx:298`); absent in `infil`/`spectate` (G-2) |
+| UI-6 | Pause / resume / abandon | ✅ | **Phase 1**: engine-emitted pause state; `Escape` works in `infil`/`drop`/`combat`/`spectate` (G-2) |
 | UI-7 | Tactical map overlay | ✅ | `MapOverlay.tsx`, M toggles |
-| UI-8 | Settings (sensitivity/FOV/volumes/quality/weather/invert) | 🟡 | functional; no keybinds, no audio test; DB round-trip broken (A-7, U-5) |
+| UI-8 | Settings (sensitivity/FOV/volumes/quality/weather/invert) | 🟡 | **Phase 1** fixed the round-trip (server hydration + push, verified through the API); keybind remap and an audio test remain (Phase 3.5) (A-7, U-5) |
 | UI-9 | Death screen | 🟡 | defeat `EndScreen` only; no killer card/damage recap (U-8) |
-| UI-10 | Spectator UI | 🟡 | static "SPECTATING <name>" label only (G-2, GP-35) |
+| UI-10 | Spectator UI | ✅ | **Phase 1**: live target name + PREV / NEXT / LEAVE controls and a key hint (G-2, GP-35) |
 | UI-11 | Victory screen | ✅ | `EndScreen.tsx` trophy + "LAST SQUAD STANDING" |
-| UI-12 | End-of-match stats | 🟡 | shows elims/damage/time/place/XP; no headshots/contracts/revives (A-5) |
+| UI-12 | End-of-match stats | ✅ | **Phase 1**: second stat row — headshots / contracts / revives / accuracy (A-5) |
 | UI-13 | Progression display (level ring, XP bar, stats grid) | ✅ | `Lobby.tsx` level panel + stat grid |
 | UI-14 | Match history | ✅ | last 8 from `/api/profile` + optimistic insert |
 | UI-15 | Inventory screen | ⛔ | GP-17 |
-| UI-16 | Error/boot screens (WebGL failure, API down) | ⛔ | black screen on WebGL failure (G-11) |
+| UI-16 | Error/boot screens (WebGL failure, API down) | ✅ ⚠️ | **Phase 1**: WebGL 2 probe + `GameInitError` + `ErrorBoundary` + `FatalScreen`; verified by type/lint/build only (no GPU in sandbox) (G-11) |
 | UI-17 | 404 / favicon / metadata polish | 🟡 | metadata ✅; no `public/`, no not-found page (U-10) |
 
 ---
@@ -191,19 +284,19 @@ No gameplay logic was changed. No v2 file was deleted.
 |---|---|---|---|
 | B-1 | `GET /api/health` | ✅ | returns `{ok}`; 500 when DB absent (correct) |
 | B-2 | `GET/POST /api/profile` | ✅ | create/update/read + history; offline catch → 200 |
-| B-3 | `POST /api/matches` | 🟠 | persists + rollup, but `deaths+1` always (A-4), drops headshots/contracts/revives (A-5) |
+| B-3 | `POST /api/matches` | ✅ | **Phase 1**: validates, dedupes on `clientMatchId`, stores all per-match stats, `deaths` only on `died`; verified against real PostgreSQL (A-4, A-5) |
 | B-4 | `GET /api/leaderboard` | ✅ | top 20 by level → XP → wins → kills → id; `offline: true` with no DB; verified 200 (A-1) |
 | B-5 | `POST /api/multiplayer` (create/join/sync/leave/ready/config/start/quickmatch) | ✅ | verified end-to-end via curl |
 | B-6 | `GET /api/multiplayer?action=poll` | ✅ | verified: peer positions + event seq |
 | B-7 | `GET /api/multiplayer?action=list` | ✅ | route supports it (unused by UI) |
 | B-8 | `/api/rooms/[code]/sync` | ✅ | dead empty route deleted (A-2) |
 | B-9 | PostgreSQL schema (profiles, matches) | ✅ | `db/schema.ts`; lazy singleton pool behind `getDb()` |
-| B-10 | Schema completeness (headshots/contracts/revives/accuracy) | ❌ | missing columns (A-5) |
-| B-11 | Migrations | 🟡 | `db:push` / `db:generate` / `db:studio` scripts with a valid config; no migration files yet |
-| B-12 | Settings persistence round-trip | ❌ | write-only column (A-7) |
-| B-13 | Offline progression | ❌ | lost on network failure; `prevIsProfile()` always true (A-8) |
+| B-10 | Schema completeness (headshots/contracts/revives/accuracy) | ✅ | **Phase 1**: additive columns on both tables + migration (A-5) |
+| B-11 | Migrations | ✅ | **Phase 1**: `drizzle/0000_tranquil_speed.sql` + `meta/` committed; `db:migrate` verified on an empty database, `db:push` on an existing one |
+| B-12 | Settings persistence round-trip | ✅ ⚠️ | **Phase 1**: deterministic precedence + API round-trip proven by curl; the browser-side hydration path is code-traced only (A-7) |
+| B-13 | Offline progression | ✅ ⚠️ | **Phase 1**: shared `rollUpCareer` on both offline paths + idempotent `localStorage` queue with automatic replay; unit-verified, replay not exercised in a browser (A-8) |
 | B-14 | Authentication / session | ⛔ | none; client UUID identity (S-1) |
-| B-15 | Server-side stat validation | ⛔ | client-authoritative XP (S-2) |
+| B-15 | Server-side stat validation | ✅ | **Phase 1**: `PayloadReader` — type/finite/integer/range checks, cross-field rules, `MAX_XP_GAIN` ceiling, bounded level loop; 10 malformed payloads → 400 (S-2, S-6) |
 | B-16 | Rate limiting | ⛔ | none (S-7) |
 | B-17 | Duplicate room stores | 🟠 | `lib/rooms.ts` (330) quarantined from TS/ESLint, still superseded by `lib/mpServer.ts` (A-3) |
 | B-18 | Room persistence across restarts | ⛔ | in-memory `globalThis` map (A-10) |
@@ -261,13 +354,13 @@ No gameplay logic was changed. No v2 file was deleted.
 | Matchmaking where available | 🟠 backend only |
 | Match HUD | ✅ |
 | Death screen | 🟡 |
-| Spectator mode | 🟡 |
+| Spectator mode | ✅ |
 | Victory screen | ✅ |
-| Progression | 🟡 levels/XP ✅, unlocks/leaderboard ⛔ |
+| Progression | 🟡 levels/XP ✅ (unified curve), unlocks/leaderboard UI ⛔ |
 | Settings | 🟡 |
-| Save functionality | 🟡 DB ✅, settings round-trip ❌, offline lossy ❌ |
+| Save functionality | ✅ DB ✅, settings round-trip ✅, offline queue ✅ |
 
-**Tally (38 brief items):** ✅ 18 · 🟡 12 · 🟠 3 · ⛔ 5.
+**Tally (38 brief items):** ✅ 20 · 🟡 10 · 🟠 3 · ⛔ 5. *(Phase 0 + Phase 1 applied.)*
 Weighted by player-visible value, **≈60 % of the brief is playable today**, once the build is fixed.
 
 ---

@@ -13,11 +13,23 @@ import { Player, InputState, PlayerHooks } from "./player";
 import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
-  SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent,
+  SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
 } from "./types";
 import { WEAPONS, magSizeWith, rarityDmgMult } from "./weaponsData";
-import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, dist2d, pick, fmtTime } from "./utils";
+import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, pick, fmtTime } from "./utils";
 import { audio } from "./audio";
+import { PointerControl, type FallbackReason } from "./controls";
+import { GameInitError } from "./capabilities";
+import {
+  advanceContract,
+  atReconTarget,
+  rollContracts,
+  tickContracts,
+  type ContractId,
+  type ContractPoi,
+} from "./contracts";
+import { finalPlacement, squadSizeForMode, teamCountForMode } from "./placement";
+import { accuracyPercent, placementXp } from "@/lib/progression";
 
 type Emit = (ev: UIEvent) => void;
 
@@ -50,8 +62,22 @@ export class Game {
   phase: GamePhase = "menu";
   mode: SquadMode = "solo";
   input: InputState = { keys: new Set(), lmb: false, rmb: false, lookDX: 0, lookDY: 0, wheel: 0, justPressed: new Set() };
-  pointerLocked = false;
-  paused = false;
+  /** Pointer lock with an automatic drag-to-look fallback (see controls.ts). */
+  controls: PointerControl;
+  /** Teams that started this match, for `#N of M` and the placement clamp. */
+  totalTeams = 60;
+  /** True when the player paused deliberately (Escape or the pause menu). */
+  private pausedByUser = false;
+  /** Mirrors the last emitted pause state so the UI only hears about edges. */
+  private lastPaused = false;
+  /** True while a modal overlay owns the keyboard and mouse. */
+  private uiBlocking = false;
+  /** Per-match stats the API needs; reset in `startMatch`. */
+  private stats = { died: false, headshots: 0, revives: 0, shotsFired: 0, shotsHit: 0 };
+  /** POI the recon contract is bound to for the current match. */
+  private reconPoi: ContractPoi = { name: "DOWNTOWN", x: -250, z: -150 };
+  /** Throttles contract HUD events to ~1 Hz. */
+  private contractTickAcc = 0;
 
   time = 0;
   matchTime = 0;
@@ -95,7 +121,12 @@ export class Game {
     this.canvas = canvas;
     this.emit = emit;
     this.settings = settings;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: settings.quality !== "low", powerPreference: "high-performance" });
+    this.renderer = Game.createRenderer(canvas, settings);
+    this.controls = new PointerControl(canvas, {
+      onLook: (dx, dy) => this.applyLook(dx, dy),
+      onModeChange: (mode) => this.onLookModeChange(mode),
+      onFallback: (reason) => this.onLookFallback(reason),
+    });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.shadowMap.enabled = settings.quality !== "low";
@@ -113,6 +144,26 @@ export class Game {
     this.vm = new ViewModel(this.camera);
     this.zone.wall.visible = false;
     this.buildPlane();
+  }
+
+  /**
+   * Builds the renderer with a typed error instead of letting a three.js
+   * exception bubble up as an unexplained black screen.
+   */
+  private static createRenderer(
+    canvas: HTMLCanvasElement,
+    settings: SettingsData,
+  ): THREE.WebGLRenderer {
+    try {
+      return new THREE.WebGLRenderer({
+        canvas,
+        antialias: settings.quality !== "low",
+        powerPreference: "high-performance",
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "unknown renderer failure";
+      throw new GameInitError("renderer-failed", message);
+    }
   }
 
   init() {
@@ -140,6 +191,7 @@ export class Game {
     cancelAnimationFrame(this.raf);
     window.removeEventListener("resize", this.resize);
     this.detachInput();
+    this.controls.dispose();
     audio.stopAllLoops();
     this.renderer.dispose();
   }
@@ -178,42 +230,44 @@ export class Game {
     this.input.keys.add(e.code);
     this.input.justPressed.add(e.code);
     if (["Space", "Tab", "KeyM"].includes(e.code)) e.preventDefault();
+    if (this.uiBlocking) return;
+
+    // Escape pauses from every playable phase (infil, drop, combat, spectate),
+    // in both the native and the fallback control mode.
+    if (e.code === "Escape" && this.isInMatch()) {
+      e.preventDefault();
+      this.setPaused(!this.pausedByUser);
+      return;
+    }
+    if (this.phase === "spectate") {
+      if (e.code === "KeyQ" || e.code === "ArrowLeft") this.cycleSpectate(-1);
+      if (e.code === "KeyE" || e.code === "ArrowRight") this.cycleSpectate(1);
+    }
   };
   private onKeyUp = (e: KeyboardEvent) => {
     this.input.keys.delete(e.code);
   };
   private onMouseDown = (e: MouseEvent) => {
     audio.ensure();
+    if (this.uiBlocking) return;
+    // Clicks on HUD buttons must not fire the weapon; while locked the pointer
+    // has no target, so every click belongs to the game.
+    if (e.target !== this.canvas && !this.controls.isLocked) return;
+
     if (e.button === 0) {
       this.input.lmb = true;
       this.input.justPressed.add("__lmb");
+      // Re-request on click: browsers only grant pointer lock from a gesture.
+      if (!this.controls.isLocked && this.isInMatch()) this.controls.request();
     }
     if (e.button === 2) this.input.rmb = true;
-    if (
-      !this.pointerLocked &&
-      (this.phase === "combat" || this.phase === "drop" || this.phase === "infil" || this.phase === "spectate")
-    ) {
-      this.canvas.requestPointerLock();
-    }
   };
   private onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) this.input.lmb = false;
     if (e.button === 2) this.input.rmb = false;
   };
-  private onMouseMove = (e: MouseEvent) => {
-    if (!this.pointerLocked) return;
-    const adsScale = this.player.adsAmt > 0.5 ? 0.65 : 1;
-    this.input.lookDX += e.movementX * this.settings.sensitivity * adsScale;
-    this.input.lookDY += e.movementY * this.settings.sensitivity * adsScale * (this.settings.invertY ? -1 : 1);
-  };
   private onWheel = (e: WheelEvent) => {
     this.input.wheel = e.deltaY;
-  };
-  private onPointerLock = () => {
-    this.pointerLocked = document.pointerLockElement === this.canvas;
-    if (!this.pointerLocked && (this.phase === "combat" || this.phase === "drop")) {
-      this.emit({ type: "announce", title: "PAUSED", sub: "Click to resume", tone: "info" });
-    }
   };
   private onCtx = (e: Event) => e.preventDefault();
 
@@ -222,9 +276,7 @@ export class Game {
     window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("mousedown", this.onMouseDown);
     window.addEventListener("mouseup", this.onMouseUp);
-    window.addEventListener("mousemove", this.onMouseMove);
     window.addEventListener("wheel", this.onWheel);
-    document.addEventListener("pointerlockchange", this.onPointerLock);
     this.canvas.addEventListener("contextmenu", this.onCtx);
   }
   private detachInput() {
@@ -232,15 +284,106 @@ export class Game {
     window.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("mousedown", this.onMouseDown);
     window.removeEventListener("mouseup", this.onMouseUp);
-    window.removeEventListener("mousemove", this.onMouseMove);
     window.removeEventListener("wheel", this.onWheel);
-    document.removeEventListener("pointerlockchange", this.onPointerLock);
     this.canvas.removeEventListener("contextmenu", this.onCtx);
   }
 
   setPhase(p: GamePhase) {
     this.phase = p;
+    if (!this.isInMatch()) {
+      this.pausedByUser = false;
+      this.lastPaused = false;
+    }
     this.emit({ type: "phase", phase: p });
+  }
+
+  /** True for every phase in which the simulation is running a match. */
+  private isInMatch(): boolean {
+    return (
+      this.phase === "combat" ||
+      this.phase === "drop" ||
+      this.phase === "infil" ||
+      this.phase === "spectate"
+    );
+  }
+
+  /**
+   * Whether match time is frozen.
+   *
+   * Two independent causes: the player paused on purpose, or native pointer
+   * lock was lost (alt-tab, browser Escape) while the game normally expects it.
+   * The drag fallback never holds a lock, so it only pauses explicitly.
+   */
+  get paused(): boolean {
+    if (this.pausedByUser) return true;
+    if (!this.isInMatch()) return false;
+    return this.controls.mode === "pointer" && !this.controls.isLocked && document.hasFocus();
+  }
+
+  /** Called by the UI: resume combat from the pause menu. */
+  resume(): void {
+    this.setPaused(false);
+  }
+
+  /** Pauses or resumes explicitly (Escape, pause menu). */
+  setPaused(paused: boolean): void {
+    if (this.pausedByUser === paused) {
+      if (!paused) this.controls.request();
+      return;
+    }
+    this.pausedByUser = paused;
+    if (paused) {
+      this.controls.release();
+      audio.uiClick();
+    } else {
+      this.controls.request();
+      audio.uiClick();
+    }
+    this.syncPauseState();
+  }
+
+  /**
+   * Tells the engine that a modal overlay owns input, so Escape does not toggle
+   * pause behind the settings screen and clicks do not fire the weapon.
+   */
+  setUiBlocking(blocked: boolean): void {
+    this.uiBlocking = blocked;
+    if (blocked) {
+      this.input.lmb = false;
+      this.input.rmb = false;
+    }
+  }
+
+  /** Emits a pause event when the derived pause state changed. */
+  private syncPauseState(): void {
+    const paused = this.paused;
+    if (paused === this.lastPaused) return;
+    this.lastPaused = paused;
+    this.emit({ type: "pause", paused });
+    if (paused && this.controls.mode === "pointer" && this.phase === "combat") {
+      this.emit({ type: "announce", title: "PAUSED", sub: "Click to resume", tone: "info" });
+    }
+  }
+
+  /** Applies a look delta (already in CSS pixels) to the input accumulator. */
+  private applyLook(dx: number, dy: number): void {
+    if (this.uiBlocking) return;
+    const adsScale = this.player.adsAmt > 0.5 ? 0.65 : 1;
+    this.input.lookDX += dx * this.settings.sensitivity * adsScale;
+    this.input.lookDY += dy * this.settings.sensitivity * adsScale * (this.settings.invertY ? -1 : 1);
+  }
+
+  private onLookModeChange(mode: LookMode): void {
+    if (mode === "drag" && this.isInMatch()) this.emitHud();
+  }
+
+  private onLookFallback(reason: FallbackReason): void {
+    if (!this.isInMatch()) return;
+    if (reason === "unsupported") {
+      this.announce("FALLBACK CONTROLS", "Pointer lock unavailable — drag to look", "warn");
+    } else {
+      this.announce("POINTER LOCK BLOCKED", "Drag to look · LMB fire · RMB aim", "warn");
+    }
   }
 
   // ============================================================
@@ -285,7 +428,12 @@ export class Game {
     this.bots.clear();
     this.player.reset();
     this.grenades = [];
-    this.contracts = this.rollContracts();
+    this.totalTeams = teamCountForMode(mode);
+    // The recon contract binds to a real POI instead of a hard-coded coordinate.
+    const reconPoi = pick(this.rng, POIS);
+    this.reconPoi = { name: reconPoi.name, x: reconPoi.x, z: reconPoi.z };
+    this.contracts = rollContracts(this.rng, this.reconPoi);
+    this.contractTickAcc = 0;
     this.matchTime = 0;
     this.deathInfo = null;
     this.drivenVehicle = null;
@@ -294,6 +442,8 @@ export class Game {
     this.killId = 1;
     this.skirmishT = 10;
     this.camShake = 0;
+    this.stats = { died: false, headshots: 0, revives: 0, shotsFired: 0, shotsHit: 0 };
+    this.pausedByUser = false;
 
     // weather
     const wk: WeatherKind =
@@ -310,9 +460,8 @@ export class Game {
     if (preset.rain) this.rainLoop = audio.startRain();
 
     // ---- spawn bots ----
-    const squadSize = mode === "solo" ? 1 : mode === "duo" ? 2 : 4;
-    const totalCombatants = 60;
-    const teamCount = Math.floor(totalCombatants / squadSize);
+    const squadSize = squadSizeForMode(mode);
+    const teamCount = this.totalTeams;
     // player team = 0
     const names = [...BOT_NAMES].sort(() => this.rng() - 0.5);
     let ni = 0;
@@ -350,6 +499,9 @@ export class Game {
     this.vm.setWeapon(this.player.weapon);
     this.setPhase("infil");
     this.planeLoop = audio.startPlaneLoop();
+    // Ask for pointer lock inside the deploy click gesture; if the browser
+    // refuses, PointerControl drops to the drag fallback on its own.
+    this.controls.request();
     this.emit({ type: "contract", contracts: this.contracts });
     this.announce("INSERTION", `${preset.name} — ${mode.toUpperCase()} — ALL HOSTILES ARE AI COMBATANTS`, "info");
   }
@@ -372,31 +524,28 @@ export class Game {
     this.fx.setRain(false, this.settings.quality);
     this.zone.wall.visible = false;
     this.drivenVehicle = null;
-    document.exitPointerLock?.();
+    this.pausedByUser = false;
+    this.controls.release();
   }
 
-  private rollContracts(): ContractState[] {
-    const templates: ContractState[] = [
-      { id: "bounty", name: "BOUNTY", desc: "Eliminate 3 hostiles", progress: 0, target: 3, done: false, rewardClaimed: false },
-      { id: "scavenger", name: "SCAVENGER", desc: "Collect 6 supply items", progress: 0, target: 6, done: false, rewardClaimed: false },
-      { id: "recon", name: "RECON", desc: "Reach the comm tower on Verdansk Heights", progress: 0, target: 1, done: false, rewardClaimed: false },
-      { id: "supply", name: "HIGH VALUE", desc: "Secure a supply drop", progress: 0, target: 1, done: false, rewardClaimed: false },
-    ];
-    const picks = templates.sort(() => this.rng() - 0.5).slice(0, 2);
-    return picks;
+  /**
+   * Advances a count-based contract and pays out on completion.
+   *
+   * Rewards live here (not in `contracts.ts`) because they touch the player and
+   * the audio system; the definitions and the maths stay pure.
+   */
+  private contractProgress(id: ContractId, amount = 1): void {
+    const step = advanceContract(this.contracts, id, amount);
+    const changed = step.completed.length > 0 || amount > 0;
+    this.contracts = step.contracts;
+    for (const c of step.completed) this.rewardContract(c);
+    if (changed) this.emit({ type: "contract", contracts: this.contracts });
   }
 
-  private contractProgress(id: string, n = 1) {
-    const c = this.contracts.find((x) => x.id === id);
-    if (!c || c.done) return;
-    c.progress += n;
-    if (c.progress >= c.target) {
-      c.done = true;
-      this.player.plates = Math.min(this.player.plates + 2, 5);
-      audio.contractDone();
-      this.announce("CONTRACT COMPLETE", `${c.name} — +2 ARMOR PLATES`, "good");
-    }
-    this.emit({ type: "contract", contracts: this.contracts });
+  private rewardContract(c: ContractState): void {
+    this.player.plates = Math.min(this.player.plates + 2, 5);
+    audio.contractDone();
+    this.announce("CONTRACT COMPLETE", `${c.name} — +2 ARMOR PLATES`, "good");
   }
 
   // ============================================================
@@ -476,6 +625,9 @@ export class Game {
   ) {
     const def = WEAPONS[w.defId];
     const maxT = 600;
+    // Accuracy is per projectile, so shotgun pellets count individually and the
+    // resulting ratio can never exceed 100 %.
+    if (shooter.player) this.stats.shotsFired += 1;
     // world hit
     const wHit = this.world.raycast(origin, dir, maxT);
     let bestT = wHit.t;
@@ -592,11 +744,15 @@ export class Game {
         this.fx.blood(hitPoint);
         const res = b.takeDamage(dmg);
         if (shooter.player) {
+          this.stats.shotsHit += 1;
           this.player.damageDealt += Math.round(dmg);
           this.emit({ type: "shotHit", headshot, killed: res.died });
           audio.hitmarker(headshot, res.died);
         }
-        if (res.died) this.onBotKilled(b, shooter, headshot);
+        if (res.died) {
+          if (shooter.player && headshot) this.stats.headshots += 1;
+          this.onBotKilled(b, shooter, headshot);
+        }
         else if (shooter.player) {
           // getting shot alerts bot
           b.lastSeenPos.copy(this.player.pos);
@@ -808,70 +964,92 @@ export class Game {
       audio.stinger(false);
       return;
     }
+    this.killPlayer(killerName, weapon, headshot);
+  }
+
+  /**
+   * Final death: sets the `died` flag the API stores, releases the controls and
+   * either hands over to spectating or ends the match.
+   *
+   * Every path that used to write `player.dead = true` by hand funnels through
+   * here, so `died` can never disagree with `player.dead`.
+   */
+  private killPlayer(killerName: string, weapon: string, headshot: boolean): void {
+    if (this.player.dead) return;
     this.player.dead = true;
     this.player.downed = false;
+    this.stats.died = true;
     this.deathInfo = { killer: killerName, weapon };
     audio.stinger(false);
     this.emitKillfeed(killerName, this.callsign, weapon, headshot);
-    this.announce("K.I.A.", `Eliminated by ${killerName} — ${weapon}`, "warn");
-    // spectate if squad alive
+    this.controls.release();
+
     const aliveMates = this.bots.bots.filter((b) => b.friendly && b.alive);
     if (aliveMates.length > 0) {
       this.spectateTarget = aliveMates[0];
       this.setPhase("spectate");
-      this.announce("K.I.A.", "Spectating your squad", "warn");
+      this.announce("K.I.A.", `Eliminated by ${killerName} — spectating ${aliveMates[0].name}`, "warn");
     } else {
+      this.announce("K.I.A.", `Eliminated by ${killerName} — ${weapon}`, "warn");
       this.finishMatch(false);
     }
+  }
+
+  /**
+   * Teams still fighting, not counting the player's own team (team 0).
+   * The placement rule is `enemiesAlive + 1` — see `game/placement.ts`.
+   */
+  private enemyTeamsAlive(): number {
+    const teams = new Set<number>();
+    for (const b of this.bots.bots) if (b.alive && b.team !== 0) teams.add(b.team);
+    return teams.size;
   }
 
   private checkMatchEnd() {
     if (this.phase !== "combat" && this.phase !== "spectate") return;
     const teams = new Set<number>();
     for (const b of this.bots.bots) if (b.alive) teams.add(b.team);
-    const playerAlive = !this.player.dead;
-    if (playerAlive) teams.add(0);
-    if (teams.size <= 1) {
-      const winner = teams.has(0);
-      if (teams.size === 0 || winner) this.finishMatch(true);
-      else this.finishMatch(false);
-    }
-  }
-
-  private placement(): number {
-    const teamsAlive = new Set<number>();
-    for (const b of this.bots.bots) if (b.alive) teamsAlive.add(b.team);
-    return teamsAlive.size + (this.player.dead ? 0 : 1);
+    if (!this.player.dead) teams.add(0);
+    if (teams.size > 1) return;
+    // `teams.size === 0` means everyone is down: that is not a victory.
+    this.finishMatch(teams.size === 1 && teams.has(0));
   }
 
   private finishMatch(won: boolean) {
     if (this.phase === "victory" || this.phase === "defeat") return;
-    const place = won ? 1 : this.placement();
+    // `finalPlacement` owns the rule: a win is #1, a defeat is `enemies + 1`
+    // and can never be #1 (the old "#1 on defeat" bug).
+    const place = finalPlacement(won, this.enemyTeamsAlive(), this.totalTeams);
     const kills = this.player.kills;
     const dmg = this.player.damageDealt;
     const mins = this.matchTime / 60;
     const contractsDone = this.contracts.filter((c) => c.done).length;
     const xpBreakdown = [
-      { label: `PLACEMENT #${place}`, xp: won ? 600 : place <= 5 ? 250 : place <= 10 ? 120 : 40 },
+      { label: `PLACEMENT #${place}`, xp: placementXp(place, won) },
       { label: `${kills} ELIMINATIONS`, xp: kills * 120 },
       { label: `${dmg} DAMAGE`, xp: Math.floor(dmg / 8) },
       { label: `${contractsDone} CONTRACTS`, xp: contractsDone * 150 },
       { label: `SURVIVAL ${fmtTime(this.matchTime)}`, xp: Math.floor(mins * 22) },
     ];
-    const totalXp = xpBreakdown.reduce((s, x) => s + x.xp, 0);
+    const totalXp = xpBreakdown.reduce((sum, entry) => sum + entry.xp, 0);
     const stats: MatchEndStats = {
       placement: place,
-      totalTeams: this.mode === "solo" ? 60 : this.mode === "duo" ? 30 : 15,
+      totalTeams: this.totalTeams,
       kills,
       damage: dmg,
       won,
+      died: this.stats.died,
+      headshots: this.stats.headshots,
+      contracts: contractsDone,
+      revives: this.stats.revives,
+      accuracy: accuracyPercent(this.stats.shotsHit, this.stats.shotsFired),
       durationSec: Math.floor(this.matchTime),
       xpBreakdown,
       totalXp,
     };
     this.setPhase(won ? "victory" : "defeat");
     audio.stinger(won);
-    document.exitPointerLock?.();
+    this.controls.release();
     this.emit({ type: "matchEnd", stats });
     this.onMatchEnd?.(stats);
   }
@@ -1050,8 +1228,10 @@ export class Game {
     dt = Math.min(dt, 0.05);
     this.time += dt;
 
-    const inMatch = this.phase === "combat" || this.phase === "drop" || this.phase === "infil" || this.phase === "spectate";
-    this.paused = !this.pointerLocked && (this.phase === "combat" || this.phase === "drop") && document.hasFocus();
+    const inMatch = this.isInMatch();
+    // `paused` is derived (explicit pause or a lost native lock), so the UI is
+    // told about edges from here instead of from every possible cause.
+    this.syncPauseState();
 
     if (inMatch && !this.paused) {
       this.matchTime += dt;
@@ -1125,8 +1305,21 @@ export class Game {
       return;
     }
 
+    // ---------- spectate ----------
+    if (this.phase === "spectate") {
+      // The player is dead: no movement, weapons or healing, but the world
+      // keeps running so the squad can still win the match for the team.
+      this.acquireSpectate();
+      this.updateBots(dt);
+      this.updateGrenades(dt);
+      this.updateZone(dt);
+      this.updateSkirmish(dt);
+      this.checkMatchEnd();
+      return;
+    }
+
     // ---------- combat ----------
-    this.player.update(dt, this.input, this.world, this.playerHooks, this.pointerLocked);
+    this.player.update(dt, this.input, this.world, this.playerHooks, this.controls.active);
     // sync viewmodel with weapon slot changes
     if (this.player.slot !== this.lastSlot) {
       this.lastSlot = this.player.slot;
@@ -1176,6 +1369,7 @@ export class Game {
           t.state = "follow";
           this.reviveTarget = null;
           this.reviveT = 0;
+          this.stats.revives += 1;
           this.announce("SQUADMATE REVIVED", t.name, "good");
           audio.heal();
         }
@@ -1183,17 +1377,9 @@ export class Game {
     }
 
     // bleedout
-    if (this.player.downed && !this.player.dead) {
-      if (this.player.bleedout <= 0) {
-        this.player.hp = 0;
-        this.player.dead = true;
-        this.deathInfo = { killer: "BLED OUT", weapon: "—" };
-        const aliveMates = this.bots.bots.filter((b) => b.friendly && b.alive);
-        if (aliveMates.length > 0) {
-          this.spectateTarget = aliveMates[0];
-          this.setPhase("spectate");
-        } else this.finishMatch(false);
-      }
+    if (this.player.downed && !this.player.dead && this.player.bleedout <= 0) {
+      this.player.hp = 0;
+      this.killPlayer("BLED OUT", "—", false);
     }
 
     this.updateBots(dt);
@@ -1201,12 +1387,13 @@ export class Game {
     this.updateZone(dt);
     this.updateSupply(dt);
     this.updateSkirmish(dt);
-    this.updateContractsPassive();
+    this.updateContractsPassive(dt);
 
-    // recon contract check
+    // Recon is bound to a POI chosen at match start (see `startMatch`), so it is
+    // completable wherever the contract points instead of at one fixed spot.
     const recon = this.contracts.find((c) => c.id === "recon");
     if (recon && !recon.done) {
-      if (dist2d(this.player.pos.x, this.player.pos.z, 300, -350) < 12 && this.player.pos.y > 40) {
+      if (atReconTarget(this.player.pos.x, this.player.pos.z, this.reconPoi)) {
         this.contractProgress("recon");
       }
     }
@@ -1365,15 +1552,51 @@ export class Game {
     }
   }
 
-  private updateContractsPassive() {
-    // noop placeholder for future timed contracts
+  /**
+   * Drives time-based contracts (currently SURVIVOR: stay alive for 3:00).
+   *
+   * Progress is only committed for contracts still open, and the HUD event is
+   * throttled to once a second so a 60 fps tick does not flood React.
+   */
+  private updateContractsPassive(dt: number) {
+    const step = tickContracts(this.contracts, dt);
+    this.contracts = step.contracts;
+    for (const c of step.completed) this.rewardContract(c);
+
+    this.contractTickAcc += dt;
+    if (step.completed.length > 0 || this.contractTickAcc >= 1) {
+      this.contractTickAcc = 0;
+      this.emit({ type: "contract", contracts: this.contracts });
+    }
+  }
+
+  /**
+   * Cycles the spectate camera through living squadmates.
+   * Bound to Q/E and the arrow keys, and to the HUD buttons.
+   */
+  cycleSpectate(step: number): void {
+    if (this.phase !== "spectate") return;
+    const alive = this.bots.bots.filter((b) => b.friendly && b.alive);
+    if (alive.length === 0) {
+      this.finishMatch(false);
+      return;
+    }
+    const current = this.spectateTarget ? alive.indexOf(this.spectateTarget) : -1;
+    const next = (current + step + alive.length) % alive.length;
+    this.spectateTarget = alive[next];
+    this.announce("SPECTATING", alive[next].name, "info");
+  }
+
+  /** Leaves spectating and shows the result screen. */
+  exitSpectate(): void {
+    if (this.phase !== "spectate") return;
+    this.finishMatch(false);
   }
 
   private acquireSpectate() {
-    if (!this.spectateTarget || !this.spectateTarget.alive) {
-      const alive = this.bots.bots.filter((b) => b.friendly && b.alive);
-      if (alive.length > 0) this.spectateTarget = alive[0];
-    }
+    if (this.spectateTarget && this.spectateTarget.alive) return;
+    const alive = this.bots.bots.filter((b) => b.friendly && b.alive);
+    this.spectateTarget = alive.length > 0 ? alive[0] : null;
   }
 
   // ============================================================
@@ -1534,6 +1757,7 @@ export class Game {
       headshotMark: false,
       adsZoom: p.adsAmt > 0.5 ? p.adsZoom() : 0,
       suppressed: !!w?.attachments.muzzle,
+      lookMode: this.controls.mode,
     };
     this.emit({ type: "hud", hud });
   }

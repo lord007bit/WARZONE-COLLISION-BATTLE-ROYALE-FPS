@@ -57,6 +57,14 @@ export function getDb(): Database {
         idleTimeoutMillis: IDLE_TIMEOUT_MS,
         allowExitOnIdle: true,
       });
+    // An idle client that loses its connection (database restarted, network
+    // dropped) emits 'error' on the pool. Without a listener Node treats it as
+    // an unhandled error and prints a stack dump; the route handlers already
+    // translate the failure into an offline response, so log one line and move
+    // on. The pool reconnects by itself on the next query.
+    pool.on("error", (error: Error) => {
+      console.warn("[db] idle client error:", error.message);
+    });
     globalForDb.__warzonePool = pool;
     globalForDb.__warzoneDb = drizzle(pool);
   }
