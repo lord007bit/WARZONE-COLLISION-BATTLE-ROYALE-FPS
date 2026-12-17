@@ -217,6 +217,17 @@ export interface HudState {
   sprintLock: number;
   /** Sight picture the overlay should draw, or `null` when not aiming. */
   optic: OpticView | null;
+  // ---- Phase 5B locomotion read-outs ----
+  /** Tactical-sprint budget, 0..1 (1 = full). */
+  stamina: number;
+  /** True while the second gear is engaged. */
+  tacSprint: boolean;
+  /** True while sliding. */
+  sliding: boolean;
+  /** True while a mantle/vault is playing. */
+  mantling: boolean;
+  /** Current locomotion state, for the mode label. */
+  moveMode: string;
 }
 
 /** The optic overlay's input: which reticle, how far into the sight, how big. */

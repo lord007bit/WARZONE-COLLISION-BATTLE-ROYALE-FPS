@@ -52,6 +52,9 @@ import "./suites/feel.test";
 import "./suites/optics.test";
 import "./suites/perf.test";
 
+// ---- Phase 5B: locomotion ----
+import "./suites/locomotion.test";
+
 // Optional filter: `npx tsx scripts/tests/run.ts spatial` runs one suite by name.
 const filter = process.argv[2]?.toLowerCase();
 

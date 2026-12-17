@@ -1122,6 +1122,13 @@ export class Game {
     },
     interactPressed: () => this.tryPickup(),
     toggleFire: () => this.tryUse(),
+    // Phase 5B: a heavy landing throws dust, a slide scrapes, a mantle grabs.
+    landDust: (x, y, z, strength) => {
+      this.fx.dustKick(this.tmpV.set(x, y + 0.05, z));
+      this.camShake = Math.min(1, this.camShake + strength * 0.18);
+    },
+    slideSound: () => audio.footstep("hard", 1.25),
+    mantleSound: () => audio.footstep("hard", 0.85),
     // Four beats over 2.6 s: the magazine tap, the charging-handle check, the
     // optic wipe and the safety click.
     inspectBeat: (beat) => {
@@ -2135,6 +2142,7 @@ export class Game {
       sprinting: this.player.isSprinting,
       bolt: this.player.bolt,
       inspect: this.player.getInspectProgress(),
+      sliding: this.player.sliding,
     });
 
     this.world.update(dt);
@@ -2601,7 +2609,9 @@ export class Game {
     );
     // subtle roll while strafing
     const strafe = (held(this.input.keys, this.binds, "right") ? 1 : 0) - (held(this.input.keys, this.binds, "left") ? 1 : 0);
-    this.camera.rotation.z = damp(this.camera.rotation.z, p.punchRoll - strafe * 0.008, 8, dt);
+    // A slide rolls the camera a few degrees, which is what makes speed read.
+    const slideRoll = p.sliding ? -0.05 : 0;
+    this.camera.rotation.z = damp(this.camera.rotation.z, p.punchRoll + slideRoll - strafe * 0.008, 8, dt);
     // FOV: the optic decides how much of the scene the sight picture owns.
     const baseFov = this.settings.fov;
     const optic = opticFor(p.weaponClass, p.opticId);
@@ -2715,6 +2725,11 @@ export class Game {
         px: this.opticPX,
         py: this.opticPY,
       },
+      stamina: this.player.stamina.amount,
+      tacSprint: this.player.stamina.engaged,
+      sliding: this.player.sliding,
+      mantling: this.player.mantling,
+      moveMode: this.player.moveMode,
       lookMode: this.controls.mode,
       net: this.netActive
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }

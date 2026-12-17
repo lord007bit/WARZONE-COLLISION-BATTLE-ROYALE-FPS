@@ -21,6 +21,25 @@ import {
   type BreathState,
 } from "./feel";
 import { opticMagnification, opticSteadiness } from "@/lib/optics";
+import {
+  LANDING,
+  MANTLE,
+  MOVE,
+  SLIDE,
+  landingImpact,
+  mantlePoint,
+  planMantle,
+  slideCanCancel,
+  slideEyeHeight,
+  baseSpeed,
+  slideSpeed,
+  startSlide,
+  stepTacSprint,
+  type MantleState,
+  type MoveMode,
+  type SlideState,
+  type StaminaState,
+} from "./locomotion";
 import { CARRY_LIMITS, stowAttachment } from "./inventory";
 import { clamp, lerp, damp, mulberry32, type AABB } from "./utils";
 import { DEFAULT_KEYBINDS, held, pressed, type Keybinds } from "@/lib/keybinds";
@@ -66,10 +85,18 @@ export interface PlayerHooks {
    * is still an inspect.
    */
   inspectBeat?: (beat: number) => void;
+  /** Optional: dust/quibble thrown up by a heavy landing (task 5B). */
+  landDust?: (x: number, y: number, z: number, strength: number) => void;
+  /** Optional: the scrape of a slide starting (task 5B). */
+  slideSound?: () => void;
+  /** Optional: the cloth/glove sound of a mantle being grabbed (task 5B). */
+  mantleSound?: () => void;
 }
 
-const EYE_STAND = 1.62;
-const EYE_CROUCH = 1.05;
+// Eye heights and the speed ladder now live in `locomotion.ts` (task 5B); these
+// aliases keep the rest of the controller readable.
+const EYE_STAND = MOVE.eyeStand;
+const EYE_CROUCH = MOVE.eyeCrouch;
 
 /**
  * The gear a match starts with.
@@ -182,6 +209,22 @@ export class Player {
   /** Settings mirrors, pushed in by `Game.bindSettings` (task 5A). */
   cameraShake = 1;
   recoilScale = 1;
+
+  // ================= Phase 5B: locomotion state =================
+  /** Tactical-sprint budget. A gear, not a key: it engages after 0.55 s of sprint. */
+  stamina: StaminaState = { amount: 1, engaged: false };
+  /** Seconds the sprint key has been continuously held, for the tac-sprint gate. */
+  private sprintT = 0;
+  /** Active slide, or `null` when standing/sprinting normally. */
+  slide: SlideState | null = null;
+  /** Active mantle/vault, or `null`. Owns the position while it runs. */
+  mantle: MantleState | null = null;
+  private mantleCooldown = 0;
+  private mantleDip = 0;
+  /** Seconds of post-landing slow left, and the impact that caused it. */
+  private landSlow = 0;
+  /** Last landing band, for the HUD's impact read-out. */
+  lastLanding: "soft" | "firm" | "heavy" | "crushing" | "" = "";
   /**
    * Deterministic RNG for spread and horizontal jitter. Seeded per player, so
    * a match replays identically instead of depending on `Math.random()`.
@@ -226,6 +269,27 @@ export class Player {
   speedMult(): number {
     const def = this.weaponDef;
     return def ? def.moveMult : 1;
+  }
+
+  /** What the locomotion state machine is doing this frame (HUD/flavour). */
+  get moveMode(): MoveMode {
+    if (this.downed) return "downed";
+    if (this.mantle) return "mantle";
+    if (this.slide) return "slide";
+    if (this.chute !== "off") return "air";
+    if (!this.grounded) return "air";
+    if (this.isSprinting) return this.stamina.engaged ? "tac-sprint" : "sprint";
+    return this.crouched ? "crouch" : "walk";
+  }
+
+  /** True while a slide is in progress. */
+  get sliding(): boolean {
+    return this.slide !== null;
+  }
+
+  /** True while a mantle/vault is running (input is ignored). */
+  get mantling(): boolean {
+    return this.mantle !== null;
   }
 
   adsZoom(): number {
@@ -310,6 +374,15 @@ export class Player {
     this.swayPitch = 0;
     this.swayYaw = 0;
     this.swayT = 0;
+    // Phase 5B locomotion
+    this.stamina = { amount: 1, engaged: false };
+    this.sprintT = 0;
+    this.slide = null;
+    this.mantle = null;
+    this.mantleCooldown = 0;
+    this.mantleDip = 0;
+    this.landSlow = 0;
+    this.lastLanding = "";
   }
 
   // ---------------- inventory ----------------
@@ -648,50 +721,139 @@ export class Player {
     // ================= MOVEMENT =================
     if (this.chute !== "off" || this.inVehicle) return; // game drives those
 
+    // ---- mantle/vault: a scripted motion that owns the position until it ends ----
+    // Checked before input because a mantle is not steerable; cancelling one
+    // mid-air is how players end up inside geometry.
+    if (this.mantleCooldown > 0) this.mantleCooldown = Math.max(0, this.mantleCooldown - dt);
+    if (this.landSlow > 0) this.landSlow = Math.max(0, this.landSlow - dt);
+    if (this.mantle) {
+      this.mantle.t += dt;
+      const step = mantlePoint(this.mantle);
+      this.pos.set(step.x, step.y, step.z);
+      this.mantleDip = step.dip;
+      this.vel.set(0, 0, 0);
+      this.isSprinting = false;
+      this.eyeH = damp(this.eyeH, MOVE.eyeStand, 10, dt);
+      if (step.done) {
+        this.mantle = null;
+        this.mantleDip = 0;
+        this.mantleCooldown = MANTLE.cooldown;
+        this.grounded = true;
+        this.lastGroundY = this.pos.y;
+      }
+      return;
+    }
+
     const fwd = (held(input.keys, this.binds, "forward") ? 1 : 0) - (held(input.keys, this.binds, "back") ? 1 : 0);
     const strafe = (held(input.keys, this.binds, "right") ? 1 : 0) - (held(input.keys, this.binds, "left") ? 1 : 0);
-    const sprinting = held(input.keys, this.binds, "sprint") && fwd > 0 && this.adsAmt < 0.4 && !this.crouched;
-    this.crouched = held(input.keys, this.binds, "crouch") || this.downed;
-    this.isSprinting = sprinting && !this.downed;
-    // Sprint-to-fire: the penalty starts the frame a sprint ends, and its
-    // length depends on the weapon class (a sniper takes 0.42 s to settle).
-    if (this.isSprinting) {
-      this.sprintLockArmed = true;
-    } else if (this.sprintLockArmed) {
-      this.sprintLockArmed = false;
-      this.sprintFire = SPRINT_TO_FIRE[this.weaponClass] ?? SPRINT_TO_FIRE.ar;
+    const crouchHeld = held(input.keys, this.binds, "crouch") || this.downed;
+
+    // ---- slide start ----
+    // Crouch while moving fast enough: a committed burst, not a speed boost you
+    // can hold. Tactical sprint is what makes it worth using.
+    if (
+      !this.slide && this.grounded && !this.downed && this.mantleCooldown <= 0 &&
+      this.adsAmt < 0.5 && pressed(input.justPressed, this.binds, "crouch")
+    ) {
+      const flat = Math.hypot(this.vel.x, this.vel.z);
+      const sprintingNow = held(input.keys, this.binds, "sprint") && fwd > 0;
+      if ((sprintingNow || this.stamina.engaged) && flat >= SLIDE.minEntrySpeed) {
+        const plan = startSlide(flat, this.vel.x, this.vel.z);
+        if (plan) {
+          this.slide = plan;
+          this.stamina.engaged = false;
+          hooks.slideSound?.();
+        }
+      }
     }
 
-    let speed = this.downed ? 1.3 : this.crouched ? 2.4 : sprinting ? 6.8 : 4.4;
-    speed *= this.speedMult();
-    if (this.adsAmt > 0.5) speed *= 0.55;
-    if (this.healKind) speed *= 0.5;
+    // ---- slide physics ----
+    // While sliding the velocity is owned by the slide curve; steering is
+    // limited to a gentle arc so a slide cannot be used to corner like a car.
+    if (this.slide) {
+      this.slide.t += dt;
+      const speed = slideSpeed(this.slide.t, this.slide.duration);
+      const steer = Math.max(-0.55, Math.min(0.55, strafe * 0.55));
+      const sinY = Math.sin(this.yaw);
+      const cosY = Math.cos(this.yaw);
+      const dirX = this.slide.dirX - sinY * steer * dt * 1.4;
+      const dirZ = this.slide.dirZ - cosY * steer * dt * 1.4;
+      const len = Math.hypot(dirX, dirZ) || 1;
+      this.slide.dirX = dirX / len;
+      this.slide.dirZ = dirZ / len;
+      this.vel.x = this.slide.dirX * speed;
+      this.vel.z = this.slide.dirZ * speed;
+      this.crouched = true;
+      this.isSprinting = false;
+      this.eyeH = slideEyeHeight(this.slide.t, this.slide.duration);
+      // Exit conditions: the slide is spent, crouch was released after the
+      // cancel window, or the player raised the sights into a slide-cancel.
+      const spent = this.slide.t >= this.slide.duration;
+      const cancelled = !crouchHeld && slideCanCancel(this.slide.t, this.slide.duration);
+      const adsCancel = this.adsAmt > 0.2 && this.slide.t >= SLIDE.adsCancelAfter;
+      if (spent || cancelled || adsCancel) {
+        this.slide = null;
+      }
+    } else {
+      const sprinting = held(input.keys, this.binds, "sprint") && fwd > 0 && this.adsAmt < 0.4 && !this.crouched;
+      this.crouched = crouchHeld;
+      this.isSprinting = sprinting && !this.downed;
+
+      // ---- tactical sprint: a second gear after 0.55 s of continuous sprint ----
+      this.sprintT = this.isSprinting ? this.sprintT + dt : 0;
+      stepTacSprint(this.stamina, dt, this.isSprinting, this.sprintT);
+
+      // Sprint-to-fire: the penalty starts the frame a sprint ends, and its
+      // length depends on the weapon class (a sniper takes 0.42 s to settle).
+      if (this.isSprinting) {
+        this.sprintLockArmed = true;
+      } else if (this.sprintLockArmed) {
+        this.sprintLockArmed = false;
+        this.sprintFire = SPRINT_TO_FIRE[this.weaponClass] ?? SPRINT_TO_FIRE.ar;
+      }
+
+      const mode: MoveMode = this.downed
+        ? "downed"
+        : this.crouched
+          ? "crouch"
+          : this.stamina.engaged
+            ? "tac-sprint"
+            : this.isSprinting
+              ? "sprint"
+              : "walk";
+      let speed = baseSpeed(mode, this.stamina);
+      speed *= this.speedMult();
+      if (this.adsAmt > 0.5) speed *= MOVE.adsMult;
+      if (this.healKind) speed *= 0.5;
+      if (this.landSlow > 0) speed *= LANDING.slowMult;
+      const surf0 = surfaceAt(this.pos.x, this.pos.z);
+      if (surf0 === "water") speed *= 0.55;
+
+      const sin = Math.sin(this.yaw);
+      const cos = Math.cos(this.yaw);
+      const wishX = (-sin * fwd + cos * strafe);
+      const wishZ = (-cos * fwd - sin * strafe);
+      const wishLen = Math.hypot(wishX, wishZ) || 1;
+
+      const accel = this.grounded ? 26 : 6;
+      const targetVX = (wishX / wishLen) * speed * (fwd || strafe ? 1 : 0);
+      const targetVZ = (wishZ / wishLen) * speed * (fwd || strafe ? 1 : 0);
+      this.vel.x = damp(this.vel.x, targetVX, accel / 3, dt);
+      this.vel.z = damp(this.vel.z, targetVZ, accel / 3, dt);
+
+      // gravity & jump
+      this.vel.y -= MOVE.gravity * dt;
+      if (locked && pressed(input.justPressed, this.binds, "jump") && this.grounded && !this.downed) {
+        this.vel.y = MOVE.jump;
+        this.grounded = false;
+      }
+
+      this.eyeH = damp(this.eyeH, this.crouched ? EYE_CROUCH : EYE_STAND, 14, dt);
+    }
+    const stepUp = MOVE.stepUp;
+    const halfW = MOVE.halfWidth;
+    const height = this.crouched ? MOVE.crouchHeight : MOVE.standHeight;
     const surf = surfaceAt(this.pos.x, this.pos.z);
-    if (surf === "water") speed *= 0.55;
-
-    const sin = Math.sin(this.yaw);
-    const cos = Math.cos(this.yaw);
-    const wishX = (-sin * fwd + cos * strafe);
-    const wishZ = (-cos * fwd - sin * strafe);
-    const wishLen = Math.hypot(wishX, wishZ) || 1;
-
-    const accel = this.grounded ? 26 : 6;
-    const targetVX = (wishX / wishLen) * speed * (fwd || strafe ? 1 : 0);
-    const targetVZ = (wishZ / wishLen) * speed * (fwd || strafe ? 1 : 0);
-    this.vel.x = damp(this.vel.x, targetVX, accel / 3, dt);
-    this.vel.z = damp(this.vel.z, targetVZ, accel / 3, dt);
-
-    // gravity & jump
-    this.vel.y -= 21 * dt;
-    if (locked && pressed(input.justPressed, this.binds, "jump") && this.grounded && !this.downed) {
-      this.vel.y = 6.4;
-      this.grounded = false;
-    }
-
-    const stepUp = 0.56;
-    const halfW = 0.36;
-    const height = this.crouched ? 1.3 : 1.75;
-    this.eyeH = damp(this.eyeH, this.crouched ? EYE_CROUCH : EYE_STAND, 14, dt);
 
     // integrate + collide per axis
     const near = world.collidersNear(this.pos.x, this.pos.z, 3, this.nearColliders);
@@ -705,6 +867,7 @@ export class Player {
     };
 
     // X
+    let blocked = false;
     let nx = this.pos.x + this.vel.x * dt;
     for (const i of near) {
       const c = world.colliders[i];
@@ -712,6 +875,7 @@ export class Player {
       if (overlaps(nx, this.pos.y, this.pos.z, i)) {
         nx = this.vel.x > 0 ? c.min.x - halfW - 0.001 : c.max.x + halfW + 0.001;
         this.vel.x = 0;
+        blocked = true;
       }
     }
     // Z
@@ -722,22 +886,29 @@ export class Player {
       if (overlaps(nx, this.pos.y, nz, i)) {
         nz = this.vel.z > 0 ? c.min.z - halfW - 0.001 : c.max.z + halfW + 0.001;
         this.vel.z = 0;
+        blocked = true;
       }
     }
     this.pos.x = clamp(nx, -620, 620);
     this.pos.z = clamp(nz, -620, 620);
+
+    // ---- mantle/vault ----
+    // Only when forward motion was actually blocked: a player who walks into a
+    // chest-high wall pulls themselves over instead of grinding against it.
+    if (blocked && (fwd > 0 || strafe !== 0) && this.grounded) {
+      const sinM = Math.sin(this.yaw);
+      const cosM = Math.cos(this.yaw);
+      if (this.tryMantle(world, near, -sinM * fwd + cosM * strafe, -cosM * fwd - sinM * strafe, hooks)) {
+        return;
+      }
+    }
 
     // Y
     this.pos.y += this.vel.y * dt;
     const ground = world.groundHeight(this.pos.x, this.pos.z, this.pos.y + 0.1, stepUp);
     this.wasGrounded = this.grounded;
     if (this.pos.y <= ground + 0.02 && this.vel.y <= 0) {
-      if (!this.wasGrounded && this.vel.y < -13) {
-        hooks.landDamage(Math.floor((-this.vel.y - 13) * 6));
-        this.landDip = 0.35;
-      } else if (!this.wasGrounded && this.vel.y < -4) {
-        this.landDip = 0.12;
-      }
+      if (!this.wasGrounded) this.registerLanding(-this.vel.y, hooks);
       this.pos.y = ground;
       this.vel.y = 0;
       this.grounded = true;
@@ -752,20 +923,29 @@ export class Player {
         this.vel.y = 0;
       }
     }
-    // water floor safety
+    // Terrain floor safety.
+    //
+    // This used to be a silent clamp: a fall that ended on terrain above the
+    // collider floor (which is most of the island) landed with no dip, no dust
+    // and no damage at all. It is a landing, so it goes through the same table.
     const th = terrainHeight(this.pos.x, this.pos.z);
-    if (this.pos.y < th) { this.pos.y = th; this.vel.y = 0; this.grounded = true; }
+    if (this.pos.y < th) {
+      if (!this.wasGrounded && !this.grounded) this.registerLanding(-this.vel.y, hooks);
+      this.pos.y = th;
+      this.vel.y = 0;
+      this.grounded = true;
+    }
 
     // footsteps
     const hSpeed = Math.hypot(this.vel.x, this.vel.z);
     if (this.grounded && hSpeed > 1) {
       this.stepAcc += hSpeed * dt;
-      const strideLen = sprinting ? 2.6 : 2.0;
+      const strideLen = this.isSprinting ? 2.6 : 2.0;
       if (this.stepAcc > strideLen) {
         this.stepAcc = 0;
         // The surface is passed through untouched: grass, hard, sand and water
         // each have their own footstep voice (task 3.1).
-        hooks.footstep(surf, sprinting ? 1.2 : 0.8);
+        hooks.footstep(surf, this.isSprinting ? 1.2 : 0.8);
       }
     }
 
@@ -773,5 +953,68 @@ export class Player {
     if (this.landDip > 0) this.landDip = Math.max(0, this.landDip - dt * 1.6);
   }
 
-  getLandDip() { return this.landDip; }
+  /**
+   * Attempts a mantle/vault over whatever is directly in front of the player.
+   *
+   * Called only when forward motion was actually blocked this frame, so it costs
+   * nothing while running in the open. The band is `MANTLE.minHeight` (anything
+   * lower is a step) to `MANTLE.maxHeight` (1.35 m), and the ledge must have
+   * standing room above it — mantling into a ceiling is how players clip.
+   */
+  private tryMantle(
+    world: PlayerWorld,
+    near: readonly number[],
+    dirX: number,
+    dirZ: number,
+    hooks: PlayerHooks,
+  ): boolean {
+    if (!SLIDE.chainMantle || this.mantleCooldown > 0 || this.downed) return false;
+    const len = Math.hypot(dirX, dirZ);
+    if (len < 1e-4) return false;
+    const px = this.pos.x + (dirX / len) * 0.55;
+    const pz = this.pos.z + (dirZ / len) * 0.55;
+    const halfW = MOVE.halfWidth;
+    for (const i of near) {
+      const c = world.colliders[i];
+      const rise = c.max.y - this.pos.y;
+      if (rise < MANTLE.minHeight || rise > MANTLE.maxHeight) continue;
+      if (px + halfW < c.min.x || px - halfW > c.max.x || pz + halfW < c.min.z || pz - halfW > c.max.z) continue;
+      // Standing room above the ledge: no collider may occupy the body box.
+      let blocked = false;
+      for (const j of near) {
+        const o = world.colliders[j];
+        if (j === i) continue;
+        if (o.max.x <= c.min.x || o.min.x >= c.max.x || o.max.z <= c.min.z || o.min.z >= c.max.z) continue;
+        if (o.min.y < c.max.y + MOVE.standHeight && o.max.y > c.max.y + 0.1) { blocked = true; break; }
+      }
+      if (blocked) continue;
+      const plan = planMantle(this.pos.x, this.pos.y, this.pos.z, rise, dirX, dirZ);
+      if (!plan) continue;
+      this.mantle = plan;
+      this.slide = null;
+      this.isSprinting = false;
+      this.stamina.engaged = false;
+      this.vel.set(0, 0, 0);
+      hooks.mantleSound?.();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Applies one landing: camera dip, movement slow, dust and fall damage.
+   *
+   * Everything comes from `landingImpact()`, so the two ways to touch the ground
+   * (a collider floor and the terrain itself) can never disagree.
+   */
+  private registerLanding(impactSpeed: number, hooks: PlayerHooks): void {
+    const impact = landingImpact(impactSpeed);
+    this.landDip = impact.dip;
+    this.lastLanding = impact.band;
+    if (impact.slow > 0) this.landSlow = impact.slow;
+    if (impact.damage > 0) hooks.landDamage(impact.damage);
+    if (impact.dust > 0) hooks.landDust?.(this.pos.x, this.pos.y, this.pos.z, impact.dust);
+  }
+
+  getLandDip() { return this.landDip + this.mantleDip; }
 }

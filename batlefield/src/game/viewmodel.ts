@@ -361,6 +361,8 @@ export class ViewModel {
       bolt?: number;
       /** 0..1 inspect animation progress (task 5A). */
       inspect?: number;
+      /** True while sliding, so the weapon tucks instead of floating (task 5B). */
+      sliding?: boolean;
     },
   ) {
     const targetAds = opts.ads ? 1 : 0;
@@ -392,6 +394,14 @@ export class ViewModel {
     if (sprintK) {
       rotX += 0.35;
       pos.y -= 0.03;
+    }
+    // Sliding: the weapon rolls across the body and drops with the eye line. The
+    // arms follow because they are parented to the gun root.
+    if (opts.sliding === true) {
+      rotX -= 0.28;
+      rotZ += 0.42;
+      pos.x += 0.035;
+      pos.y -= 0.045;
     }
 
     this.animateArms(dt);
