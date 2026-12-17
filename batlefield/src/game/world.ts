@@ -10,6 +10,8 @@ import { bakeTerrainAttributes, createTerrainMaterial, type TerrainSurface } fro
 import { createWater, type WaterSurface } from "./water";
 import { FoliageSystem } from "./foliage";
 import { Landmarks } from "./landmarks";
+import { InteriorSet } from "./interiors";
+import { wetSurface, type WetSurface } from "./wetness";
 import {
   buildHangar,
   buildHouse,
@@ -192,6 +194,10 @@ export class World {
   terrainSurface: TerrainSurface | null = null;
   /** The ten POI silhouettes and their animated parts (task 5G). */
   landmarks: Landmarks | null = null;
+  /** Doors, windows, ladders and chests (task 5H). */
+  interiors: InteriorSet | null = null;
+  /** 0..1 rain wetness applied to every surface in the library (task 5H). */
+  wetness = 0;
   waterSurface: WaterSurface | null = null;
   foliage: FoliageSystem | null = null;
   private rng = mulberry32(1337);
@@ -228,6 +234,22 @@ export class World {
     this.foliage?.update(dt);
     this.terrainSurface?.refresh();
     if (this.landmarks !== null && focus !== undefined) this.landmarks.update(dt, focus);
+    this.interiors?.update(dt, focus);
+  }
+
+  /**
+   * Applies rain wetness to the whole surface library (task 5H).
+   *
+   * The multiplier chain is deliberately one-way — wet surfaces get *darker*
+   * and slightly less rough, never brighter or glossier than their dry spec
+   * (`wetness.ts` floors the roughness). The value is damped by the game, so
+   * this is only ever called with a smooth 0..1.
+   */
+  setWetness(level: number) {
+    const next = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+    if (Math.abs(next - this.wetness) < 0.002) return;
+    this.wetness = next;
+    this.materials.applyWetness(next);
   }
 
   /** Releases every GPU resource the world owns. */
@@ -240,6 +262,8 @@ export class World {
     this.foliage = null;
     this.landmarks?.dispose();
     this.landmarks = null;
+    this.interiors?.dispose();
+    this.interiors = null;
     for (const mesh of this.treeMeshes) mesh.dispose();
     this.treeMeshes.length = 0;
     this.group.traverse((child) => {
@@ -1026,6 +1050,10 @@ export class World {
     // dish, beacon, flag, cable car, beam, vents, lamps — become their own
     // meshes, which `landmarks.test.ts` counts against the draw budget.
     this.landmarks = new Landmarks(this, (x, z) => terrainHeight(x, z));
+
+    // ---- doors, breakable windows, ladders and humming chests (task 5H) ----
+    this.interiors = new InteriorSet(this, (x, z) => terrainHeight(x, z));
+    this.group.add(this.interiors.group);
 
     this.flushBag(true);
   }

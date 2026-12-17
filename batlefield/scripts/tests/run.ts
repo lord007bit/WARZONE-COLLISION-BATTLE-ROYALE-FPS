@@ -69,6 +69,11 @@ import "./suites/locomotion.test";
 import "./suites/landmarks.test";
 import "./suites/ambient.test";
 
+// ---- Phase 5H: interiors, wetness and the information layer ----
+import "./suites/interiors.test";
+import "./suites/wetness.test";
+import "./suites/pings.test";
+
 // Optional filter: `npx tsx scripts/tests/run.ts spatial` runs one suite by name.
 const filter = process.argv[2]?.toLowerCase();
 

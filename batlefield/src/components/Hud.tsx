@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Users, Skull, Shield, Plus, Crosshair, Map as MapIcon, Zap, Bot, ShieldHalf, LogOut,
   ChevronLeft, ChevronRight, Backpack, Wifi,
@@ -15,6 +15,8 @@ import type { HudPalette } from "@/lib/accessibility";
 import { bindingHint, type Keybinds } from "@/lib/keybinds";
 import { OpticOverlay } from "./OpticOverlay";
 import { moveModeLabel, staminaArc } from "@/game/locomotion";
+import WorldMarkers from "./WorldMarkers";
+import PingWheel from "./PingWheel";
 
 /** Player-facing presentation options that are not engine state (task 3.5). */
 export interface HudAccessibility {
@@ -183,6 +185,17 @@ export default function Hud(props: Props) {
   } as React.CSSProperties;
   const mapRef = useRef<HTMLCanvasElement>(null);
 
+  // Phase 5H: the marker layer needs the viewport in CSS pixels, and it must
+  // follow a resize — tracked with one listener, not re-measured per render.
+  const [viewport, setViewport] = useState(() =>
+    typeof window === "undefined" ? { width: 1280, height: 720 } : { width: window.innerWidth, height: window.innerHeight },
+  );
+  useEffect(() => {
+    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   useEffect(() => {
     const id = setInterval(() => {
       const g = gameRef.current;
@@ -208,6 +221,21 @@ export default function Hud(props: Props) {
     <div className="absolute inset-0 z-20 pointer-events-none" style={paletteVars}>
       {lowHp && <div className="lowhp" />}
       {hud.downed && <div className="downed-overlay" />}
+      {/* Phase 5H: pooled squad markers and the ping wheel. Markers are hidden
+          while the wheel is up so the two never fight for the same pixels. */}
+      <WorldMarkers
+        markers={hud.markers}
+        width={viewport.width}
+        height={viewport.height}
+        hidden={hud.pingWheel}
+      />
+      <PingWheel
+        open={hud.pingWheel}
+        selected={hud.pingKind}
+        cooldown={0}
+        onPick={(kind) => gameRef.current?.placePing(kind)}
+        onClose={() => gameRef.current?.closePingWheel()}
+      />
       {/* Phase 5A: the real sight picture replaces the two-line "scope". It
           draws only while aiming, and the crosshair below yields to it. */}
       <OpticOverlay

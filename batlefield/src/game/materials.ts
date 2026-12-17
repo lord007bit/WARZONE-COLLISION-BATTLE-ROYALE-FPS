@@ -15,6 +15,7 @@
 
 import * as THREE from "three";
 import { AssetManager, type MapKind, type TextureName } from "./assets";
+import { wetSurface } from "./wetness";
 
 /** Every surface the world builders can ask for. */
 export type SurfaceName =
@@ -124,6 +125,8 @@ interface TexturedMaterial {
   /** Cloned maps owned by this material (same `source`, different repeat). */
   owned: THREE.Texture[];
   repeat: number;
+  /** The material's dry spec, so wetness is always applied from a known base. */
+  dry: { roughness: number; color: THREE.Color };
 }
 
 /**
@@ -171,7 +174,13 @@ export class MaterialLibrary {
     if (albedo !== 1) material.color.multiplyScalar(albedo);
     material.name = `surface:${name}`;
 
-    const entry: TexturedMaterial = { material, name, owned: [], repeat };
+    const entry: TexturedMaterial = {
+      material,
+      name,
+      owned: [],
+      repeat,
+      dry: { roughness: material.roughness, color: material.color.clone() },
+    };
     this.cache.set(key, entry);
     this.applyMaps(entry);
     return material;
@@ -225,6 +234,27 @@ export class MaterialLibrary {
       material.aoMap = texture;
       material.aoMapIntensity = 0.9;
     });
+  }
+
+  /**
+   * Rain wetness (task 5H): roughness down, albedo down, never up.
+   *
+   * Applied from each entry's *dry* spec every time, so repeated calls cannot
+   * compound, and a surface that sheds water (`sand`, `grass`) moves a third as
+   * far as asphalt does.
+   */
+  applyWetness(level: number): void {
+    const wet = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+    for (const entry of this.cache.values()) {
+      const spec = wetSurface(entry.name, entry.dry.roughness, wet);
+      entry.material.roughness = spec.roughness;
+      entry.material.color.copy(entry.dry.color).multiplyScalar(spec.albedo);
+    }
+  }
+
+  /** Every cached material (the perf overlay and the tests read this). */
+  entries(): readonly { name: SurfaceName; material: THREE.MeshStandardMaterial }[] {
+    return [...this.cache.values()];
   }
 
   /** Disposes every material and every cloned map it owns. */

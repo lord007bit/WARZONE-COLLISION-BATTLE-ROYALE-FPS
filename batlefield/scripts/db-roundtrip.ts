@@ -25,6 +25,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { DEFAULT_SETTINGS } from "../src/game/types";
 import { applySettingsPatch, parseSettingsPatch, sanitizeSettings } from "../src/lib/settings";
+import { DEFAULT_KEYBINDS } from "../src/lib/keybinds";
 
 let checks = 0;
 const failures: string[] = [];
@@ -163,6 +164,29 @@ async function main(): Promise<void> {
     }
   }
 
+  // 2c. The 5H ping keybind: a real bind action, so it must round-trip through
+  // the settings row like the shipped ones, and an unknown action must still be
+  // a 400 (that is the whole reason the action list is allow-listed).
+  const pingPatch = parseSettingsPatch({ keybinds: { ping: "KeyV" } });
+  check(pingPatch.ok, "the ping keybind patch was rejected");
+  if (pingPatch.ok) {
+    const current = sanitizeSettings(await readSettings(player));
+    await writeSettings(player, { ...applySettingsPatch(current, pingPatch.value) });
+    const stored = sanitizeSettings(await readSettings(player));
+    checkEqual(stored.keybinds.ping, "KeyV", "the Ping keybind did not persist");
+    checkEqual(stored.keybinds.use, DEFAULT_KEYBINDS.use, "a ping rebind clobbered another bind");
+    checkEqual(stored.exposure, 1, "a ping rebind clobbered the Brightness setting");
+    const revertPatch = parseSettingsPatch({ keybinds: { ping: DEFAULT_KEYBINDS.ping } });
+    if (revertPatch.ok) {
+      await writeSettings(player, { ...applySettingsPatch(stored, revertPatch.value) });
+      checkEqual(
+        sanitizeSettings(await readSettings(player)).keybinds.ping,
+        DEFAULT_KEYBINDS.ping,
+        "reverting the Ping keybind did not persist",
+      );
+    }
+  }
+
   // ---------------------------------------------------------------- 3. 400s
   const before = await countRows();
   const malformed: unknown[] = [
@@ -216,6 +240,7 @@ async function main(): Promise<void> {
   console.log(`  Wave I   reticleScale 1.4 · cameraShake 0.65 · recoilScale 0.8 → persisted`);
   console.log(`  Wave II  autoSkipInsertion true → false → persisted`);
   console.log(`  Wave III exposure 1.1 → 1.0 → persisted (0.70–1.20, malformed → 400)`);
+  console.log(`  Wave III ping keybind KeyX → KeyV → KeyX → persisted (allow-listed action)`);
   console.log(`  malformed payloads rejected: ${malformed.length} (each would answer 400)`);
   console.log(`  legacy rows hydrated: pre-3.5, unknown keys, NULL settings`);
   console.log(`${"-".repeat(58)}`);

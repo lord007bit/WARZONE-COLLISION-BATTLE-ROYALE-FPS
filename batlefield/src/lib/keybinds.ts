@@ -52,6 +52,13 @@ export const KEY_ACTIONS = [
   "grenadeCycle",
   /** Skip the insertion cinematic and go straight to the jump (task 5D). */
   "skipCinematic",
+  /**
+   * Squad ping wheel (task 5H). `KeyX` is bound to nothing else, and in
+   * particular not to `KeyQ`/`KeyE` — spectating hard-codes those two for the
+   * target cycle, and a ping wheel that stole one would be unshippable. The
+   * suite asserts the shipped map has no conflicts at all.
+   */
+  "ping",
 ] as const;
 
 export type KeyAction = (typeof KEY_ACTIONS)[number];
@@ -86,6 +93,7 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   holdBreath: "ShiftLeft",
   grenadeCycle: "KeyV",
   skipCinematic: "Backspace",
+  ping: "KeyX",
 };
 
 /** Human labels for the settings rows. */
@@ -114,6 +122,7 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   holdBreath: "HOLD BREATH",
   grenadeCycle: "CYCLE THROWABLE",
   skipCinematic: "SKIP CINEMATIC",
+  ping: "SQUAD PING",
 };
 
 /** Display grouping in the settings modal. */
@@ -121,7 +130,7 @@ export const KEY_GROUPS: readonly { title: string; actions: readonly KeyAction[]
   { title: "MOVEMENT", actions: ["forward", "back", "left", "right", "sprint", "crouch", "jump"] },
   { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "grenadeCycle", "interact", "use", "holdBreath"] },
   { title: "GEAR", actions: ["armorPlate", "heal", "medkit", "slot1", "slot2", "slot3"] },
-  { title: "INTERFACE", actions: ["map", "inventory", "inspect", "skipCinematic"] },
+  { title: "INTERFACE", actions: ["map", "inventory", "inspect", "skipCinematic", "ping"] },
 ];
 
 /** Codes the UI and the browser own; rebinding them would break the modal. */

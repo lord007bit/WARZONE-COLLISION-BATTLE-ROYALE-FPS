@@ -101,7 +101,9 @@ export default function MapOverlay({ gameRef, onClose, hud }: Props) {
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 border-2 border-[#50aaff] inline-block rounded-full" /> NEXT ZONE</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 bg-[#ff7a2e] inline-block" /> SUPPLY DROP</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 bg-[#c8d8e8] rounded-full inline-block" /> VEHICLE</span>
-          <span className="ml-auto text-white/35">[M] CLOSE</span>
+          <span className="flex items-center gap-1.5"><span className="w-2.5 h-1.5 border-t border-[#d2e1eb] inline-block" /> CONTOURS 20 M</span>
+          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 border border-white/40 inline-block" /> BUILDING</span>
+          <span className="ml-auto text-white/35">[M] CLOSE · [X] PING</span>
         </div>
       </div>
     </div>

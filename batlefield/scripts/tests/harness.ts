@@ -51,7 +51,8 @@ export class Suite {
     const message = error instanceof Error ? error.message : String(error);
     this.failures.push({ suite: this.name, name, message });
     console.log(`  FAIL ${name}`);
-    console.log(`       ${message.split("\n")[0]}`);
+    if (process.env.DEBUG_TESTS === "1") console.log(`       ${message.split("\n").slice(0, 4).join("\n       ")}`);
+    else console.log(`       ${message.split("\n")[0]}`);
   }
 
   /** Runs a check. A thrown assertion (or a rejection) is a failure. */
