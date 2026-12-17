@@ -78,7 +78,7 @@ context carrying simulation state: one `Game` instance per match, constructed on
 | `spatial.ts` | `SpatialHash` (uniform grid, typed arrays) + `linearQueryRadius` reference | Queries fill a caller-supplied array |
 | `loot.ts` | Item rolling, drops, the loot index, supply crates | `rollWeapon`, `rollItem`, `findNearest`, `findCrate` |
 | `vehicles.ts` | Ground vehicles, seats, physics, damage | `VehicleWorld` interface for head-less tests |
-| `zone.ts` | 7-phase collapsing safe zone + wall visual | `Zone(scene, rng)`, `update(dt)` |
+| `zone.ts` | Six-phase collapsing safe zone: wait/shrink ladder, seeded drift clamped inside the parent circle, gas-wall `ShaderMaterial`, clean closed endgame (5F) | `Zone(scene, rng)`, `nextCircle()`, `radiusForPhase()`, `phaseCount`, `dispose()` |
 | `weather.ts` | Seeded weather timeline (`buildWeatherTimeline` → `weatherAt`) | Pure except for the visuals it drives |
 | `audio.ts` | The mix: 4 buses → master → limiter → destination, convolution tail, loops, 3-D positioning | `attach(ctx)` for fakes; `stopAllLoops()` for teardown |
 | `audioAssets.ts` | Optional recorded cues + manifest validation | Empty manifest ⇒ zero requests |
@@ -92,7 +92,12 @@ context carrying simulation state: one `Game` instance per match, constructed on
 | `smoke.ts` | `SmokeField`: pooled volumes, `blocks(from,to)`, `obscuration()`, `inside()`, lifetime and fade (5C) | Pure; the single source of smoke truth for AI, bullets and HUD |
 | `grenadeArc.ts` | Predicted arc line, landing ring and impact marker, rebuilt in place (5C) | Preallocated, no per-frame allocation |
 | `feedback.ts` | Kill-chain window and labels, near-miss radius and pan, plate-shard and flinch constants (5C) | Pure; shared by `Game` and the HUD |
-| `inventory.ts`, `contracts.ts`, `placement.ts`, `capabilities.ts` | Backpack rules, contract definitions, placement points, WebGL2 probe | Pure |
+| `insertion.ts` | Flight line, jump window, altimeter/airspeed/heading, camera shots, drop maths, FOV warp (5D) | Pure; `advance()` clamps dt to 0.25 s |
+| `aircraft.ts` | The C-130: merged per material, instanced props, escorts by quality (5D) | ~9 draw calls; `dispose()` |
+| `stations.ts` | 6 fixed + 2 late buy-station sites, nearest-site rules, cash bundles, terminal and bundle props (5E) | Placement is pure; props are one merged hull + one instanced mesh |
+| `gasmask.ts` | Mask durability/auto-equip/damage filter, movement and sway costs, HUD bar, `gasGrade()` red-shift (5F) | Pure; the screen grade is a plain function |
+| `revive.ts` | Self-revive channel: 12 s, interruption penalty, one kit at a time (5F) | Pure; ε-tolerant completion |
+| `inventory.ts`, `contracts.ts`, `placement.ts`, `capabilities.ts` | Backpack rules, contract definitions + six types/stages/threat meter (5E), placement points, WebGL2 probe | Pure |
 | `controls.ts` | Pointer lock with drag-to-look fallback, key→action input state | |
 
 ### Shared domain (`src/lib/`)
@@ -101,6 +106,7 @@ context carrying simulation state: one `Game` instance per match, constructed on
 |---|---|
 | `progression.ts` | XP curve, levels, ranks, career rollup, `careerAfterMatch` (used by both the client and `POST /api/matches`) |
 | `settings.ts` | `DEFAULT_SETTINGS`, `parseSettingsPatch` (strict), `applySettingsPatch`, `sanitizeSettings` (lenient) |
+| `economy.ts` | The cash ledger (credit/debit/cap), the eight-item price list, `purchase()` atomics, payouts and `formatCash` (5E) | Pure; the only writer of money in a match |
 | `keybinds.ts` | `KEY_ACTIONS` (20), `RESERVED_CODES`, `sanitizeKeybinds`, `findConflicts`, `describeKey`, `bindingHint` |
 | `accessibility.ts` | `HUD_PALETTES` (4), `CALLOUT_LABELS`, `CALLOUT_TTL`, `CALLOUT_LIMIT`, `REDUCED_MOTION_SHAKE` |
 | `project.ts` | World → screen projection for DOM-space HUD elements: `projectPoint`, `stackOffset`, `normalise`, `distanceToRay`, `REFERENCE_METRES` | Pure; mirrors `Game.cameraFrame()` |
@@ -115,10 +121,15 @@ context carrying simulation state: one `Game` instance per match, constructed on
 
 `GameApp.tsx` is the shell and the single React/engine boundary: it owns the profile,
 settings and loadouts state, mounts the canvas, constructs `Game`, routes `GameEvent`s into
-`Hud`/`EndScreen`/`DeathCard`/`InventoryOverlay`/`MapOverlay`, and handles pause
+`Hud`/`EndScreen`/`DeathCard`/`InventoryOverlay`/`BuyStationOverlay`/`MapOverlay`, and handles pause
 (`Esc` in every phase). The rest are presentational: `Lobby`, `OnlineLobby`, `Armory`,
-`CareerPanel`, `SettingsModal`, `Hud`, `EndScreen`, `DeathCard`, `InventoryOverlay`,
-`MapOverlay`, plus `ErrorBoundary` / `FatalScreen` around the canvas.
+`CareerPanel`, `SettingsModal`, `Hud`, `InsertionHud`, `BuyStationOverlay`, `EndScreen`,
+`DeathCard`, `InventoryOverlay`, `MapOverlay`, plus `ErrorBoundary` / `FatalScreen` around the canvas.
+
+`BuyStationOverlay` is the second overlay with an engine-owned decision: the terminal's rows are
+rendered from `Game.stationView()` (which already applied `canBuy`), and a click calls
+`Game.buyItem()`, which re-runs the same pure check, debits the ledger and pushes a refreshed view.
+The UI cannot buy something the engine refused, and cannot show a price the engine would not charge.
 
 Three presentational components are event-driven rather than fed by `Hud`: `DamageNumbers` (pooled
 world-space numbers, projected with `lib/project.ts`), `HitFeedback` (kill-chain banners and
@@ -382,6 +393,38 @@ allocates, and `vfx-pooling.test.ts` fires 500 rounds plus 40 explosions and ass
 Lighting lives in `weather.ts` (the numbers), `sky.ts` (the rig, with no `AmbientLight`) and
 `pipeline.ts` (exposure, environment intensity, bloom). `lighting.test.ts` is the guard rail:
 exposure 0.72–0.92, environment 0.24–0.46, hemisphere 0.15–0.5, bloom threshold 1.05–1.25.
+
+---
+
+## 13.5 Insertion, economy and the endgame (Wave II)
+
+The three Wave II phases follow the same rule as Wave I: **the engine orchestrates, the pure module
+decides**.
+
+* **Insertion (5D).** `insertion.ts` owns the flight line, the jump window and every read-out; `aircraft.ts`
+  owns the mesh. `Game` advances the clock, drives three camera shots (`insertionView`), starts the wind
+  and cabin loops, and hands the impact speed to `Player.landFromDrop()` — the same landing-weight path 5B
+  uses, so a drop is never a special case. Draw calls stay inside the High ≤ 900 / Medium ≤ 550 budget
+  (the C-130 is merged per material and ~9 draws; the escorts are instanced and quality-gated).
+* **Economy (5E).** `lib/economy.ts` is the only writer of cash. `Game` translates events (kill, crate,
+  pickup, contract) into `credit()` calls and purchases into `purchase()`; the HUD renders the resulting
+  ledger, so a displayed balance cannot drift from the real one. The airstrike's "concrete beats steel"
+  rule reuses `World.groundHeight` rather than inventing a second collision model, and the UAV reveal is a
+  map-layer query over the same bot array the AI uses.
+* **Endgame (5F).** `zone.ts` is pure geometry plus one shader; `gasmask.ts` and `revive.ts` are pure state
+  machines. `Player` owns both states because the mask costs movement and sway *inside* `update`, and the
+  gas grade is a pipeline uniform (`setGasGrade`) rather than a CSS overlay, so it survives a quality
+  change. The tension bed is scheduled, not looped: heartbeat cadence tightens with the lobby, footstep
+  ducking rides the ambience gain, and both stop the frame the match stops being tense.
+
+**Testability consequence.** Every rule above has a head-less suite (`insertion`, `economy`, `stations`,
+`contracts2`, `zone-final`, `gasmask`), and `scripts/soak.ts` drives each system for five full lifecycles
+with a printed "systems exercised" manifest — a zero in that table is a regression, not a rounding error.
+
+**Persistence proof.** `npm run db:roundtrip` runs real PostgreSQL (PGlite) with the app's own `profiles`
+DDL and writes settings through the route's own parser/merger, proving Wave I (`reticleScale`,
+`cameraShake`, `recoilScale`) and Wave II (`autoSkipInsertion`) survive jsonb, that the 400 path rejects
+malformed payloads without writing a row, and that legacy rows hydrate with defaults.
 
 ---
 
