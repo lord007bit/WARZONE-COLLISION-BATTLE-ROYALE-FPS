@@ -151,6 +151,9 @@ instead of failing:
 | `GET /api/leaderboard` | `200 { entries: [], offline: true }` |
 | `GET /api/health` | `503 { ok: false, configured: false }` |
 
+`GET /api/profile` requires `?id=`: a request without one is a `400` in both modes (the client
+always sends the id it generated on first launch).
+
 The client keeps a local profile id, callsign and settings in `localStorage`, so the game is
 fully playable. A finished match is rolled up locally with exactly the same function the API uses
 (`src/lib/progression.ts`), then queued in `localStorage` under `wc_match_queue` with a stable
