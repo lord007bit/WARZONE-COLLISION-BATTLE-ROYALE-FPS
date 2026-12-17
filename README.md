@@ -308,9 +308,11 @@ docs/
 | `player.ts` | Movement, collision, weapon state machine, recoil, heals, bleedout, ADS |
 | `bots.ts` | AI states (loot/rotate/engage/flee/heal/revive), three difficulty tiers, distance LOD |
 | `spatial.ts` | Typed uniform hash grid for proximity queries (+ the linear reference implementation) |
-| `loot.ts`, `vehicles.ts`, `zone.ts` | Loot rolls and the loot index, ground vehicles, collapsing safe zone |
+| `loot.ts`, `vehicles.ts`, `zone.ts` | Loot rolls and the loot index, contoured tactical truck and assault buggy, collapsing safe zone |
 | `audio.ts`, `audioAssets.ts` | The mix (buses, limiter, reverb, loops) and the optional recorded cues |
-| `viewmodel.ts`, `particles.ts`, `sky.ts`, `weather.ts` | First-person weapon animation, FX, sky and the seeded weather timeline |
+| `weaponModels.ts`, `firstPersonArms.ts`, `viewmodel.ts` | Parametric hero firearms for all nine weapons, gloved first-person arms, and the sway/ADS/recoil/reload animation that drives them |
+| `soldierRig.ts` | Articulated tactical soldiers (helmet, plate carrier, limbs, 3-D weapon) shared by 59 bots and every online peer |
+| `particles.ts`, `sky.ts`, `weather.ts` | Layered muzzle flashes, brass casings, tracers, surface-matched impacts, bullet-hole decals, explosions, sky and the seeded weather timeline |
 | `peers.ts`, `multiplayer.ts` | Peer rendering + the HTTP polling client |
 | `weaponsData.ts`, `types.ts`, `utils.ts` | Weapon/attachment data, shared types, math and collision primitives |
 | `placement.ts`, `contracts.ts`, `inventory.ts` | Pure ranking maths, contract definitions, backpack rules |
@@ -344,6 +346,36 @@ updates, HUD emitted at ~12 Hz, quality-scaled shadows/particles, no per-frame a
 the AI or camera path, and explicit disposal of renderer, listeners, timers and audio loops.
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains the layers, the match lifecycle and
 the measured budgets.
+
+### Weapons, soldiers, vehicles and effects (Phase 4B)
+
+Nothing the player looks at is a box any more. Weapons are generated parametrically in
+`weaponModels.ts`: each of the nine ids gets a chamfered upper/lower receiver, a ventilated or
+railed handguard, a lathed barrel with the right muzzle device, a contoured grip, the correct
+stock (buffer tube, folding wire, wooden AK, thumbhole), a curved/drum/box magazine, iron
+sights and — when the attachment is fitted — a red-dot, holo or magnified optic with a tinted
+lens. Parts are merged per material (metal/polymer/wood/rim/rubber/glass), so a hero weapon is
+eight to ten draw calls. `firstPersonArms.ts` adds the gloved hands and sleeves that hold it:
+four fingers and a thumb per hand wrap the grip and handguard, the support wrist carries a
+watch, and the reload animation moves the magazine, the support hand and the charging handle
+through their three stages.
+
+`bots.ts` and `peers.ts` render through `soldierRig.ts`: a human-proportioned rig with a helmet
+(rails, NVG mount, visor), balaclava, plate carrier with pouches and shoulder pads, backpack,
+articulated arms with gloves, trousers, shin guards and combat boots, holding a 3-D weapon that
+matches the bot's weapon class. All 59 bots and every peer share one geometry/material library
+and swap to a two-mesh silhouette past 90 m. `vehicles.ts` builds a contoured 4×4 and a
+roll-caged buggy with sloped hoods, bull bars, cargo beds, tinted glass, interiors, emissive
+lights and four independently spinning treaded wheels. `particles.ts` layers the muzzle flash
+(core sprite + crossed star quads, clamped light), ejects bounded brass, matches impacts to
+metal/concrete/dirt/armour, stamps a 48-slot ring buffer of bullet holes and builds explosions
+from a flash, an ember burst and two delayed smoke pulses.
+
+Lighting was recalibrated in the same pass (`weather.ts`, `sky.ts`, `pipeline.ts`,
+`materials.ts`): one ACES tone-map, one environment map, no `AmbientLight`, exposure
+0.80–0.90, environment intensity 0.28–0.40, a hemisphere key of 0.24–0.40 and a bloom threshold
+of 1.15 so only true HDR emissives glow. `scripts/tests/suites/lighting.test.ts` asserts those
+bands across all four weather presets.
 
 ### Quarantined rewrite (`src/engine/`, plus four unused components and `src/lib/rooms.ts`)
 

@@ -1,7 +1,7 @@
 # RECOVERY PLAN — WARZONE COLLISION: Battle Royale FPS
 
 **Companion documents:** `REPOSITORY_AUDIT.md` (findings, IDs), `COMPLETION_TRACKER.md` (status per feature), `PROJECT_INVENTORY.md` (files/systems).
-**Status: Phase 0, Phase 1, Phase 2A, Phase 2B and Phase 3 are COMPLETE (2026-12-17) — evidence in `COMPLETION_TRACKER.md` §0–§0.4. Phase 4 has not been started and remains an owner decision.**
+**Status: Phase 0, Phase 1, Phase 2A, Phase 2B, Phase 3 and the live-app Phase 4A/4B visual overhaul are COMPLETE (2026-12-17) — evidence in `COMPLETION_TRACKER.md` §0–§0.6. The optional v2 adoption gate in §6 below was NOT taken; the v2 tree stays quarantined.**
 **Golden rule for this plan: preserve the working `game/` architecture. Do not rewrite. Do not delete work. Quarantine, don't destroy.**
 
 ---

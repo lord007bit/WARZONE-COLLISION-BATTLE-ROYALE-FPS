@@ -76,7 +76,6 @@ export class SkyEnv {
   dome: THREE.Mesh;
   sun: THREE.DirectionalLight;
   hemi: THREE.HemisphereLight;
-  amb: THREE.AmbientLight;
   mat: THREE.ShaderMaterial;
   preset: WeatherPreset = WEATHERS.clear;
   /** Flattened, interpolatable form of the current condition (weather.ts). */
@@ -108,18 +107,24 @@ export class SkyEnv {
     this.dome.frustumCulled = false;
     scene.add(this.dome);
 
-    this.sun = new THREE.DirectionalLight(0xfff2d8, 2.6);
+    // The rig is one key light + a hemispheric fill + a *calibrated* HDRI bounce
+    // (see `weather.ts`). There is deliberately no ambient light: a constant
+    // white ambient on top of the IBL was one of the sources of the flat,
+    // over-bright look Phase 4B removed.
+    this.sun = new THREE.DirectionalLight(WEATHERS.clear.sunColor, WEATHERS.clear.sunIntensity);
     this.sun.castShadow = quality !== "low";
     scene.add(this.sun);
     scene.add(this.sun.target);
     this.applyShadowQuality(quality);
 
-    this.hemi = new THREE.HemisphereLight(0x9fc4e8, 0x54604a, 0.85);
+    this.hemi = new THREE.HemisphereLight(
+      WEATHERS.clear.hemiSky,
+      WEATHERS.clear.hemiGround,
+      WEATHERS.clear.hemiIntensity,
+    );
     scene.add(this.hemi);
-    this.amb = new THREE.AmbientLight(0xffffff, 0.12);
-    scene.add(this.amb);
 
-    scene.fog = new THREE.FogExp2(0xc3d8e2, 0.00085);
+    scene.fog = new THREE.FogExp2(WEATHERS.clear.fogColor, WEATHERS.clear.fogDensity);
   }
 
   /**
@@ -187,7 +192,11 @@ export class SkyEnv {
     this.hemi.groundColor.set(params.hemiGround);
     this.hemi.intensity = params.hemiIntensity;
     this.sun.color.set(params.sunColor);
+    // Exposure and the two IBL strengths are weather-driven: the HDRI is sky
+    // bounce, not a second key light, so it stays well under 0.5.
     renderer.toneMappingExposure = params.exposure;
+    this.scene.environmentIntensity = params.envIntensity;
+    this.scene.backgroundIntensity = params.bgIntensity;
     this.updateSun(new THREE.Vector3());
   }
 

@@ -41,6 +41,11 @@ import "./suites/loot.test";
 import "./suites/audio.test";
 import "./suites/world-visual.test";
 import "./suites/structures.test";
+import "./suites/lighting.test";
+import "./suites/weapons-viewmodel.test";
+import "./suites/soldier-rig.test";
+import "./suites/vehicles.test";
+import "./suites/vfx-pooling.test";
 
 // Optional filter: `npx tsx scripts/tests/run.ts spatial` runs one suite by name.
 const filter = process.argv[2]?.toLowerCase();

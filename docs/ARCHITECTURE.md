@@ -319,7 +319,59 @@ fetched from a CDN at runtime.
 
 ---
 
-## 13. Quarantine (v2)
+## 13. Actors and effects (Phase 4B)
+
+Phase 4A covered the world. Phase 4B covers everything that moves in front of it, and it is
+organised around one rule: **geometry and materials are built once and shared**.
+
+### Weapons
+
+`weaponModels.ts` generates a hero firearm from a `WeaponShape` table — receiver boxes, handguard
+vent patterns, barrel length, stock type, magazine type, muzzle device — and returns a
+`HeroWeapon { group, muzzle, mag, bolt, optic, geometries, length }`. Parts accumulate in a
+`GunKit` that buckets them by material slot (`metal`, `polymer`, `wood`, `accent`, `rubber`,
+`glass`), flattens every primitive to non-indexed triangles and merges each bucket into one
+buffer. The result is 8–10 meshes for a full rifle, and `dispose()` has an exact list of what to
+free.
+
+`firstPersonArms.ts` builds the two gloved hands the same way (one merge per material, six
+buffers) in a local space where the fingers curl towards −Z. `viewmodel.ts` owns the motion and
+the material set: it clones the world's PBR surfaces so camo tinting never mutates scenery
+materials, animates sway/bob/sprint tilt/ADS/recoil/equip, and runs the three-stage reload
+(magazine, support hand, charging handle) from one normalised clock. `weaponPreview.ts` reuses
+that same view model with `root.visible = false`, so the Armory cannot drift from the game.
+
+### Soldiers
+
+`soldierRig.ts` holds a process-wide `SoldierLibrary`: eleven merged part geometries (pelvis,
+torso, plate carrier + pouches + backpack, head, helmet, visor, upper arm, forearm + glove,
+thigh + knee pad, shin + boot, armband), twelve materials and one geometry per weapon class.
+`new SoldierRig(library, style)` costs only `Mesh` objects; a 60-bot lobby therefore uploads one
+copy of the soldier. The rig is a joint hierarchy (hips → spine → shoulders → elbows, hips →
+thighs → knees) posed by `update(dt, SoldierAnimation)`: exponential blends for crouch, aim,
+recoil, airborne, downed and dead, a stride phase driven by speed, and a two-mesh silhouette LOD
+past 90 m. `Bot` and `PeerRenderer` both drive it, so a `[HUMAN]` and an AI soldier are the same
+model.
+
+### Vehicles and effects
+
+`vehicles.ts` keeps the Phase 2 physics untouched and rebuilds only the model: a `VehicleKit`
+extrudes the side profiles (hood, cab, bed, tub) and merges per material, while each wheel is its
+own group (tread blocks + rim merged) so spin and steering are independent rotations. Every
+geometry and material is private to the vehicle and released in `dispose()`.
+
+`particles.ts` is a fixed set of pools — two point clouds, 48 tracers, 6 layered muzzle flashes,
+32 instanced casings, 48 instanced bullet holes, a bounded delayed-pulse queue — and a single
+`PointLight` whose intensity is clamped to `FLASH_MAX_INTENSITY`. Nothing in the firing path
+allocates, and `vfx-pooling.test.ts` fires 500 rounds plus 40 explosions and asserts the caps.
+
+Lighting lives in `weather.ts` (the numbers), `sky.ts` (the rig, with no `AmbientLight`) and
+`pipeline.ts` (exposure, environment intensity, bloom). `lighting.test.ts` is the guard rail:
+exposure 0.72–0.92, environment 0.24–0.46, hemisphere 0.15–0.5, bloom threshold 1.05–1.25.
+
+---
+
+## 14. Quarantine (v2)
 
 `src/engine/**`, `src/components/{Barracks,Gunsmith,Overlays,weaponIcon}.tsx` and
 `src/lib/rooms.ts` are an unfinished second-generation rewrite: a different state model, a

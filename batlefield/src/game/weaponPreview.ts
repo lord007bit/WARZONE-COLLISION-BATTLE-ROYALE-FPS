@@ -39,19 +39,25 @@ export class WeaponPreview {
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.2;
+    // Matches the daylight presets in `weather.ts` (0.72–0.92). The armory used
+    // to run at 1.2 with a 1.5 hemisphere, which is exactly the over-brightened
+    // look the playtest flagged: metal highlights clipped to white and the black
+    // polymer washed out to grey.
+    this.renderer.toneMappingExposure = 0.9;
     this.renderer.setClearColor(0x000000, 0);
 
     this.camera = new THREE.PerspectiveCamera(32, 16 / 9, 0.01, 20);
     this.camera.position.set(0, 0, 1.75);
     this.scene.add(this.camera);
 
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 1.5);
-    const key = new THREE.DirectionalLight(0xfff3d6, 2.6);
+    // Key/rim/fill scale with the exposure so the weapon still reads as sculpted
+    // metal instead of flattening into a silhouette.
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.6);
+    const key = new THREE.DirectionalLight(0xfff3d6, 1.9);
     key.position.set(2.4, 3, 2.6);
-    const rim = new THREE.DirectionalLight(0xffd23f, 1.4);
+    const rim = new THREE.DirectionalLight(0xffd23f, 0.9);
     rim.position.set(-2.6, 1.1, -2.2);
-    const fill = new THREE.DirectionalLight(0x4aa8ff, 0.9);
+    const fill = new THREE.DirectionalLight(0x4aa8ff, 0.55);
     fill.position.set(0, -2.2, 1.6);
     this.scene.add(hemi, key, rim, fill);
 
@@ -95,6 +101,11 @@ export class WeaponPreview {
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.05);
+    // Frame from the model's own length: the camera pulls back with the barrel,
+    // so the 1.45 m AWM and the 0.4 m P9 both fill the viewport.
+    const length = this.vm.weaponLength || maxDim;
+    this.camera.position.z = 0.85 + length * 0.55;
+    this.camera.updateProjectionMatrix();
     const target = def?.cls === "pistol" ? 0.55 : 1.15;
     const scale = target / maxDim;
     // Scale to fill the frame, then move the scaled centre onto the pivot:

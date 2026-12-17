@@ -26,6 +26,7 @@ import {
   type PeerWire,
   type Vec3Wire,
 } from "@/lib/netcode";
+import { SoldierRig, idleAnimation, soldierLibrary } from "./soldierRig";
 
 /** Live peer collider, consumed by the local hit test. */
 export interface PeerCollider {
@@ -41,15 +42,11 @@ export interface PeerCollider {
 interface PeerVisual {
   id: string;
   group: THREE.Group;
-  body: THREE.Mesh;
-  head: THREE.Mesh;
-  weapon: THREE.Mesh;
+  /** Articulated tactical soldier, geometry and materials shared process-wide. */
+  rig: SoldierRig;
   /** Nameplate sprite; `null` in a head-less environment (no canvas). */
   plate: THREE.Sprite | null;
   plateTexture: THREE.CanvasTexture | null;
-  bodyMaterial: THREE.MeshStandardMaterial;
-  headMaterial: THREE.MeshStandardMaterial;
-  weaponMaterial: THREE.MeshStandardMaterial;
   plateMaterial: THREE.SpriteMaterial | null;
   callsign: string;
   team: number;
@@ -61,11 +58,11 @@ interface PeerVisual {
   alive: boolean;
 }
 
-const FRIENDLY_COLOR = 0x9adf4a;
-const HOSTILE_COLOR = 0xff6a58;
-/** Torso height above the feet; peers stand on the terrain like bots do. */
-const TORSO_Y = 1.0;
-
+/**
+ * Team tint. Peers used to be one flat-coloured box each; the tint now selects a
+ * uniform variant from the shared soldier library, so `[HUMAN]` silhouettes read
+ * consistent with the AI soldiers standing next to them.
+ */
 /**
  * Canvas factory for the `[HUMAN]` nameplates.
  *
@@ -87,15 +84,15 @@ export class PeerRenderer {
   private scene: THREE.Scene;
   private readonly createCanvas: NameplateCanvasFactory;
   private visuals = new Map<string, PeerVisual>();
-  private torsoGeo = new THREE.BoxGeometry(0.54, 1.12, 0.34);
-  private headGeo = new THREE.SphereGeometry(0.19, 10, 8);
-  private weaponGeo = new THREE.BoxGeometry(0.09, 0.11, 0.72);
-  private legGeo = new THREE.BoxGeometry(0.46, 0.62, 0.3);
   private disposed = false;
+  /** Last interpolation step, reused to derive a peer's walking speed. */
+  private readonly lastPos: Vec3Wire = { x: 0, y: 0, z: 0 };
   /** Reused sample so `update` never allocates per peer (task 3.3). */
   private readonly sampleScratch: Vec3Wire = { x: 0, y: 0, z: 0 };
   /** Cached collider list, refreshed whenever a peer moves or leaves. */
   private colliderCache: PeerCollider[] = [];
+  /** Reused animation state, so a 60 Hz update allocates nothing per peer. */
+  private readonly animScratch = idleAnimation();
 
   constructor(scene: THREE.Scene, createCanvas: NameplateCanvasFactory = domCanvas) {
     this.scene = scene;
@@ -157,21 +154,14 @@ export class PeerRenderer {
   }
 
   private createVisual(peer: PeerWire, friendly: boolean): PeerVisual {
-    const color = friendly ? FRIENDLY_COLOR : HOSTILE_COLOR;
-    const bodyMaterial = new THREE.MeshStandardMaterial({ color, roughness: 0.7, metalness: 0.15 });
-    const headMaterial = new THREE.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.55, metalness: 0.2 });
-    const weaponMaterial = new THREE.MeshStandardMaterial({ color: 0x15181c, roughness: 0.4, metalness: 0.6 });
-
-    const group = new THREE.Group();
-    const body = new THREE.Mesh(this.torsoGeo, bodyMaterial);
-    body.position.y = TORSO_Y;
-    const legs = new THREE.Mesh(this.legGeo, bodyMaterial);
-    legs.position.y = 0.31;
-    const head = new THREE.Mesh(this.headGeo, headMaterial);
-    head.position.y = 1.71;
-    const weapon = new THREE.Mesh(this.weaponGeo, weaponMaterial);
-    weapon.position.set(0.22, 1.18, -0.42);
-    group.add(body, legs, head, weapon);
+    // A peer is a real soldier: same rig as the bots, but always carrying the
+    // `[HUMAN]` nameplate and a friendly/hostile uniform tint.
+    const rig = new SoldierRig(soldierLibrary(), {
+      uniform: friendly ? 0 : 1,
+      friendly,
+    });
+    rig.setWeaponClass("ar");
+    const group = rig.group;
 
     // Nameplate: a canvas sprite, always camera facing, `[HUMAN]` prefixed.
     const canvas = this.createCanvas(256, 56);
@@ -201,14 +191,9 @@ export class PeerRenderer {
     const visual: PeerVisual = {
       id: peer.id,
       group,
-      body,
-      head,
-      weapon,
+      rig,
       plate,
       plateTexture,
-      bodyMaterial,
-      headMaterial,
-      weaponMaterial,
       plateMaterial,
       callsign: peer.callsign,
       team: peer.team,
@@ -224,9 +209,7 @@ export class PeerRenderer {
 
   private removeVisual(id: string, visual: PeerVisual) {
     this.scene.remove(visual.group);
-    visual.bodyMaterial.dispose();
-    visual.headMaterial.dispose();
-    visual.weaponMaterial.dispose();
+    visual.rig.dispose();
     visual.plateMaterial?.dispose();
     visual.plateTexture?.dispose();
     visual.group.clear();
@@ -258,10 +241,22 @@ export class PeerRenderer {
         visual.group.position.set(next.x, next.y, next.z);
         visual.group.rotation.y = lerpYaw(visual.group.rotation.y, visual.targetYaw, alpha);
       }
-      // A downed peer tips over; the pivot is the feet, so this reads correctly.
-      const tiltTarget = visual.downed ? -1.25 : 0;
-      visual.group.rotation.x = visual.group.rotation.x + (tiltTarget - visual.group.rotation.x) * Math.min(1, dt * 6);
-      visual.weapon.rotation.x = Math.max(-0.9, Math.min(0.9, visual.targetPitch));
+      // The rig owns the pose: speed drives the stride, `downed`/`alive` drive
+      // the bleed-out and the collapse, and the network pitch tilts the head.
+      const speed = Math.hypot(visual.target.x - this.lastPos.x, visual.target.z - this.lastPos.z) / Math.max(dt, 1e-3);
+      this.lastPos.x = visual.target.x;
+      this.lastPos.y = visual.target.y;
+      this.lastPos.z = visual.target.z;
+      const anim = this.animScratch;
+      anim.speed = Math.min(12, speed);
+      anim.grounded = true;
+      anim.crouch = 0;
+      anim.aim = Math.max(0, Math.min(1, -visual.targetPitch * 2));
+      anim.firing = 0;
+      anim.airborne = false;
+      anim.downed = visual.downed;
+      anim.dead = !visual.alive;
+      visual.rig.update(dt, anim);
       visual.group.visible = visual.alive;
     }
     this.refreshColliders();
@@ -320,9 +315,5 @@ export class PeerRenderer {
     for (const [id, visual] of this.visuals) this.removeVisual(id, visual);
     this.visuals.clear();
     this.colliderCache = [];
-    this.torsoGeo.dispose();
-    this.headGeo.dispose();
-    this.weaponGeo.dispose();
-    this.legGeo.dispose();
   }
 }
