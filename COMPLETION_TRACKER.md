@@ -16,6 +16,43 @@ after 5F is the gate, per the plan's cadence rule.
 
 ---
 
+## 0.6 Wave III — Elevation phases 5G.0, 5G, 5H (applied 2026-12-17)
+
+Scope executed: **Brightness Regression Fix (5G.0) → 5G → 5H**, continuously, one clean commit per
+phase, full gate at every boundary. **No Wave IV work was started** (`5I` onward is untouched).
+
+| Phase | Commit | Player-visible result |
+|---|---|---|
+| 5G.0 — Brightness regression | `3bba8d6` | Wave II whiteout root-caused (additive gas rings + a full-alpha cloud deck the camera sat inside), re-calibrated grade in every weather, Brightness slider 0.70–1.20 that persists, `lighting` suite widened to pin exposure/sun/hemi/env/bloom/vignette/pass order per tier |
+| 5G — Landmarks & living world | `ce4da26` | Ten nameable POIs from 500 m (each with one animated signature) through merged-per-material, distance-LOD geometry, plus a pooled `AmbientDirector`: drifting clouds, bird boids, dust devils, horizon tracers and rain lightning clamped to +2.4 sun |
+| 5H — Interiors, wetness, information layer | `79a03d1` | Hinged doors (open/close/kick, non-trapping clearance), 3-stage breakable glass with pooled shards, ladders into 5B's movement, humming loot chests, 3-hop barrel chains; rain darkening + slope puddles + ripples clamped away from specular blowout; map contours/footprints/19 named sub-areas; four-intent ping wheel with pooled world markers, distance read-out, occlusion fade and solo-safe sync |
+
+### Verification at the 5H boundary (exact commands, run in `batlefield/`)
+
+| Command | Result |
+|---|---|
+| `npx tsc --noEmit` | **exit 0, zero output** |
+| `npx eslint .` | **exit 0, zero output** (0 errors / 0 warnings) |
+| `npm test` | **522/522 checks across 47 suites** — includes the new `landmarks`, `ambient`, `interiors`, `wetness` and `pings` suites and the widened `lighting` suite |
+| `npm run test:soak` | **276,395/276,395 across 5 lifecycles**, 34-counter manifest (adds `interiorTicks`, `interiorDoors`, `glassShatters`, `ladderClimbs`, `chestSearches`, `barrelChains`, `wetnessFrames`, `pingPlaces`, `pingProjects`, `contourLines`, `buildingFootprints`, `subAreaChecks`), 0 leaks / 0 NaN |
+| `npm run db:roundtrip` | **52/52** on real PostgreSQL (PGlite): the 5G.0 Brightness/Exposure setting **and** the 5H Ping keybind persist, 11 malformed payloads rejected (the 400 path), pre-3.5/unknown-key/NULL rows hydrate |
+| `env -u DATABASE_URL npx next build` | **exit 0** — same 7 routes as Phase 3 |
+
+### Feature-matrix entries this wave changed
+
+| Brief item | Before Wave III | After Wave III |
+|---|---|---|
+| POI readability | generic blocks, one silhouette | ten unmistakable landmarks with animated signatures, legible from 500 m |
+| Living world | static sky | pooled clouds/birds/dust/tracers/lightning, ambient ≤ 3 draws |
+| Interiors | props only | doors, breakable glass, ladders, chests and barrel chains are *fightable* |
+| Weather response | sky + fog only | surfaces darken and polish, puddles form in low ground, ripples ride them |
+| Tactical map | rings and POI names | contours, building footprints, 19 named sub-areas |
+| Comms | none | four-intent ping wheel, world markers, distance/occlusion read-out, squad + solo |
+| Brightness control | none (regression) | slider 0.70–1.20 with a calibration that cannot whiteout |
+| Lobby / armory / progression | partial | **unchanged this wave** (5L owns it) |
+
+---
+
 ## 0.5 Wave II — Elevation phases 5D–5F (applied 2026-12-17)
 
 Scope executed: **5D → 5E → 5F**, continuously, one clean commit per phase, full gate at every

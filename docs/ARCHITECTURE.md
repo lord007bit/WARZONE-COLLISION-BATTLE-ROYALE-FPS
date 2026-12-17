@@ -428,6 +428,45 @@ malformed payloads without writing a row, and that legacy rows hydrate with defa
 
 ---
 
+## 13.6 Landmarks, living world, interiors and pings (Wave III)
+
+Wave III keeps the same shape — a pure rule module decides, `Game` orchestrates, React renders — and adds
+the first systems whose *budget* is part of their contract.
+
+* **Landmarks (5G).** `landmarks.ts` builds each POI from boxes/cylinders merged per material, exposes a
+  `LANDMARKS` table (id, position, height, silhouette radius) and returns the merged/dynamic counts that
+  `landmarks.test.ts` and the soak assert. Animation is distance-gated by `animationRange` (320–520 m), so
+  a far POI costs one draw and zero CPU; the signature silhouette is what the player reads from 500 m.
+* **Living world (5G).** `ambient.ts` is a director, not a pile of effects: clouds, birds, dust and tracers
+  are pooled instanced meshes (≤ 3 draws at high), and lightning is capped at `+2.4` sun and requires rain
+  > 0.35, so it can never stick bright — the 5G.0 regression is now a *test*, not a memory.
+* **Interiors (5H).** `interiors.ts` holds the rules (`DOOR`, `GLASS`, `LADDER`, `CHEST`, `BARREL`) and
+  `InteriorSet` holds the meshes. `Game` routes interactions: `binds.use` kicks a door, `tryPickup()` asks
+  `InteriorSet.nearest()` first, bullets call `breakGlass()`, explosions call `chainBarrels()`. The door
+  rule is a *clearance contract* rather than an angle: past `DOOR.blockAngle` the frame always offers
+  `DOOR.clearance`, so a door can never trap a player.
+* **Wetness (5H).** `wetness.ts` is stepped from the weather each frame (`stepWetness`), and
+  `Materials.applyWetness` rewrites roughness/albedo from a stored `dry` snapshot — always recomputed from
+  dry, never accumulated, so a thousand rainy frames cannot drift a surface. Water may only polish: the
+  pass cannot raise roughness, which is what keeps 5G.0's whiteout from coming back through the back door.
+* **Information layer (5H).** `cartography.ts` is pure (contours from `terrainHeight`, footprints from
+  colliders, `SUB_AREAS`); `Game.drawMap` paints it under the zone rings. `lib/pings.ts` owns the pings:
+  the engine projects them into a pooled `MarkerReadout[]` in the HUD state, `WorldMarkers.tsx` renders at
+  most `PING.maxProjected` chips keyed by id, and `PingWheel.tsx` is driven by `hud.pingKind` so keyboard
+  and mouse cannot disagree. `syncPings(peers ≤ 0)` is a no-op, which is how solo play stays a clean
+  local-only mode on the same code path.
+
+**Testability consequence.** New head-less suites `landmarks`, `ambient`, `interiors`, `wetness`, `pings`
+run without a renderer or a browser; the soak drives every one of them for five lifecycles and prints the
+counts (interior ticks, glass shatters, ladder climbs, chest searches, barrel chains, wetness frames, pings
+placed/projected, contour lines, footprints, sub-area checks).
+
+**Brightness discipline (5G.0).** `lighting.ts` is the single source of truth for exposure, sun/hemi/env/bg,
+bloom and the per-tier composer plan; `lighting.test.ts` pins every number and the additive sources that
+caused the Wave II whiteout (gas wall, cloud deck) are asserted to stay inside their alpha/luma budgets.
+
+---
+
 ## 14. Quarantine (v2)
 
 `src/engine/**`, `src/components/{Barracks,Gunsmith,Overlays,weaponIcon}.tsx` and
