@@ -1,0 +1,216 @@
+# PROJECT INVENTORY — WARZONE COLLISION: Battle Royale FPS
+
+Snapshot of everything that exists at commit `d4925fe` (branch `arena/de0638a4-warzone-collision-battle-royal`).
+Line counts measured with `wc -l`; reachability measured with an import-graph script from `page.tsx`/`layout.tsx`/API routes.
+
+- **Tracked files:** 68 (all in one commit; no branches, tags, migration files, tests, assets or lockfile)
+- **Source files:** 57 `.ts`/`.tsx`, **24,572 lines**
+- **Reachable:** 31 files / 8,470 lines (34.5 %)
+- **Unreachable (dead):** 26 files / 16,102 lines (65.5 %)
+- **Binary/media assets:** **none** (no `public/`, no images, no audio, no 3D models — everything is generated in code)
+- **Node modules / lockfile:** not committed (`.gitignore` does not exist)
+
+---
+
+## 1. Root
+
+| Path | Lines | Purpose | Status |
+|---|---|---|---|
+| `Prompt` | 40 | The original brief given to the previous agent (untracked name variant of `prompt.txt`) | reference |
+| `README.md` | 2 | "first-person military battle royale game." | ❌ insufficient |
+| `error msg shown just before leaving this repo incomplete` | — | Verbatim bash script + output of the final verification run (a `psql \x27` quoting failure, not a compiler error) | forensic evidence |
+| `REPOSITORY_AUDIT.md` | new | This audit's findings | ✅ added by audit |
+| `RECOVERY_PLAN.md` | new | Ordered recovery roadmap | ✅ added by audit |
+| `COMPLETION_TRACKER.md` | new | Feature status matrix | ✅ added by audit |
+| `PROJECT_INVENTORY.md` | new | This file | ✅ added by audit |
+
+> Note: the app lives in `batlefield/` (misspelled). It is the Next.js project root; every command must be run there.
+
+---
+
+## 2. Application shell (`batlefield/src/app`)
+
+| Path | Lines | Purpose | Status |
+|---|---|---|---|
+| `layout.tsx` | 31 | Root layout, metadata, `next/font/google` (Black Ops One + Rajdhani) | 🟡 Google Fonts needed at build (B-5) |
+| `page.tsx` | 5 | Renders `<GameApp />` | ✅ |
+| `globals.css` | 345 | Tailwind v4 import + custom military-UI classes (`panel`, `clip-corner`, `btn-deploy`, `scanlines`, `vignette`, `level-ring`, `compass-strip`, …) | ✅ (61,999 B compiled) |
+| `api/health/route.ts` | 14 | `SELECT 1` probe | ✅ |
+| `api/profile/route.ts` | 57 | GET profile + last 8 matches; POST upsert callsign/settings | 🟡 no auth (S-1/S-3) |
+| `api/matches/route.ts` | 66 | Persist match, roll up XP/level/aggregates | 🟠 deaths always +1 (A-4), drops extra stats (A-5) |
+| `api/multiplayer/route.ts` | 157 | Room CRUD: `list/poll` (GET), `create/join/quickmatch/leave/ready/config/start/sync` (POST) | ✅ backend verified |
+| `api/leaderboard/route.ts` | **1** | **empty file** | ❌ 405 (A-1) |
+| `api/rooms/[code]/sync/route.ts` | **1** | **empty file** | ❌ 405 (A-2) |
+
+---
+
+## 3. Live UI components (`src/components`, reachable)
+
+| Path | Lines | Role | Notes |
+|---|---|---|---|
+| `GameApp.tsx` | 366 | App shell: canvas + engine lifecycle, event bus → React state, profile/settings persistence, pause overlay, map toggle | 1 lint error `react-hooks/refs` (U-6); offline XP gap (A-8) |
+| `Lobby.tsx` | 236 | Pre-match: mode select (SOLO/DUO/SQUAD), callsign edit, level ring, stats grid, last-8 history, AI disclosure | no armory/career/online tabs |
+| `Hud.tsx` | 357 | In-match HUD: minimap, zone timer, compass strip, ammo/weapon slots, health/armor/plates/meds, contracts, teammates, spectate label | display-only |
+| `MapOverlay.tsx` | 67 | Full-screen tactical map canvas + legend | redraws at 300 ms |
+| `EndScreen.tsx` | 90 | Victory/defeat, stats grid, XP breakdown, level bar, REDEPLOY/LOBBY | no headshot/contract/revive stats |
+| `SettingsModal.tsx` | 106 | Sensitivity, FOV, master/SFX volume, quality, weather, invert-Y | no keybinds; DB round-trip broken |
+
+### Orphan components (unreachable, uncompilable — v2)
+
+| Path | Lines | Role | Blocking errors |
+|---|---|---|---|
+| `Overlays.tsx` | 553 | v2 HUD/buy station/inventory/death card/match-end | 32 |
+| `Gunsmith.tsx` | 420 | v2 3D weapon customiser with camos/attachments | 20 |
+| `Barracks.tsx` | 200 | v2 career + leaderboard screen | 6 |
+| `weaponIcon.tsx` | 22 | SVG-ish weapon class icon helper | unused; imported as `./WeaponIcon` (case mismatch) |
+
+---
+
+## 4. v1 game engine (`src/game`, reachable, **0 type errors**)
+
+| Path | Lines | Responsibilities | Notable contents |
+|---|---|---|---|
+| `game.ts` | 1,616 | Master orchestrator: renderer/camera, input, phases (`menu/infil/drop/combat/spectate/victory/defeat`), match setup, bots/grenades/zone/supply/skirmish updates, damage + kill resolution, revive, vehicles, HUD emission, tactical map drawing, audio hooks | ⚠️ placement bug (G-1), contract noop (G-5) |
+| `world.ts` | 1,077 | Island generation: terrain heightfield, 10 POIs, roads, buildings (merged), bunker pit, trees/bushes (instanced), loot/vehicle spawn tables, explosives, tactical map canvas | `MAP_SIZE=1200`, `ISLAND_R=555`, `POIS[10]` |
+| `bots.ts` | 680 | Bot AI: `BotState` (drop/loot/rotate/engage/flee/heal/revive/follow/dead), 3 difficulty tiers, sensors/hooks, squad logic | 59 bots per match |
+| `player.ts` | 482 | Movement, collision, weapon state machine, recoil/spread, ADS, reload, heals, bleedout, chute, vehicle mount, ammo reserve | starts with common `p9` |
+| `audio.ts` | 426 | Procedural WebAudio engine: ~25 SFX + 4 loops (wind/rain/engine/plane), 3D panning, volume buses | **no audio assets used** |
+| `particles.ts` | 411 | GPU-friendly particle FX: muzzle flashes, tracers, blood, impacts, rain, smoke, explosions | quality-scaled |
+| `loot.ts` | 311 | Loot rolls (rarity table, weighted weapons/attachments/ammo/meds), crates, supply drops, world meshes, pickup queries | 8-entry loot pool; crates give `acrx`/`awm` |
+| `viewmodel.ts` | 284 | First-person weapon model builder + sway/bob/recoil/reload/ADS animation, muzzle world position | per-weapon assembly |
+| `weaponsData.ts` | 269 | 9 weapon defs (damage/headMult/rpm/mag/reload/auto/pellets/spread/recoil/falloff/zoom/moveMult/bulletSpeed/rarityDmgBonus), 8 attachments, pools, `magSizeWith`, `opticZoom`, caliber names | executed & verified |
+| `types.ts` | 251 | `GamePhase`, `SquadMode`, `Rarity`, `WeaponDef`, `LootSpec`, `HudState`, `MatchEndStats`, `SettingsData`, `UIEvent`, `UiInventoryItem` | `inventory` event declared but unused |
+| `vehicles.ts` | 236 | 2 vehicle kinds (truck/buggy): hull physics, steering, boost, damage, camera modes | no heli/boat |
+| `sky.ts` | 212 | Sky dome, sun/moon, 5 weather presets (`clear/dusk/rain/fog` + config), fog/light grading | weather fixed per match |
+| `zone.ts` | 139 | 7-phase safe zone: wait/shrink timers, radius interpolation, gas DPS, wall mesh | executed: ends r=2 m @374 s |
+| `utils.ts` | 184 | Math/RNG (`mulberry32`), vectors helpers, `raySphere`, `rayAABB`, `dist2d`, `weightedPick`, `fmtTime`, `uuid` | linear scans (no spatial hash) |
+
+---
+
+## 5. v2 engine (`src/engine`, unreachable, 331 errors)
+
+| Path | Lines | Intended role | State |
+|---|---|---|---|
+| `game.ts` | 2,524 | `WarzoneGame`: full rewrite with loadouts, killstreaks, buy stations, MP peers, overlays | 254 errors; imports 24 nonexistent symbols |
+| `world.ts` | 1,784 | Richer world + buy/contract spawns + colliders | `buyStations`, `collidersNear` referenced elsewhere do not exist here |
+| `textures.ts` | 989 | Material library, camo textures, tiled boxes, `MeshBatcher` | missing `makeMuzzleStarTexture`, `makeSmokeTexture` used by particles |
+| `weapons.ts` | 782 | 10 weapons (m4a1/ak103/acrx/mp5k/fennec/m870/m249/mk14/ax50/x16), 13 attachments, 6 camos, perks, operators, buy catalog, loadouts | superset of v1 data model |
+| `player.ts` | 764 | Richer player controller | consumers expect fields it lacks (`action*`, `stats`, `killstreak`) |
+| `viewmodel.ts` | 764 | New viewmodel | duplicates `weaponMesh.ts` |
+| `bots.ts` | 647 | New bot AI | missing `OperatorRig`, `makeOperatorRig`, `SQUAD_COLORS` |
+| `audio.ts` | 638 | New audio engine (`AudioEngine`, `audio`) | missing `sound` alias used by consumers |
+| `entities.ts` | 619 | **Older** entity system (LootItem/LootCrate/AirDrop/Vehicle/EntityManager) | 12 errors (stale imports) |
+| `fx.ts` | 569 | **Older** FX manager (`FXManager`) | duplicates `particles.ts` |
+| `atmosphere.ts` | 593 | Day/night + weather controller | duplicates `sky.ts` |
+| `loot.ts` | 549 | **Newer** loot system (`LootManager`, `BuyStationEntity`, `ContractTablet`) | coexists with `entities.ts` |
+| `types.ts` | 509 | Extended type model (loadouts, camos, inventory, spectate, MP peer) | **behind** `game.ts` (missing `banner`/`toast` events, `HudSnapshot`, …) |
+| `terrain.ts` | 501 | Terrain heightfield, POIs, bunkers, roads, tactical map | missing `isUnderground` |
+| `particles.ts` | 437 | **Newer** `EffectsSystem` | stale texture/utility imports |
+| `weaponMesh.ts` | 426 | Weaponsmith-grade mesh builder (`BuiltWeapon`, `buildWeaponMesh`) | missing `CamoId`; `WeaponDef.defaultOptic` |
+| `sky.ts` | 409 | `SkySystem` + presets (incl. rejected `"overcast"`) | conflicts with own `WeatherKind` |
+| `math.ts` | 352 | RNG/noise, AABB, ramps, raycasts, `SpatialHash`, pick helpers | **missing** `makeId`, `distPointToSegment` |
+| `characters.ts` | 252 | Soldier rigs + procedural animation | unused elsewhere |
+| `vehicles.ts` | 275 | `VehicleManager` + specs | duplicates `entities.ts` vehicle |
+| `zone.ts` | 195 | `Circle`, `Zone` | consumers expect `SafeZone` |
+| **Total** | **12,054** | plus `engine/game.ts` (2,524) = **14,578** | |
+
+Also dead: `src/lib/rooms.ts` (330) — an older room backend superseded by `mpServer.ts`.
+
+---
+
+## 6. Backend services (`src/lib`, `src/db`)
+
+| Path | Lines | Purpose | Status |
+|---|---|---|---|
+| `lib/mpServer.ts` | 276 | In-memory multiplayer store: `MpRoom`/`MpPlayer`/`MpEvent`, `pruneRooms`, `serializeRoom`, `listRooms`, `getRoom`, `createRoom`, `joinRoom`, `quickMatch`, `pushEvent`; rooms live in `globalThis.__wcMpStore` | ✅ used by `/api/multiplayer`, verified live |
+| `lib/rooms.ts` | 330 | Older equivalent (`RoomRecord`, `NetPlayerState`, `summarizeRoom`, `leaveRoom`) | ❌ dead |
+| `db/index.ts` | 24 | `pg` Pool + drizzle, dev-time singleton on `globalThis` | throws if `DATABASE_URL` missing (B-6) |
+| `db/schema.ts` | 43 | `profiles` (id, callsign, level, xp, kills, deaths, wins, top_fives, matches_played, damage_dealt, best_placement, settings jsonb, timestamps) and `matches` (uuid, profile_id FK cascade, mode, placement, kills, damage, won, duration_sec, created_at) | no headshots/contracts/revives/accuracy |
+
+---
+
+## 7. API surface (as implemented)
+
+| Method | Route | Body / query | Behaviour |
+|---|---|---|---|
+| GET | `/api/health` | — | `{ok:true}` or 500 |
+| GET | `/api/profile` | `?id=` | `{profile, history[]}` or `{profile:null, history:[], offline:true}` |
+| POST | `/api/profile` | `{id, callsign?, settings?}` | upsert, returns profile |
+| POST | `/api/matches` | `{profileId, mode, placement, kills, damage, won, durationSec, xpGained}` | insert + XP/level/aggregate rollup, returns profile |
+| GET | `/api/leaderboard` | — | **405 (empty file)** |
+| GET | `/api/multiplayer` | `?action=list` \| `?action=poll&code=&playerId=&since=` | room list / room+events |
+| POST | `/api/multiplayer` | `{action: create\|join\|quickmatch\|leave\|ready\|config\|start\|sync, …}` | room lifecycle + state sync |
+| GET | `/api/rooms/[code]/sync` | — | **405 (empty file)** |
+
+Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No live caller for multiplayer or leaderboard** — those exist only in dead `engine/game.ts`.
+
+---
+
+## 8. Configuration files
+
+| File | State | Notes |
+|---|---|---|
+| `package.json` | 🟠 | name `nextjs-postgresql-template`; scripts `dev/build/start/lint/typecheck`; no `test`; no `engines` |
+| `next.config.js` | ❌ | **TypeScript syntax in `.js`** → build cannot load config (B-1) |
+| `tsconfig.json` | 🟡 | strict, `@/*` alias, includes `**/*.ts(x)` → therefore compiles dead v2 (B-3) |
+| `drizzel.config.json` | ❌ | **misspelled** (`drizzle.config.json` expected), hardcoded DB URL with password (B-6, S-5) |
+| `eslint.config.mjs` | ✅ | flat config, `eslint-config-next/core-web-vitals`, ignores `.next/out/build` |
+| `postcss.config.mjs` | ✅ | `@tailwindcss/postcss` |
+| `.gitignore` | ⛔ | **missing** |
+| `.env` / `.env.example` | ⛔ | **missing**; `DATABASE_URL` required and undocumented |
+| `smoke.mjs` | 🟡 | Playwright walkthrough: lobby → deploy → jump → chute → land → move/shoot → map → midgame; writes `/tmp/shot-*.png`; exits non-zero on console errors. **Not a test suite**, needs a browser |
+
+---
+
+## 9. Dependencies
+
+**Runtime (8):** `next 16.4.6` (App Router + Turbopack), `react 19.2.6`, `react-dom 19.2.6`, `three ^0.187.0` (+`@types/three ^0.187.0`), `drizzle-orm 0.45.2`, `pg 8.20.0`, `lucide-react ^1.91.0`, `dotenv 17.3.1` *(unused)*.
+
+**Dev (11):** `typescript 5.9.3`, `@types/node 22.19.15`, `@types/react 19.2.14`, `@types/react-dom 19.2.3`, `@types/pg 8.18.0`, `eslint 9.39.4`, `eslint-config-next 16.4.6`, `tailwindcss 4.1.17`, `@tailwindcss/postcss 4.1.17`, `postcss 8.5.23`, `drizzle-kit 0.31.10`, `playwright ^1.66.0`.
+
+**Observations:** exact pins for the framework, caret ranges for `three`/`lucide-react`/`playwright`; no lockfile committed; `playwright` present but no test script; `dotenv` unused; `@types/three` may shadow three's bundled types.
+
+---
+
+## 10. Generated content (no asset files)
+
+| Category | How it is produced | Where |
+|---|---|---|
+| Terrain, roads, water | heightfield + `mergeGeometries` | `game/world.ts` |
+| Buildings, windows, props | box/cylinder geometry with merged buffers | `game/world.ts:400-700` |
+| Trees, bushes | `InstancedMesh` | `game/world.ts:1043-1055` |
+| Sky, sun, stars, fog | procedural dome + shader-ish materials | `game/sky.ts` |
+| Textures/materials | canvas-generated | `engine/textures.ts` (v2 only; v1 uses flat materials) |
+| Weapons (3D) | per-part mesh assembly | `game/viewmodel.ts`, `engine/weaponMesh.ts` |
+| All audio | WebAudio oscillators/noise buffers | `game/audio.ts` |
+| Map art | 2D canvas painting | `game.drawMap()` |
+| Icons | `lucide-react` | throughout |
+
+There is **no image, audio, font, model or video file in the repository** — so there are no missing-asset 404s to fix, and no asset pipeline to repair. This also means the brief's "realistic sound" cannot exceed procedural synthesis until assets are introduced (decision D4).
+
+---
+
+## 11. Environment & runtime requirements
+
+| Requirement | Details |
+|---|---|
+| Node | 22.x used for the audit (`.nvmrc` absent) |
+| PostgreSQL | required by `src/db/index.ts`; schema must be pushed via drizzle (currently broken by config filename) |
+| `DATABASE_URL` | required env var; nothing documents it |
+| Network at build | Google Fonts (`next/font/google`) |
+| Browser | WebGL2 + pointer lock + Web Audio; no fallbacks implemented (G-3, G-11) |
+| Deployment | any Node host for Next; room state is per-process memory |
+
+---
+
+## 12. Verification artifacts from this audit
+
+| What | Where |
+|---|---|
+| Type-check output (331 errors) | `/tmp/tsc.txt` (sandbox only) |
+| Reachability script | `/tmp/reach.mjs` (sandbox only) |
+| Isolated build/test copy (config fixed, fonts stubbed, v2 excluded) | `/tmp/audit/b`, `/tmp/audit/b2` (sandbox only) |
+| Dev-server probes | HTTP 3010, isolated copy |
+| Logic harness (weapons/zone/terrain/utils) | `logic-test.ts` in the isolated copy |
+
+None of these artifacts are committed; the repository contains only the four audit documents as additions.
