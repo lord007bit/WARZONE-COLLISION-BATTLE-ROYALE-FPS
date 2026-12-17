@@ -17,6 +17,7 @@ import {
   applySettingsPatch,
   parseSettingsPatch,
   sanitizeSettings,
+  settingsEqual,
 } from "../../../src/lib/settings";
 import { DEFAULT_KEYBINDS } from "../../../src/lib/keybinds";
 import { HUD_PALETTES } from "../../../src/lib/accessibility";
@@ -268,6 +269,38 @@ test("shake, reticle and recoil are validated on both paths", () => {
   assert.equal(repaired.cameraShake, 1.5);
   assert.equal(repaired.reticleScale, 0.6);
   assert.equal(repaired.recoilScale, 1, "a non-finite value falls back to the default");
+});
+
+section("Phase 5G.0 brightness");
+
+test("the brightness slider is validated on both paths and defaults to 100 %", () => {
+  assert.equal(DEFAULT_SETTINGS.exposure, 1);
+  // Strict: the documented 0.70–1.20 range is the contract.
+  const good = parseSettingsPatch({ exposure: 1.2 });
+  assert.equal(good.ok, true);
+  if (good.ok) assert.deepEqual(good.value, { exposure: 1.2 });
+  for (const bad of [{ exposure: 1.21 }, { exposure: 0.69 }, { exposure: Number.NaN }, { exposure: "1" }]) {
+    assert.equal(parseSettingsPatch(bad).ok, false, `${JSON.stringify(bad)} must be rejected`);
+  }
+  // Lenient: an out-of-range or corrupt row clamps/falls back instead of failing.
+  assert.equal(sanitizeSettings({ exposure: 5 }).exposure, 1.2);
+  assert.equal(sanitizeSettings({ exposure: 0 }).exposure, 0.7);
+  assert.equal(sanitizeSettings({ exposure: Number.NaN }).exposure, 1);
+});
+
+test("a pre-5G profile hydrates to 100 % brightness", () => {
+  // Literally the row a Phase 4 client wrote: no `exposure` key at all.
+  const legacy = { sensitivity: 2, fov: 95, quality: "high", weather: "rain", invertY: false };
+  assert.equal(sanitizeSettings(legacy).exposure, 1);
+  // ... and it is still accepted as a patch without resetting the setting.
+  const patch = parseSettingsPatch(legacy);
+  assert.equal(patch.ok, true);
+  if (patch.ok) assert.equal("exposure" in patch.value, false);
+  // `settingsEqual` must notice a brightness change, or the engine never rebinds.
+  assert.equal(
+    settingsEqual(DEFAULT_SETTINGS, { ...DEFAULT_SETTINGS, exposure: 1.05 }),
+    false,
+  );
 });
 
 test("the 5A keybinds survive a round trip and old maps still hydrate", () => {

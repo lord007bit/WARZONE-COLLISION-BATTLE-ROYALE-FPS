@@ -5,6 +5,7 @@
 import type { WeatherSetting } from "./weather";
 import type { AdsMode, CalloutKind, ColorblindMode } from "@/lib/accessibility";
 import { defaultKeybinds, type Keybinds } from "@/lib/keybinds";
+import type { PingKind } from "@/lib/pings";
 
 export type GamePhase =
   | "menu"
@@ -271,6 +272,35 @@ export interface HudState {
   insertion: InsertionReadout | null;
   /** Drop point chosen on the map before the jump, in world XZ. */
   dropPoint: DropPoint | null;
+  // ---- Phase 5H: interiors, wetness and pings ----
+  /** Interaction prompt for a door/window/ladder/chest in reach (or null). */
+  interiorPrompt: string | null;
+  /** Live ping markers, already projected to screen space. */
+  markers: MarkerReadout[];
+  /** True while the ping wheel is open. */
+  pingWheel: boolean;
+  /** The ping kind the wheel currently highlights. */
+  pingKind: PingKind | null;
+  /** 0..1 how wet the world is right now (HUD pip + audio). */
+  wetness: number;
+}
+
+/** One squad marker, projected by the engine so the HUD does no maths. */
+export interface MarkerReadout {
+  id: string;
+  kind: PingKind;
+  /** Screen position in CSS pixels. */
+  x: number;
+  y: number;
+  /** Metres from the camera. */
+  distance: number;
+  /** 0..1 fade (age, distance and occlusion already applied). */
+  alpha: number;
+  /** Pixel size of the chip. */
+  scale: number;
+  label: string;
+  /** False when the marker is behind the camera (the HUD points at the edge). */
+  onscreen: boolean;
 }
 
 /** What the insertion HUD needs, all of it derived from `insertion.ts`. */
@@ -477,6 +507,13 @@ export interface SettingsData {
   /** Recoil punch multiplier, 0.5 – 1.5. Client-side feel only: the server's hit rules are unchanged. */
   recoilScale: number;
   /**
+   * Brightness/exposure multiplier applied over the weather preset's exposure,
+   * 0.70 – 1.20, default 1.00 (task 5G.0). It changes the *grade* only: the
+   * lighting rig, the bloom threshold and every quality tier are untouched, so
+   * the three presets keep matching each other in brightness.
+   */
+  exposure: number;
+  /**
    * Skip the insertion cinematic automatically (task 5D). Default **off**: the
    * flight is the match's opening shot, and only the player may decide they have
    * seen it enough.
@@ -502,6 +539,7 @@ export const DEFAULT_SETTINGS: SettingsData = {
   cameraShake: 1,
   reticleScale: 1,
   recoilScale: 1,
+  exposure: 1,
   autoSkipInsertion: false,
   keybinds: defaultKeybinds(),
 };

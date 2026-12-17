@@ -26,6 +26,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import type { AssetManager, SkyKind } from "./assets";
 import { gasGrade } from "./gasmask";
+import { exposureFor } from "./lighting";
 
 export type QualitySetting = "low" | "medium" | "high";
 
@@ -50,19 +51,41 @@ export interface PostBudget {
 }
 
 /**
- * Bloom calibration (Phase 4B.0).
+ * Bloom calibration (Phase 4B.0, re-tightened by 5G.0).
  *
  * The threshold is the whole point: at `1.0` the pass also picks up sunlit
  * sand, concrete and the sky, which is what turned the picture into a glowing
- * haze. At `1.15` only true HDR emissives — muzzle flashes (26), street lamps
- * (2.2 emissive), bunker lights, explosions (up to 90) and the sun disc — cross
- * it, so the ground never blooms. Strength stays under 0.30 to keep the effect
- * a highlight, not a filter.
+ * haze. Phase 4B set 1.15; Wave II then added two bright screen-space effects
+ * (an additive gas wall and a 52 %-white cloud deck) whose edges sat right on
+ * that threshold, so bloom re-introduced the haze around them. 5G.0 raises the
+ * threshold to 1.35 — safely above a sunlit sand highlight but still under a
+ * muzzle flash (26), a lamp (2.2 emissive) or an explosion (90) — and drops the
+ * strength to 0.20 so the effect is a highlight, not a filter.
  */
-export const BLOOM_THRESHOLD = 1.15;
+export const BLOOM_THRESHOLD = 1.35;
 export const BLOOM_RADIUS = 0.62;
-export const BLOOM_MIN_STRENGTH = 0.18;
-export const BLOOM_MAX_STRENGTH = 0.30;
+export const BLOOM_MIN_STRENGTH = 0.14;
+export const BLOOM_MAX_STRENGTH = 0.22;
+
+/**
+ * The composer chain, as data.
+ *
+ * Exported (and used by `applyQuality`) so `lighting.test.ts` can assert the
+ * structural invariants the playtest depends on — `OutputPass` is always the
+ * final pass, bloom always precedes the grade, and `low` has no composer at all —
+ * without constructing a `WebGLRenderer`, which needs a real GPU.
+ */
+export type ComposerPass = "render" | "bloom" | "vignette" | "output";
+
+export function composerPlan(quality: QualitySetting): readonly ComposerPass[] {
+  const budget = postBudget(quality);
+  if (!budget.composer) return [];
+  const plan: ComposerPass[] = ["render"];
+  if (budget.bloom) plan.push("bloom");
+  if (budget.vignette) plan.push("vignette");
+  plan.push("output");
+  return plan;
+}
 
 export function postBudget(quality: QualitySetting): PostBudget {
   switch (quality) {
@@ -71,7 +94,7 @@ export function postBudget(quality: QualitySetting): PostBudget {
     case "medium":
       return { composer: true, bloom: false, vignette: true, bloomStrength: 0, vignetteStrength: 0.24 };
     default:
-      return { composer: true, bloom: true, vignette: true, bloomStrength: 0.24, vignetteStrength: 0.30 };
+      return { composer: true, bloom: true, vignette: true, bloomStrength: 0.20, vignetteStrength: 0.30 };
   }
 }
 
@@ -139,6 +162,10 @@ export class RenderPipeline {
   private disposed = false;
   /** 0..1 gas exposure, applied to the vignette (task 5F). */
   private gasAmount = 0;
+  /** Weather exposure (`weather.ts`) before the player's multiplier. */
+  private weatherExposure = 0.82;
+  /** The Brightness/Exposure setting (task 5G.0), 0.70 – 1.20. */
+  private exposureScale = 1;
   private environmentIntensity = 0.4;
   private backgroundIntensity = 0.55;
   private backgroundVisible = true;
@@ -158,7 +185,7 @@ export class RenderPipeline {
     this.renderer = renderer;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1;
+    renderer.toneMappingExposure = 0.82; // overwritten by `applyQuality` → `applyExposure`
     renderer.shadowMap.enabled = this.quality !== "low";
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -168,14 +195,23 @@ export class RenderPipeline {
     this.applyQuality(this.quality);
   }
 
-  /** Rebuilds the composer for a quality preset (only on a settings change). */
+  /**
+   * Rebuilds the composer for a quality preset (only on a settings change).
+   *
+   * The pass order comes from {@link composerPlan}, which the calibration suite
+   * asserts, so the shipped chain and the tested chain are the same data.
+   */
   applyQuality(quality: string): void {
     this.quality = normalizeQuality(quality);
     const budget = postBudget(this.quality);
     this.disposeComposer();
 
     this.renderer.shadowMap.enabled = this.quality !== "low";
-    if (!budget.composer) return;
+    const plan = composerPlan(this.quality);
+    if (plan.length === 0) {
+      this.applyExposure();
+      return;
+    }
 
     const target = new THREE.WebGLRenderTarget(this.width, this.height, {
       type: THREE.HalfFloatType,
@@ -184,30 +220,34 @@ export class RenderPipeline {
     const composer = new EffectComposer(this.renderer, target);
     composer.setPixelRatio(this.pixelRatio);
     composer.setSize(this.width, this.height);
-    composer.addPass(new RenderPass(this.scene, this.camera));
 
-    if (budget.bloom) {
-      const bloom = new UnrealBloomPass(
-        new THREE.Vector2(this.width, this.height),
-        budget.bloomStrength,
-        BLOOM_RADIUS,
-        BLOOM_THRESHOLD,
-      );
-      composer.addPass(bloom);
-      this.bloomPass = bloom;
+    for (const pass of plan) {
+      if (pass === "render") {
+        this.renderPass = new RenderPass(this.scene, this.camera);
+        composer.addPass(this.renderPass);
+      } else if (pass === "bloom") {
+        const bloom = new UnrealBloomPass(
+          new THREE.Vector2(this.width, this.height),
+          budget.bloomStrength,
+          BLOOM_RADIUS,
+          BLOOM_THRESHOLD,
+        );
+        composer.addPass(bloom);
+        this.bloomPass = bloom;
+      } else if (pass === "vignette") {
+        const vignette = new ShaderPass(VIGNETTE_SHADER);
+        vignette.uniforms.uStrength.value = budget.vignetteStrength;
+        composer.addPass(vignette);
+        this.vignettePass = vignette;
+      } else {
+        const output = new OutputPass();
+        composer.addPass(output);
+        this.outputPass = output;
+      }
     }
 
-    if (budget.vignette) {
-      const vignette = new ShaderPass(VIGNETTE_SHADER);
-      vignette.uniforms.uStrength.value = budget.vignetteStrength;
-      composer.addPass(vignette);
-      this.vignettePass = vignette;
-    }
-
-    const output = new OutputPass();
-    composer.addPass(output);
-    this.outputPass = output;
     this.composer = composer;
+    this.applyExposure();
   }
 
   private disposeComposer(): void {
@@ -237,7 +277,10 @@ export class RenderPipeline {
     const grade = gasGrade(k, postBudget(this.quality).vignetteStrength);
     const pass = this.vignettePass;
     if (!pass) return;
-    pass.uniforms.uTint.value.setRGB(grade.tint.r, grade.tint.g, grade.tint.b);
+    // sRGB in, linear out: the same conversion `new THREE.Color(0x05070a)` does,
+    // which is what makes `gasGrade(0)` an *exact* identity (task 5G.0).
+    const tint = pass.uniforms.uTint.value as THREE.Color;
+    tint.setRGB(grade.tint.r, grade.tint.g, grade.tint.b, THREE.SRGBColorSpace);
     pass.uniforms.uStrength.value = grade.strength;
   }
 
@@ -309,8 +352,45 @@ export class RenderPipeline {
     this.bindEnvironment(kind, envMap);
   }
 
+  /**
+   * Weather exposure. The player's Brightness slider is applied on top, so a
+   * weather transition can never clobber the setting and the slider can never
+   * clobber the weather (task 5G.0).
+   */
   setExposure(value: number): void {
-    this.renderer.toneMappingExposure = value;
+    this.weatherExposure = Number.isFinite(value) ? value : 0.82;
+    this.applyExposure();
+  }
+
+  /** The player's Brightness/Exposure multiplier (0.70 – 1.20, default 1). */
+  setExposureScale(scale: number): void {
+    const next = Number.isFinite(scale) ? Math.max(0.7, Math.min(1.2, scale)) : 1;
+    if (Math.abs(next - this.exposureScale) < 1e-9) return;
+    this.exposureScale = next;
+    this.applyExposure();
+  }
+
+  /**
+   * The single writer for `renderer.toneMappingExposure`. It is *tier-blind*:
+   * `low`, `medium` and `high` differ in post passes, never in exposure, which
+   * is what keeps the three presets matched in brightness.
+   */
+  private applyExposure(): void {
+    this.renderer.toneMappingExposure = exposureFor(this.weatherExposure, this.exposureScale);
+  }
+
+  /** The composer chain currently in use (`[]` for `low`). */
+  get passOrder(): readonly ComposerPass[] {
+    return this.composer === null ? [] : composerPlan(this.quality);
+  }
+
+  /** Current post uniforms, for the calibration suite / the perf overlay. */
+  get grade(): { vignette: number; tint: number; bloom: number } {
+    return {
+      vignette: (this.vignettePass?.uniforms.uStrength.value as number | undefined) ?? 0,
+      tint: this.gasAmount,
+      bloom: this.bloomPass?.strength ?? 0,
+    };
   }
 
   render(): void {

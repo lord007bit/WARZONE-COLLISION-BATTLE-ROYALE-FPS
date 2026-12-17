@@ -42,7 +42,62 @@ import { PeerRenderer } from "../src/game/peers";
 import { VehicleManager, type VehicleWorld } from "../src/game/vehicles";
 import { terrainHeight } from "../src/game/world";
 import { Zone } from "../src/game/zone";
-import { buildWeatherTimeline, weatherAt, type WeatherKind } from "../src/game/weather";
+import {
+  WEATHERS,
+  buildWeatherTimeline,
+  weatherAt,
+  weatherParams,
+  type WeatherKind,
+} from "../src/game/weather";
+import { composerPlan } from "../src/game/pipeline";
+import {
+  GLASS,
+  InteriorSet,
+  chainDamage,
+  createDoor,
+  createGlass,
+  createLadder,
+  damageGlass,
+  doorPassable,
+  planChain,
+  stepLadder,
+  type BarrelNode,
+} from "../src/game/interiors";
+import {
+  createWetness,
+  puddleMask,
+  rippleAlpha,
+  stepWetness,
+  wetSurface,
+  wetnessTarget,
+} from "../src/game/wetness";
+import {
+  PING,
+  addPing,
+  createPing,
+  createPing as makePing,
+  poolMarkers,
+  stepPings,
+  syncPings,
+  toWire,
+  type Ping,
+} from "../src/lib/pings";
+import {
+  contourLines,
+  footprintsFrom,
+  subAreaAt,
+  visibleSubAreas,
+} from "../src/game/cartography";
+import { findConflicts, DEFAULT_KEYBINDS } from "../src/lib/keybinds";
+import {
+  CLOUD_LAYER,
+  GAS_WALL,
+  cloudLayerAlpha,
+  exposureFor,
+  gasWallAlpha,
+  gasWallColor,
+  hexLuma,
+} from "../src/game/lighting";
 import { WEAPONS } from "../src/game/weaponsData";
 import type { PeerWire } from "../src/lib/netcode";
 import { mulberry32 } from "../src/game/utils";
@@ -80,7 +135,9 @@ import { recoilStep } from "../src/game/feel";
 import { landingImpact, mantlePoint, planMantle, slideSpeed, startSlide } from "../src/game/locomotion";
 import { GRENADE_KINDS, blastDamage, throwVelocity } from "../src/game/grenades";
 import { SmokeField } from "../src/game/smoke";
-import { createMask, stepMask } from "../src/game/gasmask";
+import { GAS_GRADE_TINT, createMask, gasGrade, stepMask } from "../src/game/gasmask";
+import { LANDMARKS, LIGHTNING_SUN_ADD, Landmarks } from "../src/game/landmarks";
+import { AmbientDirector } from "../src/game/ambient";
 import { beginSelfRevive, createSelfRevive, stepSelfRevive } from "../src/game/revive";
 import { Zone as FinalZone } from "../src/game/zone";
 import {
@@ -465,6 +522,380 @@ function exerciseSystems(
   }
   counts.contractTypes = contracts.length;
   counts.contractTicks = timers;
+
+  // ---- 5G.0: the brightness calibration, exercised end to end ----
+  //
+  // The playtest regression was content, not code paths: a cloud deck and a gas
+  // wall authored by brightness. These counters drive the numbers that keep
+  // both bounded, on every lifecycle, so the fix cannot silently rot.
+  {
+    // Composer chain + exposure: all three tiers, and the exposure is identical
+    // across them (only the passes differ).
+    let tiers = 0;
+    const exposures: number[] = [];
+    for (const quality of ["low", "medium", "high"] as const) {
+      const plan = composerPlan(quality);
+      if (plan.length > 0) {
+        check(plan[plan.length - 1] === "output", `cycle ${cycle}: ${quality} does not end on OutputPass`);
+        check(plan.filter((p) => p === "output").length === 1, `cycle ${cycle}: ${quality} has two OutputPasses`);
+      } else {
+        check(quality === "low", `cycle ${cycle}: only low may skip the composer`);
+      }
+      exposures.push(exposureFor(WEATHERS.clear.exposure, 1));
+      checkFinite(exposureFor(WEATHERS.clear.exposure, 1.2), `cycle ${cycle}: ${quality} exposure`);
+      tiers += 1;
+    }
+    check(exposures.every((e) => Math.abs(e - exposures[0]) < 1e-12), `cycle ${cycle}: tiers disagree on exposure`);
+    counts.lightingTiers = tiers;
+
+    // Cloud deck: every altitude/cover pair the insertion and combat cameras can
+    // produce must stay under the sheet threshold.
+    let samples = 0;
+    for (const deckY of [188, 320]) {
+      for (let y = 0; y <= 420; y += 20) {
+        for (const cloud of [0, 0.25, 0.9, 1]) {
+          const alpha = cloudLayerAlpha(y, deckY, cloud);
+          check(alpha >= 0 && alpha <= CLOUD_LAYER.maxAlpha + 1e-9, `cycle ${cycle}: cloud alpha ${alpha}`);
+          samples += 1;
+        }
+      }
+    }
+    counts.cloudLayerSamples = samples;
+
+    // Gas grade: identity at this frame's "no gas" state, bounded everywhere.
+    let grades = 0;
+    for (let i = 0; i <= 20; i += 1) {
+      const g = gasGrade(i / 20, 0.3);
+      checkFinite(g.strength, `cycle ${cycle}: gas strength`);
+      check(g.strength >= 0.3 && g.strength <= 0.55, `cycle ${cycle}: gas strength ${g.strength} out of band`);
+      checkFinite(g.tint.r + g.tint.g + g.tint.b, `cycle ${cycle}: gas tint`);
+      if (i === 0) {
+        check(g.strength === 0.3, `cycle ${cycle}: gas 0 is not an identity transform`);
+        check(
+          g.tint.r === ((GAS_GRADE_TINT >> 16) & 0xff) / 255 &&
+            g.tint.g === ((GAS_GRADE_TINT >> 8) & 0xff) / 255 &&
+            g.tint.b === (GAS_GRADE_TINT & 0xff) / 255,
+          `cycle ${cycle}: gas 0 tint is not the authored tint`,
+        );
+      }
+      grades += 1;
+    }
+    counts.gasGradeSteps = grades;
+
+    // Gas wall: six rings, alpha monotone and capped, colour never a light.
+    let rings = 0;
+    for (let phase = 0; phase < 6; phase += 1) {
+      const alpha = gasWallAlpha(phase);
+      check(alpha >= GAS_WALL.minAlpha - 1e-9 && alpha <= GAS_WALL.maxAlpha + 1e-9, `cycle ${cycle}: wall alpha ${alpha}`);
+      check(hexLuma(gasWallColor(phase)) <= GAS_WALL.maxLuma + 1e-9, `cycle ${cycle}: wall luma too high at phase ${phase}`);
+      rings += 1;
+    }
+    counts.gasWallPhases = rings;
+  }
+
+  // ---- 5G: the ten landmarks, their LODs and their budget ----
+  {
+    // A counting `SceneBuilder`, exactly the one the unit suite uses: the
+    // landmark set is built (and its geometry counted) without a renderer.
+    let tris = 0;
+    let merged = 0;
+    const materials = new Map<string, THREE.Material>();
+    const count = (geo: THREE.BufferGeometry): void => {
+      const index = geo.index;
+      tris += index ? index.count / 3 : geo.attributes.position.count / 3;
+    };
+    const builder = {
+      box(material: THREE.Material, _x: number, _y: number, _z: number, w: number, h: number, d: number) {
+        merged += 1;
+        materials.set(material.uuid, material);
+        count(new THREE.BoxGeometry(w, h, d));
+      },
+      add(material: THREE.Material, geometry: THREE.BufferGeometry) {
+        merged += 1;
+        materials.set(material.uuid, material);
+        count(geometry);
+      },
+      collider() {},
+      material(name: string, scale = 1, tint?: number) {
+        const key = `${name}|${scale}|${tint ?? 0}`;
+        const hit = materials.get(key);
+        if (hit !== undefined) return hit;
+        const made = new THREE.MeshStandardMaterial();
+        materials.set(key, made);
+        return made;
+      },
+    };
+    const landmarks = new Landmarks(builder, () => 0);
+    check(landmarks.stats.staticTriangles > 2000, `cycle ${cycle}: landmarks built no geometry`);
+    check(landmarks.stats.staticTriangles < 160_000, `cycle ${cycle}: landmark tris ${landmarks.stats.staticTriangles}`);
+    check(landmarks.stats.dynamicMeshes <= 14, `cycle ${cycle}: ${landmarks.stats.dynamicMeshes} landmark draws`);
+    check(merged > 200, `cycle ${cycle}: only ${merged} landmark pieces`);
+
+    // Drive the LODs from inside every POI: each landmark must animate there,
+    // and from 3 km away nothing may animate at all.
+    let ticks = 0;
+    let lods = 0;
+    for (const spec of LANDMARKS) {
+      const near = new THREE.Vector3(spec.x + 12, 6, spec.z + 12);
+      for (let i = 0; i < 20; i += 1) {
+        const animated = landmarks.update(DT, near);
+        ticks += 1;
+        checkFinite(animated, `cycle ${cycle}: ${spec.id} animated count`);
+        if (animated > 0) lods += 1;
+      }
+      check(landmarks.update(DT, near) > 0, `cycle ${cycle}: ${spec.id} did not animate under its own POI`);
+      for (const child of landmarks.group.children) {
+        for (const v of child.position.toArray()) checkFinite(v, `cycle ${cycle}: ${child.name} position`);
+      }
+    }
+    check(landmarks.update(DT, new THREE.Vector3(3200, 600, 3200)) === 0, `cycle ${cycle}: far LOD still animating`);
+    landmarks.dispose();
+    check(landmarks.group.children.length === 0, `cycle ${cycle}: landmark meshes survived dispose`);
+    counts.landmarkTicks = ticks;
+    counts.landmarkLods = lods;
+    for (const material of materials.values()) material.dispose();
+  }
+
+  // ---- 5G: the ambient director ----
+  {
+    const before = scene.children.length;
+    const ambient = new AmbientDirector(scene, mulberry32(cycle * 7717 + 5));
+    ambient.build("high");
+    ambient.setWeather(weatherParams("rain"));
+    const eye = new THREE.Vector3(player.pos.x, player.pos.y + 30, player.pos.z);
+    let strikes = 0;
+    let maxBoost = 0;
+    let maxDraws = 0;
+    for (let i = 0; i < 240; i += 1) {
+      if (ambient.update(DT, eye)) strikes += 1;
+      maxBoost = Math.max(maxBoost, ambient.stats.sunBoost);
+      maxDraws = Math.max(maxDraws, ambient.stats.draws);
+      check(ambient.stats.flash >= 0 && ambient.stats.flash <= 1, `cycle ${cycle}: flash ${ambient.stats.flash}`);
+      checkFinite(ambient.cloudOffset.x, `cycle ${cycle}: cloud drift`);
+      checkFinite(ambient.stats.triangles, `cycle ${cycle}: ambient tris`);
+    }
+    ambient.setWeather(weatherParams("clear"));
+    for (let i = 0; i < 60; i += 1) ambient.update(DT, eye);
+    check(ambient.stats.flash === 0, `cycle ${cycle}: the lightning stuck bright`);
+    check(maxBoost <= LIGHTNING_SUN_ADD + 1e-9, `cycle ${cycle}: lightning boost ${maxBoost}`);
+    check(maxDraws <= 3, `cycle ${cycle}: ambient used ${maxDraws} draws`);
+    check(strikes >= 1, `cycle ${cycle}: no thunder in 4 s of rain`);
+    for (const child of ambient.group.children) {
+      const mesh = child as THREE.InstancedMesh;
+      if (mesh.isInstancedMesh) check(mesh.count > 0, `cycle ${cycle}: empty ambient pool`);
+    }
+    ambient.dispose();
+    check(scene.children.length === before, `cycle ${cycle}: the ambient group survived dispose`);
+    counts.ambientFrames = 300;
+    counts.ambientStrikes = strikes;
+    counts.ambientPools = ambient.stats.birds > 0 ? 3 : 0;
+  }
+
+  // ---- 5H: interiors, rain and the information layer ----
+  {
+    // Interiors: build the real kit (with a counting builder, no renderer),
+    // then work every interactive until it has been through a full cycle.
+    const materials = new Map<string, THREE.Material>();
+    const builder = {
+      box(material: THREE.Material, _x: number, _y: number, _z: number, w: number, h: number, d: number) {
+        materials.set(material.uuid, material);
+        void w;
+        void h;
+        void d;
+      },
+      add(material: THREE.Material, _geometry: THREE.BufferGeometry) {
+        materials.set(material.uuid, material);
+      },
+      collider() {},
+      material(name: string, scale = 1, tint?: number) {
+        const key = `${name}|${scale}|${tint ?? 0}`;
+        const hit = materials.get(key);
+        if (hit !== undefined) return hit;
+        const made = new THREE.MeshStandardMaterial();
+        materials.set(key, made);
+        return made;
+      },
+    };
+    const interiors = new InteriorSet(builder, () => 0);
+    const doorCount = interiors.doors.length;
+    check(interiors.doors.length > 0, `cycle ${cycle}: no interior sites were built`);
+    check(interiors.doors.length === interiors.chests.length, `cycle ${cycle}: uneven interior kit`);
+    let ticks = 0;
+    for (const [i, door] of interiors.doors.entries()) {
+      // Open, walk through the clearance, close: a door may never trap.
+      interiors.actDoor(i, "open");
+      for (let k = 0; k < 90; k += 1) {
+        interiors.update(DT, new THREE.Vector3(door.x, door.y, door.z));
+        ticks += 1;
+      }
+      check(doorPassable(door.state), `cycle ${cycle}: door ${i} did not open to a walkable gap`);
+      interiors.actDoor(i, "close");
+      for (let k = 0; k < 90; k += 1) {
+        interiors.update(DT, new THREE.Vector3(door.x, door.y, door.z));
+        ticks += 1;
+      }
+      check(!doorPassable(door.state), `cycle ${cycle}: door ${i} stayed open`);
+      checkFinite(door.state.angle, `cycle ${cycle}: door ${i} angle`);
+    }
+    interiors.actDoor(0, "kick");
+    for (let k = 0; k < 60; k += 1) {
+      interiors.update(DT);
+      ticks += 1;
+    }
+    let shatters = 0;
+    for (const [i, pane] of interiors.glass.entries()) {
+      let guard = 0;
+      while (pane.state.stage < 3 && guard < 8) {
+        const hit = interiors.breakGlass(i, 34);
+        if (hit.shards > 0) shatters += 1;
+        guard += 1;
+      }
+      check(pane.state.stage === 3, `cycle ${cycle}: pane ${i} never broke`);
+      checkFinite(pane.y, `cycle ${cycle}: pane ${i} height`);
+      for (let k = 0; k < 20; k += 1) {
+        interiors.update(DT, new THREE.Vector3(pane.x, pane.y, pane.z));
+        ticks += 1;
+      }
+    }
+    let searches = 0;
+    for (const [i] of interiors.chests.entries()) {
+      if (interiors.searchChest(i).opened) searches += 1;
+      if (i === 0) check(interiors.searchChest(i).opened === false, `cycle ${cycle}: a chest paid twice`);
+    }
+    for (let k = 0; k < 60; k += 1) {
+      interiors.update(DT);
+      ticks += 1;
+    }
+    interiors.dispose();
+    check(interiors.group.children.length === 0, `cycle ${cycle}: interior meshes survived dispose`);
+    for (const material of materials.values()) material.dispose();
+
+    // Ladders and the barrel chain, in isolation: pure rules, no scene.
+    let climbs = 0;
+    for (const [base, top] of [[0, 6], [2.4, 11], [9, 25]] as const) {
+      let ladder = createLadder(base, top);
+      for (let k = 0; k < 400 && ladder.y < top; k += 1) {
+        ladder = stepLadder(ladder, DT, true, false).state;
+        checkFinite(ladder.y, `cycle ${cycle}: ladder height`);
+      }
+      check(ladder.y >= top, `cycle ${cycle}: a ladder never topped out`);
+      climbs += 1;
+    }
+    const nodes: BarrelNode[] = Array.from({ length: 7 }, (_, i) => ({
+      id: `b${i}`,
+      x: i * 2.2,
+      z: 0,
+      alive: true,
+    }));
+    let chains = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const plan = planChain({ x: nodes[i].x, z: nodes[i].z }, nodes);
+      check(plan.hops <= 3, `cycle ${cycle}: chain ran ${plan.hops} hops`);
+      checkFinite(chainDamage(plan.hops), `cycle ${cycle}: chain damage`);
+      chains += 1;
+    }
+    // The pure state machines still agree with the kit's own rules.
+    const doorProbe = createDoor();
+    check(doorProbe.angle === 0, `cycle ${cycle}: a new door was not closed`);
+    const paneProbe = damageGlass(createGlass(), 500);
+    check(paneProbe.stage === 3 && paneProbe.shards === GLASS.shards, `cycle ${cycle}: probe pane`);
+
+    // Wetness: a storm soaks the world and a clear spell dries it again.
+    let wet = createWetness(0);
+    let wetFrames = 0;
+    // 720 frames at 60 Hz is 12 s — three-plus time constants of the 3.5 s
+    // damping, which is what "soaked" actually means.
+    for (let i = 0; i < 720; i += 1) {
+      wet = stepWetness(wet, DT, 0.9);
+      wetFrames += 1;
+      checkFinite(wet.level, `cycle ${cycle}: wetness level`);
+      check(wet.level >= 0 && wet.level <= 1, `cycle ${cycle}: wetness ${wet.level}`);
+      const flooded = puddleMask(0.04, wet.level);
+      check(flooded >= 0 && flooded <= 1, `cycle ${cycle}: puddle mask ${flooded}`);
+      check(rippleAlpha(flooded, wet.clock) <= 1, `cycle ${cycle}: ripple alpha`);
+    }
+    check(wet.level > 0.9, `cycle ${cycle}: twelve wet seconds only reached ${wet.level.toFixed(2)}`);
+    const soaked = wetSurface("asphalt", 0.72, wet.level);
+    check(soaked.roughness <= 0.72 && soaked.albedo <= 1, `cycle ${cycle}: wet asphalt ${soaked.roughness}`);
+    check(wetnessTarget(0.9) === 1, `cycle ${cycle}: full rain`);
+    for (let i = 0; i < 720; i += 1) {
+      wet = stepWetness(wet, DT, 0);
+      wetFrames += 1;
+    }
+    check(wet.level < 0.1, `cycle ${cycle}: the world never dried (${wet.level.toFixed(2)})`);
+
+    // Pings: place, project, sync and expire, with the pool bounded throughout.
+    const pings: Ping[] = [];
+    let placed = 0;
+    let projected = 0;
+    const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 2000);
+    camera.position.set(0, 2, 0);
+    camera.lookAt(0, 2, -1);
+    camera.updateMatrixWorld(true);
+    const buffer: unknown[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      const kind = (["enemy", "loot", "location", "moving"] as const)[i % 4];
+      addPing(pings, makePing(kind, { x: Math.cos(i) * 12, y: 0, z: -Math.abs(Math.sin(i) * 20) - 4 }));
+      placed += 1;
+      check(pings.length <= PING.maxMarkers, `cycle ${cycle}: ${pings.length} live pings`);
+      const screen = poolMarkers(pings, camera.position, (v) => v.project(camera), { width: 1920, height: 1080 });
+      projected += screen.length;
+      check(screen.length <= PING.maxProjected, `cycle ${cycle}: ${screen.length} projected markers`);
+      for (const marker of screen) {
+        checkFinite(marker.x, `cycle ${cycle}: marker x`);
+        checkFinite(marker.alpha, `cycle ${cycle}: marker alpha`);
+      }
+      const wires = pings.map(toWire);
+      syncPings(pings, wires, i % 3 === 0 ? 0 : 2);
+      check(pings.length <= PING.maxMarkers, `cycle ${cycle}: sync grew the pool`);
+      stepPings(pings, DT * 4);
+      void buffer;
+    }
+    for (let i = 0; i < 600; i += 1) stepPings(pings, DT * 4);
+    check(pings.length === 0, `cycle ${cycle}: pings never expired`);
+    check(findConflicts(DEFAULT_KEYBINDS).length === 0, `cycle ${cycle}: a keybind conflict shipped`);
+
+    // Cartography: contours, footprints and names, built on the real island.
+    const contours = contourLines(terrainHeight, 1200, 48);
+    check(contours.length > 0, `cycle ${cycle}: no contours`);
+    let contourPoints = 0;
+    for (const line of contours) {
+      contourPoints += line.points.length / 2;
+      checkFinite(line.height, `cycle ${cycle}: contour height`);
+      for (const [x, z] of line.points) {
+        checkFinite(x, `cycle ${cycle}: contour x`);
+        checkFinite(z, `cycle ${cycle}: contour z`);
+      }
+    }
+    check(contourPoints > 100, `cycle ${cycle}: only ${contourPoints} contour points`);
+    const footprints = footprintsFrom(
+      Array.from({ length: 40 }, (_, i) => ({
+        min: new THREE.Vector3(i * 6, 0, i * 3),
+        max: new THREE.Vector3(i * 6 + 12, 9 + (i % 5), i * 3 + 10),
+      })),
+    );
+    check(footprints.length > 30, `cycle ${cycle}: only ${footprints.length} footprints`);
+    for (const area of visibleSubAreas(2)) {
+      // Areas may overlap (the smallest wins), so a centre only has to resolve
+      // to *some* name — that is what the map label needs.
+      const hit = subAreaAt(area.x, area.z);
+      check(hit !== null, `cycle ${cycle}: ${area.name} sits on unnamed ground`);
+      checkFinite(hit === null ? Number.NaN : hit.radius, `cycle ${cycle}: ${area.name} radius`);
+    }
+
+    counts.interiorTicks = ticks;
+    counts.interiorDoors = doorCount;
+    counts.glassShatters = shatters;
+    counts.ladderClimbs = climbs;
+    counts.chestSearches = searches;
+    counts.barrelChains = chains;
+    counts.wetnessFrames = wetFrames;
+    counts.pingPlaces = placed;
+    counts.pingProjects = projected;
+    counts.contourLines = contours.length;
+    counts.buildingFootprints = footprints.length;
+    counts.subAreaChecks = visibleSubAreas(2).length;
+  }
 
   return counts;
 }

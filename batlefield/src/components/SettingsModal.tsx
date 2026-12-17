@@ -199,6 +199,15 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
               format={(v) => `${Math.round(v * 100)}%`}
               onChange={(v) => set("recoilScale", v)}
             />
+            <Slider
+              label="BRIGHTNESS / EXPOSURE"
+              value={settings.exposure}
+              min={0.7}
+              max={1.2}
+              step={0.01}
+              format={(v) => `${Math.round(v * 100)}%`}
+              onChange={(v) => set("exposure", v)}
+            />
           </div>
 
           <div className="grid grid-cols-2 gap-3">

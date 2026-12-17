@@ -25,6 +25,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { DEFAULT_SETTINGS } from "../src/game/types";
 import { applySettingsPatch, parseSettingsPatch, sanitizeSettings } from "../src/lib/settings";
+import { DEFAULT_KEYBINDS } from "../src/lib/keybinds";
 
 let checks = 0;
 const failures: string[] = [];
@@ -140,6 +141,52 @@ async function main(): Promise<void> {
     }
   }
 
+  // ------------------------------------------------------------ 2b. Wave III
+  // The 5G.0 Brightness/Exposure slider: it must persist like every other
+  // numeric, be rejected outside 0.70–1.20, and default to 1.00 on rows that
+  // never had the field.
+  const waveIIIPatch = { exposure: 1.1 };
+  const parsedWaveIII = parseSettingsPatch(waveIIIPatch);
+  check(parsedWaveIII.ok, "exposure patch rejected");
+  if (parsedWaveIII.ok) {
+    const current = sanitizeSettings(await readSettings(player));
+    const merged = applySettingsPatch(current, parsedWaveIII.value);
+    await writeSettings(player, { ...merged });
+    const stored = sanitizeSettings(await readSettings(player));
+    checkEqual(stored.exposure, 1.1, "the Brightness/Exposure setting did not persist");
+    // ...and it must not disturb any earlier slider.
+    checkEqual(stored.recoilScale, 0.8, "a brightness patch clobbered recoilScale");
+    checkEqual(stored.autoSkipInsertion, false, "a brightness patch clobbered autoSkipInsertion");
+    const revert = parseSettingsPatch({ exposure: 1 });
+    if (revert.ok) {
+      await writeSettings(player, { ...applySettingsPatch(stored, revert.value) });
+      checkEqual(sanitizeSettings(await readSettings(player)).exposure, 1, "reverting brightness did not persist");
+    }
+  }
+
+  // 2c. The 5H ping keybind: a real bind action, so it must round-trip through
+  // the settings row like the shipped ones, and an unknown action must still be
+  // a 400 (that is the whole reason the action list is allow-listed).
+  const pingPatch = parseSettingsPatch({ keybinds: { ping: "KeyV" } });
+  check(pingPatch.ok, "the ping keybind patch was rejected");
+  if (pingPatch.ok) {
+    const current = sanitizeSettings(await readSettings(player));
+    await writeSettings(player, { ...applySettingsPatch(current, pingPatch.value) });
+    const stored = sanitizeSettings(await readSettings(player));
+    checkEqual(stored.keybinds.ping, "KeyV", "the Ping keybind did not persist");
+    checkEqual(stored.keybinds.use, DEFAULT_KEYBINDS.use, "a ping rebind clobbered another bind");
+    checkEqual(stored.exposure, 1, "a ping rebind clobbered the Brightness setting");
+    const revertPatch = parseSettingsPatch({ keybinds: { ping: DEFAULT_KEYBINDS.ping } });
+    if (revertPatch.ok) {
+      await writeSettings(player, { ...applySettingsPatch(stored, revertPatch.value) });
+      checkEqual(
+        sanitizeSettings(await readSettings(player)).keybinds.ping,
+        DEFAULT_KEYBINDS.ping,
+        "reverting the Ping keybind did not persist",
+      );
+    }
+  }
+
   // ---------------------------------------------------------------- 3. 400s
   const before = await countRows();
   const malformed: unknown[] = [
@@ -148,6 +195,9 @@ async function main(): Promise<void> {
     { reticleScale: 99 },
     { cameraShake: Number.NaN },
     { recoilScale: null },
+    { exposure: 1.21 },
+    { exposure: 0.69 },
+    { exposure: "bright" },
     null,
     42,
     "settings",
@@ -167,6 +217,7 @@ async function main(): Promise<void> {
   checkEqual(hydrated, { ...DEFAULT_SETTINGS, sensitivity: 1.2, fov: 90 }, "a legacy row did not hydrate");
   checkEqual(hydrated.autoSkipInsertion, false, "a legacy row must hydrate with autoSkipInsertion OFF");
   checkEqual(hydrated.reticleScale, DEFAULT_SETTINGS.reticleScale, "a legacy row must hydrate reticleScale");
+  checkEqual(hydrated.exposure, 1, "a legacy row must hydrate the Brightness setting to 100 %");
 
   // A row with keys the current build does not know about: kept out of the result,
   // not fatal.
@@ -188,6 +239,8 @@ async function main(): Promise<void> {
   console.log(`  profiles in the database: ${totalRows}`);
   console.log(`  Wave I   reticleScale 1.4 · cameraShake 0.65 · recoilScale 0.8 → persisted`);
   console.log(`  Wave II  autoSkipInsertion true → false → persisted`);
+  console.log(`  Wave III exposure 1.1 → 1.0 → persisted (0.70–1.20, malformed → 400)`);
+  console.log(`  Wave III ping keybind KeyX → KeyV → KeyX → persisted (allow-listed action)`);
   console.log(`  malformed payloads rejected: ${malformed.length} (each would answer 400)`);
   console.log(`  legacy rows hydrated: pre-3.5, unknown keys, NULL settings`);
   console.log(`${"-".repeat(58)}`);

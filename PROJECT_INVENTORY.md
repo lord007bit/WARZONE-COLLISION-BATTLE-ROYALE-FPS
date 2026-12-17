@@ -11,6 +11,36 @@ Line counts measured with `wc -l`; reachability measured with an import-graph sc
 
 ---
 
+## 0.6 Wave III additions (5G.0, 5G, 5H, 2026-12-17)
+
+New modules (commits `3bba8d6`, `ce4da26`, `79a03d1`). Line counts at the 5H commit; every file is
+reachable from `page.tsx` unless noted.
+
+| Path | Lines | Purpose | Phase |
+|---|---|---|---|
+| `batlefield/src/game/landmarks.ts` | 1,009 | Ten merged-per-material landmark builders + `LANDMARKS` table (position, height, silhouette radius, animated parts) and `animationRange` | 5G |
+| `batlefield/src/game/ambient.ts` | 421 | `AmbientDirector`: pooled cloud drift, bird boids, dust devils, horizon tracers, rain lightning clamped to the `lighting` exposure band | 5G |
+| `batlefield/src/game/interiors.ts` | 714 | Door / breakable glass / ladder / chest / chain-barrel rules + `INTERIOR_SITES` + `InteriorSet` (six clusters) | 5H |
+| `batlefield/src/game/wetness.ts` | 123 | Damped rain response (`createWetness`/`stepWetness`), polish-only `wetSurface`, slope `puddleMask`, clamped `rippleAlpha` | 5H |
+| `batlefield/src/game/cartography.ts` | 191 | Topographic `contourLines`, `footprintsFrom(colliders)`, 19 `SUB_AREAS` + `subAreaAt`/`visibleSubAreas`/`onIsland` | 5H |
+| `batlefield/src/lib/pings.ts` | 287 | `PingKind`/`PING_KINDS`/`PING`, lifecycle, cooldown, projection pooling, occlusion fade, wire round-trip, solo-safe `syncPings` | 5H |
+| `batlefield/src/components/WorldMarkers.tsx` | 88 | Pooled 3D→screen marker chips with distance/occlusion fade and edge clamping | 5H |
+| `batlefield/src/components/PingWheel.tsx` | 86 | Four-intent radial wheel (keyboard + mouse), driven by the engine's selection and cooldown | 5H |
+| `batlefield/scripts/tests/suites/landmarks.test.ts` | 226 | Silhouette heights, merge counts, LOD gating, dispose | 5G |
+| `batlefield/scripts/tests/suites/ambient.test.ts` | 167 | Pool bounds, draw cap, lightning clamp, dispose | 5G |
+| `batlefield/scripts/tests/suites/interiors.test.ts` | 271 | Door clearance contract, glass staging, ladder handoff, chest hum, three-hop chain, kit wiring | 5H |
+| `batlefield/scripts/tests/suites/wetness.test.ts` | 117 | Damping, polish-only roughness, slope puddles, ripple clamp | 5H |
+| `batlefield/scripts/tests/suites/pings.test.ts` | 250 | Keybind conflicts, intents, pooling, projection, sync/solo, cartography coverage | 5H |
+
+Modified in Wave III: `game.ts` (4,459 lines — landmarks/ambient/interiors/wetness/pings wiring, ping wheel
+keys, `drawCartography`), `world.ts` (1,238), `materials.ts` (dry snapshot + `applyWetness`/`entries`),
+`types.ts` (`HudState` + `MarkerReadout`), `lighting.ts`/`sky.ts`/`pipeline.ts`/`weather.ts` (5G.0 grade),
+`keybinds.ts` (`ping: "KeyX"`), `Hud.tsx` (722 — marker host, wheel, prompts), `MapOverlay.tsx` (111 —
+legend for contours/footprints/pings), `settings.ts` + `SettingsModal.tsx` (Brightness slider), `soak.ts`,
+`tests/run.ts`, `db-roundtrip.ts`.
+
+---
+
 ## 0.5 Wave II additions (5D–5F, 2026-12-17)
 
 New modules and scripts, so the inventory of the live tree stays complete. Line counts as of the 5F

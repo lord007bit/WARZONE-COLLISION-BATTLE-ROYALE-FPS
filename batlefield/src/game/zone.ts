@@ -21,6 +21,7 @@
 
 import * as THREE from "three";
 import { clamp, lerp } from "./utils";
+import { gasWallAlpha, gasWallColor } from "./lighting";
 
 export interface ZonePhase {
   /** Seconds of quiet before the shrink. */
@@ -123,6 +124,7 @@ const GAS_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uPhase;
   uniform vec3 uColor;
+  uniform float uAlpha;
   varying vec2 vUv;
 
   void main() {
@@ -132,10 +134,14 @@ const GAS_FRAG = /* glsl */ `
     float grain = sin(vUv.y * 220.0 + vUv.x * 40.0 + uTime * 5.0) * 0.5 + 0.5;
     // Fade at the top and bottom so the wall has no visible lid.
     float fade = smoothstep(0.0, 0.18, vUv.y) * smoothstep(1.0, 0.82, vUv.y);
-    float intensity = 0.13 + bands * 0.1 + sheets * 0.07 + grain * 0.03;
-    // Later circles are denser and angrier.
-    intensity *= 0.85 + uPhase * 0.09;
-    gl_FragColor = vec4(uColor * (0.65 + bands * 0.5), intensity * fade);
+    // 5G.0: the wall is a *shade*, not a light. The 5F version added
+    // (0.99, 0.14, 0.07) linear to every pixel it covered at the final ring —
+    // with AdditiveBlending that clips concrete to white before ACES. Alpha is
+    // now capped (lighting.gasWallAlpha <= 0.26) and the colour is dim.
+    float density = 0.55 + bands * 0.3 + sheets * 0.15;
+    float alpha = uAlpha * density * (0.75 + grain * 0.25) * fade;
+    vec3 colour = uColor * (0.62 + bands * 0.18);
+    gl_FragColor = vec4(colour, clamp(alpha, 0.0, 0.34));
   }
 `;
 
@@ -167,12 +173,13 @@ export class Zone {
       uniforms: {
         uTime: { value: 0 },
         uPhase: { value: 0 },
-        uColor: { value: new THREE.Color(0x62d8ff) },
+        uColor: { value: new THREE.Color(gasWallColor(0)) },
+        uAlpha: { value: gasWallAlpha(0) },
       },
       transparent: true,
       side: THREE.DoubleSide,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
+      blending: THREE.NormalBlending,
       fog: false,
     });
     this.wall = new THREE.Mesh(geo, this.wallMat);
@@ -203,7 +210,8 @@ export class Zone {
     this.active = true;
     this.currentDrift = 0;
     this.wallMat.uniforms.uPhase.value = 0;
-    this.wallMat.uniforms.uColor.value.setHex(0x62d8ff);
+    this.wallMat.uniforms.uColor.value.setHex(gasWallColor(0));
+    this.wallMat.uniforms.uAlpha.value = gasWallAlpha(0);
     this.pickNext();
   }
 
@@ -225,7 +233,8 @@ export class Zone {
     );
     this.toRadius = Math.max(target, 1.5);
     this.wallMat.uniforms.uPhase.value = this.phase;
-    this.wallMat.uniforms.uColor.value.setHex(this.phase >= 4 ? 0xff6a4d : this.phase >= 2 ? 0x8ad2ff : 0x62d8ff);
+    this.wallMat.uniforms.uColor.value.setHex(gasWallColor(this.phase));
+    this.wallMat.uniforms.uAlpha.value = gasWallAlpha(this.phase);
   }
 
   update(dt: number): { started: boolean; closed: boolean } {

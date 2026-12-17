@@ -2,7 +2,12 @@
 // SKY — atmosphere, sun, lighting, weather presets
 // ============================================================
 import * as THREE from "three";
-import { clamp, lerp } from "./utils";
+import { clamp } from "./utils";
+import { cloudLayerAlpha, cloudLayerColor } from "./lighting";
+import { lightningSunBoost } from "./landmarks";
+
+/** The two deck altitudes (metres): one under the flight path, one above it. */
+const CLOUD_DECK_ALTITUDES: readonly number[] = [188, 320];
 
 import {
   WEATHERS,
@@ -101,8 +106,10 @@ function cloudTexture(size = 64): THREE.DataTexture {
     for (let x = 0; x < size; x += 1) {
       const u = (x / size) * 8;
       const v = (y / size) * 8;
+      // Sparser and softer than the 5D draft: the deck must read as broken
+      // cloud, not as an opaque sheet (task 5G.0).
       const n = noise(u, v) * 0.6 + noise(u * 2, v * 2) * 0.4;
-      const alpha = Math.max(0, Math.min(1, (n - 0.45) * 2.4));
+      const alpha = Math.max(0, Math.min(0.85, (n - 0.52) * 1.9));
       const i = (y * size + x) * 4;
       data[i] = 255;
       data[i + 1] = 255;
@@ -137,6 +144,7 @@ export class SkyEnv {
   cloudDeck: THREE.Group = new THREE.Group();
   private cloudTex: THREE.DataTexture;
   private cloudMat: THREE.MeshBasicMaterial;
+  private cloudGeo: THREE.PlaneGeometry | null = null;
 
   constructor(scene: THREE.Scene, quality: string) {
     this.scene = scene;
@@ -159,10 +167,17 @@ export class SkyEnv {
     this.dome.frustumCulled = false;
     scene.add(this.dome);
 
-    // ---- cloud deck (task 5D) ----
+    // ---- cloud deck (task 5D, calibrated in 5G.0) ----
     // Two flat planes, one above the flight path and one below it, so the
-    // aircraft can be *in* weather rather than always above it. Two draws total,
-    // and they fade out entirely below 60 m altitude, which is where combat runs.
+    // aircraft can be *in* weather rather than always above it. Two draws total.
+    //
+    // 5G.0: the 5D draft drew these at `cloud * 1.5 + 0.15` opacity of pure
+    // white — 52 % on a clear day and 100 % in fog — across a 2600 m plane that
+    // the insertion camera (240 m) sits *between*. That was the washed-out
+    // playtest: a white sheet over the island for the whole cinematic. The alpha
+    // now comes from `lighting.cloudLayerAlpha` (≤ 0.22, zero within 34 m of the
+    // plane, zero below 58 m) and the colour is the live sky horizon held 28 %
+    // toward white, so the deck is part of the sky rather than a light source.
     this.cloudTex = cloudTexture();
     this.cloudMat = new THREE.MeshBasicMaterial({
       map: this.cloudTex,
@@ -172,8 +187,10 @@ export class SkyEnv {
       side: THREE.DoubleSide,
       fog: false,
     });
+    this.cloudMat.color.setHex(cloudLayerColor(WEATHERS.clear.skyHorizon));
     const geo = new THREE.PlaneGeometry(2600, 2600);
-    for (const y of [188, 320]) {
+    this.cloudGeo = geo;
+    for (const y of CLOUD_DECK_ALTITUDES) {
       const deck = new THREE.Mesh(geo, this.cloudMat.clone());
       deck.rotation.x = -Math.PI / 2;
       deck.position.y = y;
@@ -245,8 +262,8 @@ export class SkyEnv {
    * Applies a locked preset immediately (match start, locked weather).
    * Delegates to `setWeatherParams` so there is exactly one write path.
    */
-  setWeather(p: WeatherPreset, renderer: THREE.WebGLRenderer) {
-    this.setWeatherParams(weatherParams(p.kind), p, renderer);
+  setWeather(p: WeatherPreset) {
+    this.setWeatherParams(weatherParams(p.kind), p);
   }
 
   /**
@@ -254,7 +271,7 @@ export class SkyEnv {
    * transition progresses: it writes the same handful of uniforms regardless of
    * how large the change is, so a transition costs no more than a steady frame.
    */
-  setWeatherParams(params: WeatherParams, preset: WeatherPreset, renderer: THREE.WebGLRenderer) {
+  setWeatherParams(params: WeatherParams, preset: WeatherPreset) {
     this.params = params;
     this.preset = preset;
     this.rainLevel = params.rainLevel;
@@ -269,9 +286,11 @@ export class SkyEnv {
     this.hemi.groundColor.set(params.hemiGround);
     this.hemi.intensity = params.hemiIntensity;
     this.sun.color.set(params.sunColor);
-    // Exposure and the two IBL strengths are weather-driven: the HDRI is sky
-    // bounce, not a second key light, so it stays well under 0.5.
-    renderer.toneMappingExposure = params.exposure;
+    // 5G.0: exposure is **not** written here. `RenderPipeline.setExposure` is the
+    // single writer, because it also applies the player's Brightness slider; a
+    // weather transition that wrote `renderer.toneMappingExposure` directly used
+    // to silently discard that multiplier. The two IBL strengths stay here: the
+    // HDRI is sky bounce, not a second key light, so it stays well under 0.5.
     this.scene.environmentIntensity = params.envIntensity;
     this.scene.backgroundIntensity = params.bgIntensity;
     this.updateSun(new THREE.Vector3());
@@ -295,7 +314,10 @@ export class SkyEnv {
     this.sun.target.position.set(snapX, 0, snapZ);
     this.sun.target.updateMatrixWorld();
     const horizon = clamp(dir.y * 3, 0.15, 1);
-    this.sun.intensity = p.sunIntensity * horizon + this.lightning * 6;
+    // The strike envelope is clamped by `lightningSunBoost` (≤ 2.4), so a
+    // lightning flash can lift the key light but never blow the frame out, and
+    // it always decays back to the preset (task 5G).
+    this.sun.intensity = p.sunIntensity * horizon + lightningSunBoost(this.lightning);
   }
 
   update(dt: number, focus: THREE.Vector3) {
@@ -305,21 +327,35 @@ export class SkyEnv {
     this.updateSun(focus);
     this.dome.position.set(focus.x, 0, focus.z);
 
-    // Cloud deck: visible only from altitude, drifting slowly, fading in over a
-    // 60–150 m band so a parachute pass through it is a moment, not a wall.
+    // Cloud deck: an atmospheric layer, never a sheet. Each plane fades in with
+    // its *distance* from the camera, so the insertion camera at 240 m sees the
+    // 188 m deck as haze rather than as 52 % white (task 5G.0).
     const alt = focus.y;
-    const fade = alt < 60 ? 0 : Math.min(1, (alt - 60) / 90);
-    this.cloudDeck.visible = fade > 0.01;
-    if (this.cloudDeck.visible) {
-      this.cloudDeck.position.set(focus.x, 0, focus.z);
-      this.cloudTex.offset.x = (this.cloudTex.offset.x + dt * 0.004) % 1;
-      this.cloudTex.offset.y = (this.cloudTex.offset.y + dt * 0.0025) % 1;
-      for (const deck of this.cloudDeck.children) {
-        const mesh = deck as THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
-        mesh.position.y = deck.position.y; // keep the two altitudes
-        mesh.material.opacity = fade * (this.params.cloud * 1.5 + 0.15);
-      }
+    const tint = cloudLayerColor(this.params.skyHorizon, clamp(this.params.sunElev / 45, 0.3, 1));
+    let anyVisible = false;
+    for (const deck of this.cloudDeck.children) {
+      const mesh = deck as THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+      const alpha = cloudLayerAlpha(alt, deck.position.y, this.params.cloud);
+      mesh.material.opacity = alpha;
+      mesh.material.color.setHex(tint);
+      mesh.visible = alpha > 0.004;
+      if (mesh.visible) anyVisible = true;
     }
+    this.cloudDeck.visible = anyVisible;
+    if (anyVisible) this.cloudDeck.position.set(focus.x, 0, focus.z);
+  }
+
+  /**
+   * Applies the wind offset the ambient director computed (task 5G).
+   *
+   * The deck's scroll used to be advanced here, which meant two systems owned
+   * one texture offset once the ambient layer arrived. `AmbientDirector` now
+   * owns the wind (it also drives the dust and the tracers), and this is the
+   * single write into the deck's `offset`.
+   */
+  driftCloud(x: number, y: number) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    this.cloudTex.offset.set(x, y);
   }
 
   flash() {
@@ -330,9 +366,11 @@ export class SkyEnv {
   dispose() {
     for (const deck of this.cloudDeck.children) {
       const mesh = deck as THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
-      mesh.geometry.dispose();
       mesh.material.dispose();
     }
+    // One shared plane geometry across both decks: dispose it exactly once.
+    this.cloudGeo?.dispose();
+    this.cloudGeo = null;
     this.cloudDeck.clear();
     this.cloudTex.dispose();
     this.cloudMat.dispose();

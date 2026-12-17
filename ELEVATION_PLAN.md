@@ -631,6 +631,9 @@ zones confusing → HUD shows both current and next circle (already partially pr
 
 ### Phase 5G — Landmarks & living world: ten unmistakable POIs
 
+**Status: shipped in Wave III** (`ce4da26`; its brightness prerequisite 5G.0 is `3bba8d6`) — see §13.8 for
+the as-built record and the deviations.
+
 **Goal.** From 500 m up, a player should be able to name every POI, and every POI should have one
 animated thing happening.
 
@@ -682,6 +685,8 @@ head-lessly? — no: `World` stays browser-only; landmark builders are unit-test
 ---
 
 ### Phase 5H — Interiors, weather response, and the information layer (map + pings)
+
+**Status: shipped in Wave III** (`79a03d1`) — see §13.8 for the as-built record and the deviations.
 
 **Goal.** Make buildings fightable and the map a tool, not a picture.
 
@@ -1321,3 +1326,70 @@ round-trip **35/35** (`npm run db:roundtrip`).
 
 **Deferred to later waves, as planned:** world-space objective pings and contract HUD extensions (5H),
 armoury/career UI (5L), and the full cue-scoring mix (5K). The playtest after 5F is the gate for Wave III.
+
+### 13.8 Wave III as built (record)
+
+Wave III is complete: **5G.0 `3bba8d6`**, **5G `ce4da26`**, **5H `79a03d1`**. Every phase ran the full gate
+(§13.4) to 100 % before its own commit. Final numbers: `tsc` 0 · `eslint` 0/0 · **522/522 checks,
+47 suites** · soak **276,395/276,395** over 5 lifecycles with a 35-entry "systems exercised" manifest ·
+PostgreSQL (PGlite) settings round-trip **52/52** · `env -u DATABASE_URL npx next build` exit 0.
+
+#### 13.8.1 The brightness regression, root-caused (5G.0)
+
+The Wave II whiteout was **not** a tone-mapping, colour-space or pass-order bug — those three paths were
+checked and are correct. It was two additive light sources that had each been calibrated against nothing:
+
+1. **The gas wall.** Seven translucent rings, each `AdditiveBlending` into a HalfFloat target *before*
+   ACES. Per-layer contribution had risen **4.85× (green) / 6.89× (red)** against the original grade, so a
+   ring near `(0.99, 0.14, 0.07)` per layer × 2 overlapping rings pushed the framebuffer well past white
+   before tone mapping could roll it off. Fix: `NormalBlending`, alpha 0.10–0.26 clamped at 0.34, six
+   rings grading `0x2f6f86 → 0x7c4034`, max luma 0.42 — a *fog* you can see through, not a wall of light.
+2. **The cloud deck.** `cloud * 1.5 + 0.15` produced alpha **0.525 clear / 1.000 rain & fog** on two
+   2600 m pure-white `MeshBasicMaterial` planes the 240 m camera sits *inside*. Fix: alpha ≤ 0.22, zero
+   within 34 m of the camera and below the 58 m ground cutoff, texture alpha ≤ 0.85.
+
+Calibrated numbers now fixed by `lighting.test.ts`: exposure clear 0.82 / rain 0.78 / dusk 0.86 / fog 0.82
+(clamped to [0.45, 1.15]); sun/hemi/env/bg 1.95/0.28/0.34/0.46 clear, 0.58/0.28/0.26/0.40 rain,
+1.3/0.22/0.26/0.44 dusk, 0.62/0.36/0.30/0.46 fog; bloom threshold 1.35 / radius 0.62 / strength 0.20
+(band 0.14–0.22); vignette 0.24 (0.30 while aiming); composer plan low `[]`, medium
+`["render","vignette","output"]`, high `["render","bloom","vignette","output"]`. The Brightness slider was
+added because the calibration is per-machine: 0.70–1.20, step 0.01, default 1.00, tier-blind.
+
+#### 13.8.2 What the phases added
+
+| Phase | Player-visible |
+|---|---|
+| 5G.0 | The whiteout is gone: readable colour in every weather, a Brightness slider that persists, and a `lighting` suite that pins the whole grade |
+| 5G | Ten nameable silhouettes from 500 m (twin towers + beacon, gantry cranes, parade ground/radar/wind flag, bunker blast door + steam + emergency lamps, water tower, control tower + rotating beacon + runway lights + windsock, fire lookout + drifting leaves, cable-car pylons + a crawling car, a rotating dish whose shadow sweeps the ground, a sweeping lighthouse beam + keeper's cottage), plus a pooled living world: drifting clouds, bird boids, dust devils, horizon tracers, and rain lightning |
+| 5H | Fightable interiors (hinged doors that open/close/kick, three-stage breakable glass with pooled shards, ladders into 5B's movement, humming loot chests, three-hop barrel chains), rain wetness (darkening + polish + slope puddles + ripples, clamped away from specular blowout), and an information layer (topographic contours, building footprints, 19 named sub-areas, a four-intent ping wheel with pooled world markers, distance read-out, occlusion fade and solo-safe sync) |
+
+#### 13.8.3 As-built deviations (all deliberate; the code carries the reasoning)
+
+* **The ping wheel binds `X`, not `Q`/`Alt`.** `Q` and `E` are hard-coded for spectating and `Alt` is a
+  browser key; `X` is unused and `findConflicts(DEFAULT_KEYBINDS)` is asserted empty in `pings.test.ts`.
+  The wheel opens on `X`, picks with `1`–`4` or a click, and closes with `Escape`, `X` or a pick.
+* **The door clearance angle is 1.2 rad, not 0.62.** The plan asked for a 0.72 m walkway past the block
+  angle; at 1.15 m leaf width that is only true past `acos(1 − 0.72/1.15) = 1.19`. The collider toggle and
+  the walkway now share one number, and `doorGap` saturates at the frame width past 90°.
+* **Water polishes, never roughens.** A first implementation floored roughness at 0.22 for *every* surface,
+  which would have made glass and sand rougher when wet. `wetSurface` now returns the dry value untouched
+  below the floor and only pulls roughness *down* above it, so the new pass cannot re-create 5G.0.
+* **Wetness is damped, not switched.** 3.5 s time constant both ways: 12 s of rain reaches > 0.9, 12 s of
+  clear drops below 0.1. A test that expected full soak in 5 s was wrong, not the model.
+* **Sub-areas overlap and the smallest wins.** 19 named areas cover all 10 POIs (five more than the plan's
+  15, added so every POI resolves to a name); overlapping centres resolve to the most specific name, and
+  the suite asserts every area sits on named ground rather than naming itself.
+* **The ambient director is three draws, not "a pass per effect".** Clouds, birds, dust and tracers share
+  one instanced draw each; landmark animation is distance-gated (320–520 m) and lightning is clamped at
+  +2.4 sun so it can never stick bright.
+* **`climb` is not a new `MoveMode`.** Ladders translate the player up and hand back to 5B's existing
+  movement on exit (1.05 m past the top rail), which keeps `locomotion.ts` free of a state the physics
+  cannot test head-lessly.
+* **Barrel chains are capped at three hops by construction**, nearest-first, 0.18 s apart, damage
+  `110 · 0.55^hop`, radius `7.5 · 0.8^hop` — a district cannot chain-reaction itself.
+* **The soak's 35-counter manifest now includes the interiors, wetness, ping and cartography counts**, so
+  the wave cannot silently stop being exercised.
+
+**Deferred to later waves, as planned:** bots using door/glass/cover knowledge (5I), door/glass/chest cue
+scoring (5K), the ping wheel's controller bindings and squad voice cues (5K/5M), and armoury/career UI
+(5L). The playtest after 5H is the gate for Wave IV.

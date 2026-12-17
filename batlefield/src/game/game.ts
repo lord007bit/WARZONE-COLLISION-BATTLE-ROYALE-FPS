@@ -2,8 +2,27 @@
 // GAME — match orchestration, combat resolution, all systems
 // ============================================================
 import * as THREE from "three";
-import { World, terrainHeight, POIS, ISLAND_R } from "./world";
+import { MAP_SIZE, World, terrainHeight, POIS, ISLAND_R } from "./world";
 import { SkyEnv } from "./sky";
+import { AmbientDirector } from "./ambient";
+import { chainDamage, planChain, stepLadder, type LadderState } from "./interiors";
+import { createWetness, stepWetness, type WetnessState } from "./wetness";
+import {
+  PING,
+  PING_KINDS,
+  addPing,
+  canPing,
+  createPing,
+  pingLabel,
+  pingPosition,
+  poolMarkers,
+  stepPings,
+  toWire,
+  type Ping,
+  type PingKind,
+  type ScreenMarker,
+} from "@/lib/pings";
+import { contourLines, footprintsFrom, subAreaAt, visibleSubAreas, type ContourLine, type Footprint } from "./cartography";
 import { RenderPipeline, skyKindFor } from "./pipeline";
 import {
   WEATHERS,
@@ -190,6 +209,8 @@ export class Game {
   camera: THREE.PerspectiveCamera;
   world: World;
   sky: SkyEnv;
+  /** Living-world director: birds, dust, tracers, thunder (task 5G). */
+  ambient: AmbientDirector;
   fx: ParticleFX;
   loot: LootManager;
   bots: BotManager;
@@ -283,6 +304,21 @@ export class Game {
   private gasScale = 1;
   /** 0..1 exposure, fed to the pipeline's red-shift. */
   private gasExposure = 0;
+  // ---- Phase 5H: wetness, interiors and pings ----
+  /** Rain wetness, damped at 3.5 s (`wetness.ts`). */
+  private wetness: WetnessState = createWetness();
+  /** Live squad pings (oldest is pooled out at `PING.maxMarkers`). */
+  private pings: Ping[] = [];
+  /** Reused projection buffer: the marker layer never allocates per frame. */
+  private markerScratch: ScreenMarker[] = [];
+  private pingWheelOpen = false;
+  private pingKind: PingKind = "enemy";
+  private lastPingAt = Number.NEGATIVE_INFINITY;
+  /** The ladder being climbed, and where the player grabbed it. */
+  private ladder: { state: LadderState; x: number; z: number } | null = null;
+  /** Cached map layers (the terrain and the colliders never move). */
+  private contourCache: ContourLine[] | null = null;
+  private footprintCache: Footprint[] | null = null;
   /** Heartbeat cadence in the final circles. */
   private heartbeatT = 0;
   /** Direction the plane is travelling (unit, XZ). */
@@ -393,6 +429,8 @@ export class Game {
     this.pipeline = Game.createPipeline(canvas, settings, this.scene, this.camera, this.world.assets);
     this.renderer = this.pipeline.renderer;
     this.sky = new SkyEnv(this.scene, settings.quality);
+    this.ambient = new AmbientDirector(this.scene);
+    this.ambient.build(settings.quality);
     this.fx = new ParticleFX(this.scene, settings.quality);
     this.loot = new LootManager(this.scene);
     this.bots = new BotManager(this.scene);
@@ -445,7 +483,7 @@ export class Game {
     const bl2 = new THREE.PointLight(0xffd9a0, 8, 18, 1.8);
     bl2.position.set(this.world.bunkerLightPos.x + 12, 4, this.world.bunkerLightPos.z);
     this.scene.add(bl2);
-    this.sky.setWeather(WEATHERS.clear, this.renderer);
+    this.sky.setWeather(WEATHERS.clear);
     // Image-based lighting: the HDRI is decoded and pre-filtered once, then
     // reused for every weather change. Until it arrives the shader dome stays
     // visible, which is why the background swap is checked in the frame loop.
@@ -467,6 +505,7 @@ export class Game {
 
   dispose() {
     this.disposed = true;
+    this.ambient.dispose();
     cancelAnimationFrame(this.raf);
     window.removeEventListener("resize", this.resize);
     this.detachInput();
@@ -526,6 +565,7 @@ export class Game {
       this.pixelRatioFor(q),
     );
     this.sky.applyShadowQuality(q);
+    this.ambient.build(q);
   }
 
   setSettings(s: SettingsData) {
@@ -556,6 +596,10 @@ export class Game {
     // reduced-motion preference: the slider can only make it gentler than that.
     this.player.cameraShake = this.shakeScale(s);
     this.player.recoilScale = s.recoilScale;
+    // Phase 5G.0: brightness is a multiplier *on* the weather exposure, written
+    // through the pipeline's single exposure path so a weather transition and a
+    // slider move can never fight over `renderer.toneMappingExposure`.
+    this.pipeline.setExposureScale(s.exposure);
   }
 
   /**
@@ -617,6 +661,33 @@ export class Game {
       // rebinding the player made for movement or interact.
       if (e.code === "KeyQ" || e.code === "ArrowLeft") this.cycleSpectate(-1);
       if (e.code === "KeyE" || e.code === "ArrowRight") this.cycleSpectate(1);
+      return;
+    }
+
+    // Phase 5H: the ping wheel. `X` opens it; 1–4 pick an intent, and the same
+    // keys fall through to the weapon slots when the wheel is closed, so the
+    // wheel never steals a bind.
+    if (e.code === this.binds.ping && this.phase === "combat") {
+      e.preventDefault();
+      this.togglePingWheel();
+      return;
+    }
+    if (this.pingWheelOpen) {
+      const digit = ["Digit1", "Digit2", "Digit3", "Digit4"].indexOf(e.code);
+      if (digit >= 0) {
+        e.preventDefault();
+        this.setPingKind(PING_KINDS[digit]);
+        this.placePing(PING_KINDS[digit]);
+        return;
+      }
+      if (e.code === "Escape") {
+        this.closePingWheel();
+        return;
+      }
+    }
+    // The loud way into a locked building: the use key kicks the door in reach.
+    if (e.code === this.binds.use && this.phase === "combat") {
+      if (this.kickDoor()) e.preventDefault();
     }
   };
   private onKeyUp = (e: KeyboardEvent) => {
@@ -1017,7 +1088,9 @@ export class Game {
    */
   private applyWeather(params: WeatherParams, kind: WeatherKind, initial: boolean) {
     this.weatherNow = params;
-    this.sky.setWeatherParams(params, WEATHERS[kind], this.renderer);
+    this.sky.setWeatherParams(params, WEATHERS[kind]);
+    // Exposure + IBL: weather drives both, the slider rides on top of exposure.
+    this.pipeline.setExposure(params.exposure);
     // The environment map follows the dominant condition: clear daylight, the
     // overcast HDRI for fog/rain, the night sky at dusk.
     // CALIBRATION (Phase 4B.0): the HDRI is bounce light, not a key light, so it
@@ -1031,6 +1104,7 @@ export class Game {
       true,
       params.bgIntensity,
     );
+    this.ambient.setWeather(params);
     this.fx.setRain(params.rainLevel, this.settings.quality);
     this.world.windowMat.emissiveIntensity = params.windowGlow;
     this.world.lampMat.emissiveIntensity = params.lampGlow;
@@ -2636,6 +2710,9 @@ export class Game {
   // ============================================================
   private tryPickup() {
     if (this.phase !== "combat" || this.player.downed) return;
+    // Phase 5H: a door/chest/ladder in reach answers the interact key before
+    // the loot station does, because it is nearer.
+    if (this.tryInterior()) return;
     const site = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
     if (site) {
       this.openStation();
@@ -3065,7 +3142,12 @@ export class Game {
       sliding: this.player.sliding,
     });
 
-    this.world.update(dt);
+    this.world.update(dt, this.camera.position);
+    // Living world: birds, dust devils, horizon tracers and thunder. The
+    // director owns the envelope; the sky rig owns the light, and the strike is
+    // clamped there (`lightningSunBoost`, never an exposure write).
+    if (this.ambient.update(dt, this.camera.position)) this.sky.flash();
+    this.sky.driftCloud(this.ambient.cloudOffset.x, this.ambient.cloudOffset.y);
     this.renderCamera(dt);
     const cpuStart = performance.now();
     this.pipeline.render();
@@ -3869,6 +3951,12 @@ export class Game {
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }
         : null,
       callouts: this.liveCallouts(),
+      // ---- Phase 5H ----
+      interiorPrompt: this.world.interiors?.nearest(p.pos.x, p.pos.y + 1, p.pos.z, 2.6)?.prompt ?? null,
+      markers: this.projectMarkers(),
+      pingWheel: this.pingWheelOpen,
+      pingKind: this.pingWheelOpen ? this.pingKind : null,
+      wetness: this.wetness.level,
     };
     this.emit({ type: "hud", hud });
   }
@@ -3908,6 +3996,9 @@ export class Game {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(cv, 0, 0, w, h);
     const toPx = (x: number, z: number): [number, number] => [(x / 1200 + 0.5) * w, (z / 1200 + 0.5) * h];
+    // Phase 5H: contours, building footprints and the sub-area vocabulary are
+    // drawn under the tactical layer, so the rings and markers stay on top.
+    this.drawCartography(ctx, w, h, big, toPx);
     // current zone (white)
     ctx.strokeStyle = "rgba(255,255,255,0.95)";
     ctx.lineWidth = big ? 3 : 1.5;
@@ -4038,6 +4129,284 @@ export class Game {
         ctx.fillRect(lx - 2, ly - 2, 4, 4);
       }
     }
+  }
+
+  // ============================================================
+  // PHASE 5H — pings, interiors and the map's cartography
+  // ============================================================
+
+  /** Opens/closes the ping wheel (`X` by default). */
+  togglePingWheel(): void {
+    if (this.phase !== "combat" || this.player?.dead) return;
+    this.pingWheelOpen = !this.pingWheelOpen;
+  }
+
+  /** Closes the wheel without placing a ping. */
+  closePingWheel(): void {
+    this.pingWheelOpen = false;
+  }
+
+  /** Highlights one of the four intents while the wheel is open. */
+  setPingKind(kind: PingKind | null): void {
+    if (kind === null) {
+      this.pingWheelOpen = false;
+      return;
+    }
+    this.pingKind = kind;
+    this.pingWheelOpen = true;
+  }
+
+  /**
+   * Places a ping of `kind` at the aim point and closes the wheel.
+   *
+   * Rate-limited by `canPing`, placed at the crosshair rather than at the
+   * player's feet, and stamped with the sub-area name so a squadmate reads
+   * "LOOT · 42 M · GANTRY CRANES" instead of a bare dot.
+   */
+  placePing(kind: PingKind = this.pingKind): boolean {
+    if (this.phase !== "combat" || this.player?.dead) return false;
+    if (!canPing(this.lastPingAt, this.time)) return false;
+    const eye = this.player.eyePos;
+    const dir = new THREE.Vector3();
+    this.camera.getWorldDirection(dir);
+    // Cast to the world so the ping lands on the thing being looked at.
+    const hit = this.world.raycast(eye, dir, 220);
+    const distance = hit.t ?? 26;
+    const point = pingPosition(
+      { x: eye.x, y: eye.y, z: eye.z },
+      { x: dir.x, y: dir.y, z: dir.z },
+      Math.max(2, Math.min(distance, 220)),
+    );
+    const area = subAreaAt(point.x, point.z);
+    addPing(this.pings, createPing(kind, point, "self", area?.name ?? ""));
+    this.lastPingAt = this.time;
+    this.pingWheelOpen = false;
+    audio.uiClick();
+    this.announce(pingLabel(kind), area?.name ?? `${Math.round(distance)} M`, "info");
+    return true;
+  }
+
+  /** Live markers, in world order, aged out. Read by the HUD/React layer. */
+  markers(): readonly ScreenMarker[] {
+    return this.markerScratch;
+  }
+
+  /** Pings in their wire form, for the squad channel. */
+  pingWire(): ReturnType<typeof toWire>[] {
+    return this.pings.map((ping) => toWire(ping));
+  }
+
+  /** Seconds the wheel's cooldown still has to run (for the HUD). */
+  pingCooldown(): number {
+    const left = PING.cooldown - (this.time - this.lastPingAt);
+    return left > 0 ? left : 0;
+  }
+
+  /**
+   * Projects the ping list for the HUD.
+   *
+   * Occlusion is a single world raycast per marker, and only at the HUD's ~12 Hz
+   * cadence — never per frame. The result is written into `markerScratch`, so a
+   * busy squad does not allocate a marker list 60 times a second.
+   */
+  private projectMarkers(): ScreenMarker[] {
+    if (this.pings.length === 0) {
+      this.markerScratch.length = 0;
+      return this.markerScratch;
+    }
+    const width = this.canvas.clientWidth || 1280;
+    const height = this.canvas.clientHeight || 720;
+    const cam = this.camera;
+    const origin = cam.position;
+    poolMarkers(
+      this.pings,
+      { x: origin.x, y: origin.y, z: origin.z },
+      (v) => v.project(cam),
+      { width, height },
+      (ping) => {
+        const dx = ping.x - origin.x;
+        const dy = ping.y - origin.y;
+        const dz = ping.z - origin.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < 2) return 0;
+        const dir = new THREE.Vector3(dx / dist, dy / dist, dz / dist);
+        const hit = this.world.raycast(origin, dir, dist - 0.6);
+        return hit.t !== null && hit.t < dist - 0.6 ? 1 : 0;
+      },
+      this.markerScratch,
+    );
+    return this.markerScratch;
+  }
+
+  // ------------------------------------------------------------
+  // ladders (task 5H)
+  // ------------------------------------------------------------
+
+  /** Grabs the nearest ladder, or lets go. Called from the interact path. */
+  private toggleLadder(): boolean {
+    if (this.ladder !== null) {
+      this.ladder = null;
+      this.announce("RELEASED LADDER");
+      return true;
+    }
+    const interiors = this.world.interiors;
+    if (!interiors) return false;
+    const p = this.player.pos;
+    const node = interiors.nearest(p.x, p.y + 1, p.z, 2.6);
+    if (node === null || node.kind !== "ladder") return false;
+    const entry = interiors.ladders[node.index];
+    if (entry === undefined) return false;
+    this.ladder = { state: entry.state, x: entry.x, z: entry.z };
+    audio.footstep("hard", 0.5);
+    this.announce("LADDER — W TO CLIMB, S TO DESCEND");
+    return true;
+  }
+
+  /**
+   * Moves the player along the ladder.
+   *
+   * The brief asks the ladder to connect into 5B's movement rather than invent a
+   * camera mode, so this drives the player's own `pos.y` and hands control back
+   * the moment the top (or the ground) is reached.
+   */
+  private stepLadder(dt: number): void {
+    const climb = this.ladder;
+    if (climb === null) return;
+    const p = this.player;
+    if (p.dead || this.phase !== "combat") {
+      this.ladder = null;
+      return;
+    }
+    p.pos.x = climb.x;
+    p.pos.z = climb.z;
+    const up = this.input.keys.has(this.binds.forward);
+    const down = this.input.keys.has(this.binds.back) || this.input.keys.has(this.binds.crouch);
+    const step = stepLadder(climb.state, dt, up, down);
+    climb.state = step.state;
+    p.pos.y = step.y;
+    p.vel.set(0, 0, 0);
+    if (step.finished) {
+      this.ladder = null;
+      if (up) this.announce("ONTO THE LEDGE");
+    }
+  }
+
+  // ------------------------------------------------------------
+  // interiors: the interact path
+  // ------------------------------------------------------------
+
+  /**
+   * Interact with the interior kit in reach. Returns true when it handled the
+   * press, so `tryPickup` can fall through to the loot station logic.
+   */
+  private tryInterior(): boolean {
+    const interiors = this.world.interiors;
+    if (!interiors) return false;
+    const p = this.player.pos;
+    const node = interiors.nearest(p.x, p.y + 1, p.z, 2.6);
+    if (node === null) return false;
+    if (node.kind === "ladder") return this.toggleLadder();
+    if (node.kind === "door") {
+      const before = interiors.doors[node.index]?.state.open ?? false;
+      interiors.actDoor(node.index, "toggle");
+      audio.uiClick();
+      this.announce(before ? "DOOR CLOSED" : "DOOR OPENED");
+      return true;
+    }
+    if (node.kind === "chest") {
+      const result = interiors.searchChest(node.index);
+      if (result.opened) {
+        audio.pickup();
+        this.addCash("pickup2");
+        this.announce("CHEST SEARCHED", "Cash inside");
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Kicks the door in reach (the loud option, bound to the use key). */
+  kickDoor(): boolean {
+    const interiors = this.world.interiors;
+    if (!interiors) return false;
+    const p = this.player.pos;
+    const node = interiors.nearest(p.x, p.y + 1, p.z, 2.6);
+    if (node === null || node.kind !== "door") return false;
+    interiors.actDoor(node.index, "kick");
+    audio.footstep("hard", 1);
+    this.announce("DOOR KICKED IN");
+    return true;
+  }
+
+  /** Chains a barrel explosion over the world's explosive list (≤ 3 hops). */
+  chainBarrels(from: { x: number; z: number }): number {
+    const nodes = this.world.explosives.map((e, i) => ({
+      id: `${i}`,
+      x: e.pos.x,
+      z: e.pos.z,
+      alive: !e.dead,
+    }));
+    const plan = planChain(from, nodes);
+    for (let hop = 0; hop < plan.order.length; hop += 1) {
+      const node = plan.order[hop];
+      const explosive = this.world.explosives[Number(node.id)];
+      if (explosive === undefined || explosive.dead) continue;
+      this.detonateBarrel(explosive, { player: true });
+      void chainDamage(hop + 1);
+    }
+    return plan.hops;
+  }
+
+  // ------------------------------------------------------------
+  // cartography (task 5H)
+  // ------------------------------------------------------------
+
+  /** Draws contours, footprints and sub-area names onto the tactical map. */
+  private drawCartography(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    big: boolean,
+    toPx: (x: number, z: number) => [number, number],
+  ): void {
+    if (this.contourCache === null) {
+      this.contourCache = contourLines(terrainHeight, MAP_SIZE, big ? 96 : 48);
+    }
+    if (this.footprintCache === null) this.footprintCache = footprintsFrom(this.world.colliders);
+
+    // Contours: thin, low-contrast, every fifth line heavier.
+    ctx.save();
+    ctx.lineWidth = big ? 1 : 0.6;
+    for (const line of this.contourCache) {
+      const major = Math.round(line.height) % 100 === 0;
+      ctx.strokeStyle = major ? "rgba(255,240,200,0.34)" : "rgba(210,225,235,0.16)";
+      ctx.beginPath();
+      for (let i = 0; i + 1 < line.points.length; i += 2) {
+        const [ax, ay] = toPx(line.points[i][0], line.points[i][1]);
+        const [bx, by] = toPx(line.points[i + 1][0], line.points[i + 1][1]);
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+      }
+      ctx.stroke();
+    }
+    // Footprints: the colliders, drawn as hairlines so cover is legible.
+    ctx.strokeStyle = "rgba(255,255,255,0.22)";
+    ctx.lineWidth = big ? 1 : 0.5;
+    for (const fp of this.footprintCache) {
+      const [fx, fy] = toPx(fp.x - fp.w / 2, fp.z - fp.d / 2);
+      ctx.strokeRect(fx, fy, (fp.w / MAP_SIZE) * w, (fp.d / MAP_SIZE) * h);
+    }
+    // Named sub-areas: only where the map has room for the name.
+    if (big) {
+      ctx.fillStyle = "rgba(200,225,240,0.55)";
+      ctx.font = "500 9px 'Rajdhani', sans-serif";
+      ctx.textAlign = "center";
+      for (const area of visibleSubAreas(2)) {
+        const [ax, ay] = toPx(area.x, area.z);
+        ctx.fillText(area.name, ax, ay + 4);
+      }
+    }
+    ctx.restore();
   }
 
   private announce(title: string, sub?: string, tone: "info" | "warn" | "good" = "info") {

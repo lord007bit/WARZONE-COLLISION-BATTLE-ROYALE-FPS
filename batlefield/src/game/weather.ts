@@ -45,8 +45,15 @@ export interface WeatherPreset {
    * Post-exposure applied to the whole frame (`renderer.toneMappingExposure`).
    *
    * Phase 4B calibrated this band against the tonemapped output: below ~0.7 the
-   * scene turns muddy, above ~0.95 sunlit concrete and sand clip to white. Every
-   * preset therefore lives in 0.78–0.90 and the calibration suite enforces the
+   * scene turns muddy, above ~0.95 sunlit concrete and sand clip to white.
+   *
+   * 5G.0 pulled the whole band down a further ~0.04 (clear 0.86 → 0.82) after
+   * the Wave II playtest reported the washed-out framing had returned. The cause
+   * was content (a 52 %-white cloud deck and an additive gas wall), not this
+   * number, but the lowered band buys back the *contrast* the brief asks for:
+   * richer shadows on concrete, sand and road, with no clipping on any of the
+   * three quality tiers (exposure is tier-blind — see `pipeline.applyExposure`).
+   * Every preset lives in 0.78–0.86 and the calibration suite enforces the
    * 0.72–0.92 window.
    */
   exposure: number;
@@ -63,31 +70,31 @@ export const WEATHERS: Record<WeatherKind, WeatherPreset> = {
   // what pushed sunlit concrete, sand and the sky into clipped white.
   clear: {
     kind: "clear", name: "CLEAR SKIES",
-    sunElev: 52, sunAzim: 35, sunColor: 0xfff4e2, sunIntensity: 2.05,
-    skyTop: 0x2a63a8, skyHorizon: 0xa8c4d6, fogColor: 0xaec4d2, fogDensity: 0.00095,
-    hemiSky: 0x8fb2d8, hemiGround: 0x424c3a, hemiIntensity: 0.32,
-    rain: false, cloud: 0.25, exposure: 0.86, envIntensity: 0.40, bgIntensity: 0.55,
+    sunElev: 52, sunAzim: 35, sunColor: 0xfff4e2, sunIntensity: 1.95,
+    skyTop: 0x2a63a8, skyHorizon: 0xa8c4d6, fogColor: 0xaec4d2, fogDensity: 0.00105,
+    hemiSky: 0x8fb2d8, hemiGround: 0x424c3a, hemiIntensity: 0.28,
+    rain: false, cloud: 0.25, exposure: 0.82, envIntensity: 0.34, bgIntensity: 0.46,
   },
   rain: {
     kind: "rain", name: "STORM FRONT",
     sunElev: 38, sunAzim: 60, sunColor: 0xc3ccd2, sunIntensity: 0.58,
     skyTop: 0x323c46, skyHorizon: 0x67717a, fogColor: 0x5e6a73, fogDensity: 0.0024,
-    hemiSky: 0x6b7681, hemiGround: 0x2f362d, hemiIntensity: 0.30,
-    rain: true, cloud: 1.0, exposure: 0.80, envIntensity: 0.28, bgIntensity: 0.42,
+    hemiSky: 0x6b7681, hemiGround: 0x2f362d, hemiIntensity: 0.28,
+    rain: true, cloud: 1.0, exposure: 0.78, envIntensity: 0.26, bgIntensity: 0.40,
   },
   dusk: {
     kind: "dusk", name: "GOLDEN HOUR",
-    sunElev: 9, sunAzim: 268, sunColor: 0xff8f45, sunIntensity: 1.35,
+    sunElev: 9, sunAzim: 268, sunColor: 0xff8f45, sunIntensity: 1.3,
     skyTop: 0x1f2b55, skyHorizon: 0xe07a45, fogColor: 0xa9714f, fogDensity: 0.0014,
-    hemiSky: 0x4d4576, hemiGround: 0x3a2f26, hemiIntensity: 0.24,
-    rain: false, cloud: 0.35, exposure: 0.90, envIntensity: 0.30, bgIntensity: 0.48,
+    hemiSky: 0x4d4576, hemiGround: 0x3a2f26, hemiIntensity: 0.22,
+    rain: false, cloud: 0.35, exposure: 0.86, envIntensity: 0.26, bgIntensity: 0.44,
   },
   fog: {
     kind: "fog", name: "DENSE FOG",
     sunElev: 30, sunAzim: 120, sunColor: 0xc9cfca, sunIntensity: 0.62,
-    skyTop: 0x7c848a, skyHorizon: 0xa2a8a7, fogColor: 0x9aa2a0, fogDensity: 0.0052,
-    hemiSky: 0x939b9d, hemiGround: 0x444a40, hemiIntensity: 0.40,
-    rain: false, cloud: 0.9, exposure: 0.84, envIntensity: 0.34, bgIntensity: 0.50,
+    skyTop: 0x7c848a, skyHorizon: 0xa2a8a7, fogColor: 0x9aa2a0, fogDensity: 0.0056,
+    hemiSky: 0x939b9d, hemiGround: 0x444a40, hemiIntensity: 0.36,
+    rain: false, cloud: 0.9, exposure: 0.82, envIntensity: 0.30, bgIntensity: 0.46,
   },
 };
 
