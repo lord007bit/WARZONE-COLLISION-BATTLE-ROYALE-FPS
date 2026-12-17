@@ -4,6 +4,7 @@
 import * as THREE from "three";
 import { clamp } from "./utils";
 import { cloudLayerAlpha, cloudLayerColor } from "./lighting";
+import { lightningSunBoost } from "./landmarks";
 
 /** The two deck altitudes (metres): one under the flight path, one above it. */
 const CLOUD_DECK_ALTITUDES: readonly number[] = [188, 320];
@@ -313,7 +314,10 @@ export class SkyEnv {
     this.sun.target.position.set(snapX, 0, snapZ);
     this.sun.target.updateMatrixWorld();
     const horizon = clamp(dir.y * 3, 0.15, 1);
-    this.sun.intensity = p.sunIntensity * horizon + this.lightning * 6;
+    // The strike envelope is clamped by `lightningSunBoost` (≤ 2.4), so a
+    // lightning flash can lift the key light but never blow the frame out, and
+    // it always decays back to the preset (task 5G).
+    this.sun.intensity = p.sunIntensity * horizon + lightningSunBoost(this.lightning);
   }
 
   update(dt: number, focus: THREE.Vector3) {
@@ -338,11 +342,20 @@ export class SkyEnv {
       if (mesh.visible) anyVisible = true;
     }
     this.cloudDeck.visible = anyVisible;
-    if (anyVisible) {
-      this.cloudDeck.position.set(focus.x, 0, focus.z);
-      this.cloudTex.offset.x = (this.cloudTex.offset.x + dt * 0.004) % 1;
-      this.cloudTex.offset.y = (this.cloudTex.offset.y + dt * 0.0025) % 1;
-    }
+    if (anyVisible) this.cloudDeck.position.set(focus.x, 0, focus.z);
+  }
+
+  /**
+   * Applies the wind offset the ambient director computed (task 5G).
+   *
+   * The deck's scroll used to be advanced here, which meant two systems owned
+   * one texture offset once the ambient layer arrived. `AmbientDirector` now
+   * owns the wind (it also drives the dust and the tracers), and this is the
+   * single write into the deck's `offset`.
+   */
+  driftCloud(x: number, y: number) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    this.cloudTex.offset.set(x, y);
   }
 
   flash() {

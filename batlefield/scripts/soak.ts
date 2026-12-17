@@ -42,7 +42,13 @@ import { PeerRenderer } from "../src/game/peers";
 import { VehicleManager, type VehicleWorld } from "../src/game/vehicles";
 import { terrainHeight } from "../src/game/world";
 import { Zone } from "../src/game/zone";
-import { WEATHERS, buildWeatherTimeline, weatherAt, type WeatherKind } from "../src/game/weather";
+import {
+  WEATHERS,
+  buildWeatherTimeline,
+  weatherAt,
+  weatherParams,
+  type WeatherKind,
+} from "../src/game/weather";
 import { composerPlan } from "../src/game/pipeline";
 import {
   CLOUD_LAYER,
@@ -91,6 +97,8 @@ import { landingImpact, mantlePoint, planMantle, slideSpeed, startSlide } from "
 import { GRENADE_KINDS, blastDamage, throwVelocity } from "../src/game/grenades";
 import { SmokeField } from "../src/game/smoke";
 import { GAS_GRADE_TINT, createMask, gasGrade, stepMask } from "../src/game/gasmask";
+import { LANDMARKS, LIGHTNING_SUN_ADD, Landmarks } from "../src/game/landmarks";
+import { AmbientDirector } from "../src/game/ambient";
 import { beginSelfRevive, createSelfRevive, stepSelfRevive } from "../src/game/revive";
 import { Zone as FinalZone } from "../src/game/zone";
 import {
@@ -544,6 +552,104 @@ function exerciseSystems(
       rings += 1;
     }
     counts.gasWallPhases = rings;
+  }
+
+  // ---- 5G: the ten landmarks, their LODs and their budget ----
+  {
+    // A counting `SceneBuilder`, exactly the one the unit suite uses: the
+    // landmark set is built (and its geometry counted) without a renderer.
+    let tris = 0;
+    let merged = 0;
+    const materials = new Map<string, THREE.Material>();
+    const count = (geo: THREE.BufferGeometry): void => {
+      const index = geo.index;
+      tris += index ? index.count / 3 : geo.attributes.position.count / 3;
+    };
+    const builder = {
+      box(material: THREE.Material, _x: number, _y: number, _z: number, w: number, h: number, d: number) {
+        merged += 1;
+        materials.set(material.uuid, material);
+        count(new THREE.BoxGeometry(w, h, d));
+      },
+      add(material: THREE.Material, geometry: THREE.BufferGeometry) {
+        merged += 1;
+        materials.set(material.uuid, material);
+        count(geometry);
+      },
+      collider() {},
+      material(name: string, scale = 1, tint?: number) {
+        const key = `${name}|${scale}|${tint ?? 0}`;
+        const hit = materials.get(key);
+        if (hit !== undefined) return hit;
+        const made = new THREE.MeshStandardMaterial();
+        materials.set(key, made);
+        return made;
+      },
+    };
+    const landmarks = new Landmarks(builder, () => 0);
+    check(landmarks.stats.staticTriangles > 2000, `cycle ${cycle}: landmarks built no geometry`);
+    check(landmarks.stats.staticTriangles < 160_000, `cycle ${cycle}: landmark tris ${landmarks.stats.staticTriangles}`);
+    check(landmarks.stats.dynamicMeshes <= 14, `cycle ${cycle}: ${landmarks.stats.dynamicMeshes} landmark draws`);
+    check(merged > 200, `cycle ${cycle}: only ${merged} landmark pieces`);
+
+    // Drive the LODs from inside every POI: each landmark must animate there,
+    // and from 3 km away nothing may animate at all.
+    let ticks = 0;
+    let lods = 0;
+    for (const spec of LANDMARKS) {
+      const near = new THREE.Vector3(spec.x + 12, 6, spec.z + 12);
+      for (let i = 0; i < 20; i += 1) {
+        const animated = landmarks.update(DT, near);
+        ticks += 1;
+        checkFinite(animated, `cycle ${cycle}: ${spec.id} animated count`);
+        if (animated > 0) lods += 1;
+      }
+      check(landmarks.update(DT, near) > 0, `cycle ${cycle}: ${spec.id} did not animate under its own POI`);
+      for (const child of landmarks.group.children) {
+        for (const v of child.position.toArray()) checkFinite(v, `cycle ${cycle}: ${child.name} position`);
+      }
+    }
+    check(landmarks.update(DT, new THREE.Vector3(3200, 600, 3200)) === 0, `cycle ${cycle}: far LOD still animating`);
+    landmarks.dispose();
+    check(landmarks.group.children.length === 0, `cycle ${cycle}: landmark meshes survived dispose`);
+    counts.landmarkTicks = ticks;
+    counts.landmarkLods = lods;
+    for (const material of materials.values()) material.dispose();
+  }
+
+  // ---- 5G: the ambient director ----
+  {
+    const before = scene.children.length;
+    const ambient = new AmbientDirector(scene, mulberry32(cycle * 7717 + 5));
+    ambient.build("high");
+    ambient.setWeather(weatherParams("rain"));
+    const eye = new THREE.Vector3(player.pos.x, player.pos.y + 30, player.pos.z);
+    let strikes = 0;
+    let maxBoost = 0;
+    let maxDraws = 0;
+    for (let i = 0; i < 240; i += 1) {
+      if (ambient.update(DT, eye)) strikes += 1;
+      maxBoost = Math.max(maxBoost, ambient.stats.sunBoost);
+      maxDraws = Math.max(maxDraws, ambient.stats.draws);
+      check(ambient.stats.flash >= 0 && ambient.stats.flash <= 1, `cycle ${cycle}: flash ${ambient.stats.flash}`);
+      checkFinite(ambient.cloudOffset.x, `cycle ${cycle}: cloud drift`);
+      checkFinite(ambient.stats.triangles, `cycle ${cycle}: ambient tris`);
+    }
+    ambient.setWeather(weatherParams("clear"));
+    for (let i = 0; i < 60; i += 1) ambient.update(DT, eye);
+    check(ambient.stats.flash === 0, `cycle ${cycle}: the lightning stuck bright`);
+    check(maxBoost <= LIGHTNING_SUN_ADD + 1e-9, `cycle ${cycle}: lightning boost ${maxBoost}`);
+    check(maxDraws <= 3, `cycle ${cycle}: ambient used ${maxDraws} draws`);
+    check(strikes >= 1, `cycle ${cycle}: no thunder in 4 s of rain`);
+    for (const child of ambient.group.children) {
+      const mesh = child as THREE.InstancedMesh;
+      if (mesh.isInstancedMesh) check(mesh.count > 0, `cycle ${cycle}: empty ambient pool`);
+    }
+    ambient.dispose();
+    check(scene.children.length === before, `cycle ${cycle}: the ambient group survived dispose`);
+    counts.ambientFrames = 300;
+    counts.ambientStrikes = strikes;
+    counts.ambientPools = ambient.stats.birds > 0 ? 3 : 0;
   }
 
   return counts;

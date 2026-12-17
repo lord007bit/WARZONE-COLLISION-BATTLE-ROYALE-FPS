@@ -4,6 +4,7 @@
 import * as THREE from "three";
 import { World, terrainHeight, POIS, ISLAND_R } from "./world";
 import { SkyEnv } from "./sky";
+import { AmbientDirector } from "./ambient";
 import { RenderPipeline, skyKindFor } from "./pipeline";
 import {
   WEATHERS,
@@ -190,6 +191,8 @@ export class Game {
   camera: THREE.PerspectiveCamera;
   world: World;
   sky: SkyEnv;
+  /** Living-world director: birds, dust, tracers, thunder (task 5G). */
+  ambient: AmbientDirector;
   fx: ParticleFX;
   loot: LootManager;
   bots: BotManager;
@@ -393,6 +396,8 @@ export class Game {
     this.pipeline = Game.createPipeline(canvas, settings, this.scene, this.camera, this.world.assets);
     this.renderer = this.pipeline.renderer;
     this.sky = new SkyEnv(this.scene, settings.quality);
+    this.ambient = new AmbientDirector(this.scene);
+    this.ambient.build(settings.quality);
     this.fx = new ParticleFX(this.scene, settings.quality);
     this.loot = new LootManager(this.scene);
     this.bots = new BotManager(this.scene);
@@ -467,6 +472,7 @@ export class Game {
 
   dispose() {
     this.disposed = true;
+    this.ambient.dispose();
     cancelAnimationFrame(this.raf);
     window.removeEventListener("resize", this.resize);
     this.detachInput();
@@ -526,6 +532,7 @@ export class Game {
       this.pixelRatioFor(q),
     );
     this.sky.applyShadowQuality(q);
+    this.ambient.build(q);
   }
 
   setSettings(s: SettingsData) {
@@ -1037,6 +1044,7 @@ export class Game {
       true,
       params.bgIntensity,
     );
+    this.ambient.setWeather(params);
     this.fx.setRain(params.rainLevel, this.settings.quality);
     this.world.windowMat.emissiveIntensity = params.windowGlow;
     this.world.lampMat.emissiveIntensity = params.lampGlow;
@@ -3071,7 +3079,12 @@ export class Game {
       sliding: this.player.sliding,
     });
 
-    this.world.update(dt);
+    this.world.update(dt, this.camera.position);
+    // Living world: birds, dust devils, horizon tracers and thunder. The
+    // director owns the envelope; the sky rig owns the light, and the strike is
+    // clamped there (`lightningSunBoost`, never an exposure write).
+    if (this.ambient.update(dt, this.camera.position)) this.sky.flash();
+    this.sky.driftCloud(this.ambient.cloudOffset.x, this.ambient.cloudOffset.y);
     this.renderCamera(dt);
     const cpuStart = performance.now();
     this.pipeline.render();

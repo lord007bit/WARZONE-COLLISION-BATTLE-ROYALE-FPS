@@ -9,6 +9,7 @@ import { MaterialLibrary, type SurfaceName } from "./materials";
 import { bakeTerrainAttributes, createTerrainMaterial, type TerrainSurface } from "./terrain";
 import { createWater, type WaterSurface } from "./water";
 import { FoliageSystem } from "./foliage";
+import { Landmarks } from "./landmarks";
 import {
   buildHangar,
   buildHouse,
@@ -189,6 +190,8 @@ export class World {
   readonly materials: MaterialLibrary = new MaterialLibrary(this.assets);
   /** Terrain splat material (kept so the game can refresh/update it). */
   terrainSurface: TerrainSurface | null = null;
+  /** The ten POI silhouettes and their animated parts (task 5G). */
+  landmarks: Landmarks | null = null;
   waterSurface: WaterSurface | null = null;
   foliage: FoliageSystem | null = null;
   private rng = mulberry32(1337);
@@ -219,11 +222,12 @@ export class World {
     return this.materials.get(name, scale, tint);
   }
 
-  /** Advances animated surfaces (water ripples, foliage wind). */
-  update(dt: number) {
+  /** Advances animated surfaces (water ripples, foliage wind, landmarks). */
+  update(dt: number, focus?: THREE.Vector3) {
     this.waterSurface?.update(dt);
     this.foliage?.update(dt);
     this.terrainSurface?.refresh();
+    if (this.landmarks !== null && focus !== undefined) this.landmarks.update(dt, focus);
   }
 
   /** Releases every GPU resource the world owns. */
@@ -234,6 +238,8 @@ export class World {
     this.waterSurface = null;
     this.foliage?.dispose();
     this.foliage = null;
+    this.landmarks?.dispose();
+    this.landmarks = null;
     for (const mesh of this.treeMeshes) mesh.dispose();
     this.treeMeshes.length = 0;
     this.group.traverse((child) => {
@@ -1013,6 +1019,13 @@ export class World {
       { x: -460, z: 80, rot: 2.6, kind: "truck" },
       { x: 100, z: -300, rot: 1.9, kind: "buggy" },
     ];
+
+    // ---- the ten landmark silhouettes (task 5G) ----
+    // Built *before* the flush so their static geometry rides the existing
+    // per-material merge (0 extra draw calls) and only the animated parts —
+    // dish, beacon, flag, cable car, beam, vents, lamps — become their own
+    // meshes, which `landmarks.test.ts` counts against the draw budget.
+    this.landmarks = new Landmarks(this, (x, z) => terrainHeight(x, z));
 
     this.flushBag(true);
   }
