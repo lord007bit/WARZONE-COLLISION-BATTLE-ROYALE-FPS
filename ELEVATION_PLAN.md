@@ -478,6 +478,8 @@ past 45 m); damage numbers ≤ 24 DOM nodes; arc 1 draw. ≤ +0.4 ms CPU, ≤ +0
 rays); 200 cooked/uncooked throws never leak a mesh or a timer; flash blindness monotonic in
 distance/angle; damage numbers project correctly for all four aspect ratios and behind-camera
 cases; killstreak resets on death; crack cue plays once per near-miss (deduped per bullet).
+
+**Status: shipped** — see §13.6 for the as-built record and the deviations from the numbers above.
 Gates green.
 
 **Risks.** Smoke shader cost → pool + LOD + quality gate. DOM damage numbers in burst fire →
@@ -1209,3 +1211,50 @@ disagree with anything earlier in this document.
   replace the §8 "after 5N" row: Wave I already spends them, so the ceiling cannot be deferred.
 * The **`F1` performance overlay ships in 5A**, not 5N. It is the only way to see the budget while
   the feel work is being tuned, and 5N inherits it instead of introducing it.
+
+### 13.6 Wave I as built (record)
+
+Wave I is complete: **5A `c796604`**, **5B `c527513`**, **5C** (the commit that added this section). Each phase ran the full
+gate (§13.4) to 100 % before its commit. Final numbers: `tsc` 0 · `eslint` 0/0 · **392/392 checks,
+36 suites** · soak **10,920/10,920** over 5 lifecycles · `next build` exit 0.
+
+**What the phases added, in the order a player meets it**
+
+| Phase | Player-visible |
+|---|---|
+| 5A | Patterned recoil with permanent climb, camera punch and tilt, sprint-to-fire delay, breath hold, weapon inspect, per-optic reticles with scope vignette, `F1` frame-budget overlay |
+| 5B | Tactical sprint with a stamina budget, slide and slide-cancel into ADS, mantle over 0.58–1.35 m ledges, landing weight with camera dip and dust, footstep cadence from speed |
+| 5C | Hold `G` to cook a frag (ring + accelerating clicks, detonates in hand past 2.5 s), 3-second predicted arc with landing ring, smoke/flash/incendiary, smoke that hides players from AI and from each other, plate shatter with stagger, damage numbers, headshot chime, double/triple/quad/multi banners, directional near-miss cracks |
+
+**As-built deviations from the phase specs** (all deliberate; the code carries the reasoning):
+
+* **Grenades are driven by the match layer, not the player.** Cooking needs the fuse, the arc solve
+  and the effects in one place, so `Player.update` no longer owns the throw; `Game.updateThrowables`
+  does, and the `throwGrenade` player hook is a no-op kept for interface compatibility.
+* **One smoke field, three consumers.** `SmokeField` is queried by AI acquisition (`losClear`),
+  by the HUD (`smokeAtAim` → `obscuration`) and by blast LOS. A cloud blocks when the ray crosses
+  **55 % of its diameter**, *or* when either endpoint stands inside a live volume — the second rule
+  closes the hole where two players in the same cloud could see each other perfectly.
+* **Smoke radius is 5.2 m, not 9 m.** Nine metres of radius is an 18 m cloud: it swallowed whole
+  POIs, read as fog rather than a smoke screen, and made the 6-volume pool useless. 5.2 m matches
+  the frag's 9 m *diameter* and the visual puff that carries it.
+* **Flash saturates in the near field.** Blindness is full inside a quarter of the radius and falls
+  off linearly to the rim; without the near field a flash at 2 m was *weaker* than one at 5 m, which
+  players read as a bug. The white-out is a CSS-variable peak, so `prefers-reduced-motion` dims it to
+  45 % without JavaScript (a full-brightness white frame is a photosensitivity hazard).
+* **Plate breaks stagger.** A broken plate sets `bot.flinch = 0.35 s`, during which the bot tracks
+  but cannot fire. Shard count is fixed at 8 regardless of the quality multiplier: it is a read-out,
+  so it must not change shape with the graphics setting.
+* **A blinded bot is genuinely out of the fight.** `think()` returns early while `blinded > 0` and
+  the FSM gains a `blind` state. Without that early return the next think tick re-acquired the
+  target and the flashbang did nothing.
+* **A kill chain is a window, not a counter.** 4.5 s (`feedback.ts`), reset on death along with the
+  cook state. Two kills outside the window are two kills.
+* **Feedback motion is CSS, expiry is React.** Damage numbers and banners animate with keyframes;
+  `GameApp` prunes the arrays on one 250 ms timer. No component reads a clock during render
+  (the lint rule that enforces it is `react-hooks/purity`), and the DOM node ceiling stays at 24.
+* **New keybind `V` cycles the throwable.** `B` was already `fireMode`.
+
+**Deferred to later waves, as planned:** bots throwing grenades of their own and full smoke-aware
+tactical behaviour (5I); barrel chains and world reaction (5G); the audio mix that scores the new
+cues (5K). The playtest after 5C is the gate for all of Wave II–V.

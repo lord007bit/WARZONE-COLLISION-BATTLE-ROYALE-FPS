@@ -1,6 +1,7 @@
 // ============================================================
 // BOTS — AI combatants: loot, rotate, engage, flee, revive
 // ============================================================
+import { PLATE_FLINCH } from "./feedback";
 import * as THREE from "three";
 import { terrainHeight } from "./world";
 import { WeaponInstance } from "./types";
@@ -43,7 +44,9 @@ export const BOT_LOD = {
 export type Difficulty = 0 | 1 | 2; // recruit | regular | veteran
 export type BotState =
   | "drop" | "loot" | "rotate" | "engage" | "flee" | "heal"
-  | "revive" | "follow" | "downed" | "dead";
+  | "revive" | "follow" | "downed" | "dead"
+  /** Flashbanged: cannot see, does not shoot, recovers on its own (task 5C). */
+  | "blind";
 
 export interface TargetInfo {
   pos: THREE.Vector3;
@@ -124,6 +127,10 @@ export class Bot {
   bleedout = 0;
   weapon: WeaponInstance;
   state: BotState = "drop";
+  /** Seconds of flash blindness left; while > 0 the bot has no target. */
+  blinded = 0;
+  /** Stagger after a plate break; while > 0 the bot cannot pull the trigger. */
+  flinch = 0;
   stateT = 0;
   destination = new THREE.Vector3();
   lootTarget: LootEntity | null = null;
@@ -235,6 +242,10 @@ export class Bot {
       if (this.armor <= 0) { this.armor = 0; broke = true; }
     }
     this.hp -= remaining;
+    // A broken plate is the loudest thing that happens to a soldier short of
+    // dying: the shards ring, the shoulder drops, and for a beat they cannot
+    // shoot back. Without the stagger, armour would just be a bigger health bar.
+    if (broke && this.hp > 0) this.flinch = PLATE_FLINCH;
     if (this.hp <= 0) return { died: true, armorBroke: broke };
     return { died: false, armorBroke: broke };
   }
@@ -259,6 +270,19 @@ export class Bot {
         this.state = "dead";
       }
       return;
+    }
+
+    // ---------- plate-break stagger (task 5C) ----------
+    if (this.flinch > 0) this.flinch = Math.max(0, this.flinch - dt);
+
+    // ---------- flash blindness (task 5C) ----------
+    // A blinded bot keeps running but cannot acquire, aim or shoot: the smoke
+    // and flash systems are only worth using if they actually take the AI out
+    // of the fight for a moment.
+    if (this.blinded > 0) {
+      this.blinded = Math.max(0, this.blinded - dt);
+      this.target = null;
+      if (this.blinded === 0 && this.state === "blind") this.state = "rotate";
     }
 
     // ---------- parachute descent ----------
@@ -327,6 +351,11 @@ export class Bot {
         const d = this.pos.distanceTo(pp);
         if (d > 14) { moveTarget = pp; moveSpeed = d > 30 ? 5.6 : 4.6; }
         else this.state = "rotate";
+        break;
+      }
+      case "blind": {
+        // Staggered, weapon down, standing still. `update` restores the state
+        // when the blind expires.
         break;
       }
       case "engage": {
@@ -456,6 +485,12 @@ export class Bot {
   }
 
   private think(world: BotWorld, sensors: BotSensors, squadmates: Bot[], time: number) {
+    // 0. blinded: no acquisition, no plan. The flash has to actually take the bot
+    // out of the fight, and `think` is where every decision (including target
+    // acquisition) is made — without this early return the blind would be
+    // cleared by the next think tick and would do nothing at all.
+    if (this.blinded > 0) return;
+
     // 1. target acquisition
     const t = sensors.acquire(this);
     if (t) {
@@ -596,6 +631,9 @@ export class Bot {
 
   private combatFire(dt: number, hooks: BotHooks) {
     if (!this.target) return;
+    // Staggered by a plate break: hold the shot. The aim still tracks, so the
+    // player wins tempo rather than free damage.
+    if (this.flinch > 0) return;
     if (this.reactT > 0) { this.reactT -= dt; return; }
     if (this.reloadT > 0) {
       this.reloadT -= dt;

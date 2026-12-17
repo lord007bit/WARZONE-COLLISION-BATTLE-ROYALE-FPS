@@ -228,6 +228,17 @@ export interface HudState {
   mantling: boolean;
   /** Current locomotion state, for the mode label. */
   moveMode: string;
+  // ---- Phase 5C throwables ----
+  /** Selected throwable id. */
+  grenadeKind: string;
+  /** Seconds the current throwable has been cooking (0 when not cooking). */
+  cook: number;
+  /** Safe cook window for the selected throwable. */
+  cookMax: number;
+  /** 0..1 smoke between the player's eye and their aim point. */
+  smoke: number;
+  /** Seconds of flash blindness left. */
+  flash: number;
 }
 
 /** The optic overlay's input: which reticle, how far into the sight, how big. */
@@ -445,7 +456,16 @@ export type UIEvent =
   | { type: "contract"; contracts: ContractState[] }
   | { type: "inventory"; snapshot: InventorySnapshot }
   | { type: "death"; info: DeathInfo }
-  | { type: "shotHit"; headshot: boolean; killed: boolean };
+  | { type: "shotHit"; headshot: boolean; killed: boolean }
+  // ---- Phase 5C: combat feedback ----
+  /** One damage number, in world space; the HUD projects it. */
+  | { type: "damageNumber"; amount: number; headshot: boolean; x: number; y: number; z: number }
+  /** A flashbang blinded the player for `seconds`, coming from `angle`. */
+  | { type: "flash"; seconds: number; angle: number }
+  /** A bullet cracked past the player's head; `angle` is its bearing. */
+  | { type: "nearMiss"; angle: number }
+  /** Two or more kills inside the multi-kill window. */
+  | { type: "multiKill"; count: number };
 
 /** One attached mod, as the backpack lists it. */
 export interface InventoryAttachmentView {

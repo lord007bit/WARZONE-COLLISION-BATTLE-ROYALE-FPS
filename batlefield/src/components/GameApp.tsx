@@ -51,6 +51,10 @@ import {
 import Lobby from "./Lobby";
 import Hud from "./Hud";
 import { PerfOverlay } from "./PerfOverlay";
+import { DamageNumbers, type DamageNumber } from "./DamageNumbers";
+import { HitFeedback, type CrackTick, type KillChain } from "./HitFeedback";
+import { ThrowHud } from "./ThrowHud";
+import { bindingHint } from "@/lib/keybinds";
 import MapOverlay from "./MapOverlay";
 import EndScreen from "./EndScreen";
 import SettingsModal from "./SettingsModal";
@@ -204,6 +208,11 @@ function GameShell() {
   const [killConfirm, setKillConfirm] = useState<{ victim: string; headshot: boolean; key: number } | null>(null);
   const [endStats, setEndStats] = useState<MatchEndStats | null>(null);
   const [contracts, setContracts] = useState<ContractState[]>([]);
+  // ---- Phase 5C combat feedback (event-stream state, pruned on a timer) ----
+  const [damageNumbers, setDamageNumbers] = useState<DamageNumber[]>([]);
+  const [killChains, setKillChains] = useState<KillChain[]>([]);
+  const [cracks, setCracks] = useState<CrackTick[]>([]);
+  const feedbackId = useRef(1);
   const [settings, setSettings] = useState<SettingsData>(() => loadInitialSettings());
   /**
    * Settings as the engine must see them at boot. `applySettings` is the only
@@ -508,6 +517,9 @@ function GameShell() {
           setPaused(false);
           setDeathInfo(null);
           setInventoryOpen(false);
+          setDamageNumbers([]);
+          setKillChains([]);
+          setCracks([]);
         }
         // The card and the backpack belong to a live match; once it is over
         // the result screen owns the screen.
@@ -546,6 +558,39 @@ function GameShell() {
         setHitmark({ key: Date.now(), headshot: ev.headshot, kill: ev.killed });
         break;
       }
+      case "damageNumber": {
+        // Pooled and capped: a close-range shotgun blast is eight numbers, and a
+        // 24-node ceiling is enough to read without turning the screen into a
+        // spreadsheet.
+        const id = feedbackId.current++;
+        const now = typeof performance === "undefined" ? Date.now() : performance.now();
+        setDamageNumbers((list) => [
+          ...list.filter((n) => now - n.at < 900).slice(-23),
+          { id, amount: ev.amount, headshot: ev.headshot, x: ev.x, y: ev.y, z: ev.z, at: now },
+        ]);
+        break;
+      }
+      case "nearMiss": {
+        const id = feedbackId.current++;
+        const now = typeof performance === "undefined" ? Date.now() : performance.now();
+        const yaw = gameRef.current?.player.yaw ?? 0;
+        setCracks((list) => [
+          ...list.filter((c) => now - c.at < 600).slice(-3),
+          { id, angle: ev.angle - yaw + Math.PI, at: now },
+        ]);
+        break;
+      }
+      case "multiKill": {
+        const id = feedbackId.current++;
+        const now = typeof performance === "undefined" ? Date.now() : performance.now();
+        setKillChains((list) => [...list.filter((c) => now - c.at < 2500).slice(-2), { id, count: ev.count, at: now }]);
+        break;
+      }
+      case "flash":
+        // The white-out itself is drawn by `ThrowHud` from `hud.flash`; the event
+        // exists so the announce strip can explain it.
+        setAnnounce({ title: "FLASHED", sub: `${ev.seconds.toFixed(1)}s BLIND`, tone: "warn", key: Date.now() });
+        break;
       case "killConfirm":
         setKillConfirm({ victim: ev.victim, headshot: ev.headshot, key: Date.now() });
         setTimeout(() => setKillConfirm(null), 1700);
@@ -674,6 +719,19 @@ function GameShell() {
       gameRef.current = null;
     };
   }, [handleEvent, isClient, probeFatal, submitMatch]);
+
+  // Combat-feedback expiry (Phase 5C): the components are pure, so the parent
+  // prunes with one timer instead of each node holding its own.
+  useEffect(() => {
+    if (phase !== "combat" && phase !== "drop" && phase !== "spectate") return;
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      setDamageNumbers((l) => (l.some((n) => now - n.at > 900) ? l.filter((n) => now - n.at <= 900) : l));
+      setCracks((l) => (l.some((c) => now - c.at > 600) ? l.filter((c) => now - c.at <= 600) : l));
+      setKillChains((l) => (l.some((c) => now - c.at > 2500) ? l.filter((c) => now - c.at <= 2500) : l));
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [phase]);
 
   // Modal overlays own the keyboard: no pause toggling or firing behind them.
   // (The backpack also releases the pointer itself — see `setInventoryOpen`.)
@@ -887,6 +945,28 @@ function GameShell() {
             binds: settings.keybinds,
           }}
         />
+      )}
+
+      {/* Phase 5C: world-space damage numbers, kill chains, throwables. */}
+      {inMatch && hud && (
+        <>
+          <DamageNumbers
+            numbers={damageNumbers}
+            getFrame={() => gameRef.current?.cameraFrame() ?? null}
+            palette={paletteFor(settings.colorblind)}
+          />
+          <HitFeedback chains={killChains} cracks={cracks} palette={paletteFor(settings.colorblind)} />
+          <ThrowHud
+            kind={hud.grenadeKind}
+            cook={hud.cook}
+            cookMax={hud.cookMax}
+            count={hud.grenades}
+            smoke={hud.smoke}
+            flash={hud.flash}
+            palette={paletteFor(settings.colorblind)}
+            cycleHint={bindingHint(settings.keybinds, "grenadeCycle")}
+          />
+        </>
       )}
 
       {/* F1 frame budget: mounts only while open, and only a match has one. */}

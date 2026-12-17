@@ -315,6 +315,51 @@ canvas.game-canvas {
 /* Sight pictures moved to `components/OpticOverlay.tsx` in Phase 5A: the scope
    vignette is now per-optic geometry, not one hard-coded circle. */
 
+/* ---- Phase 5C: combat feedback (motion lives in CSS, expiry in React) ---- */
+@keyframes dmg-rise {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(1.08); }
+  20%  { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  to   { opacity: 0; transform: translate(-50%, -62%) scale(0.94); }
+}
+.dmg-num {
+  transform: translate(-50%, -50%);
+  animation: dmg-rise 0.85s cubic-bezier(0.2, 0.8, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes chain-pop {
+  0%   { opacity: 0; transform: translate(-50%, 6px) scale(0.94); }
+  12%  { opacity: 1; transform: translate(-50%, 0) scale(1.02); }
+  20%  { transform: translate(-50%, 0) scale(1); }
+  78%  { opacity: 1; }
+  100% { opacity: 0; transform: translate(-50%, -8px) scale(1); }
+}
+.chain-banner {
+  animation: chain-pop 2.4s ease-out forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes crack-fade {
+  from { opacity: 0.9; }
+  to   { opacity: 0; }
+}
+.crack-tick {
+  animation: crack-fade 0.5s linear forwards;
+}
+
+/* Full-screen flash (Phase 5C). Peak brightness is a variable so the OS motion
+   preference can dim the strobe without hiding the effect. */
+.flash-overlay {
+  --flash-peak: 1;
+}
+
+/* A player who asked for less motion gets the information without the movement. */
+@media (prefers-reduced-motion: reduce) {
+  .flash-overlay { --flash-peak: 0.45; }
+  .dmg-num { animation: crack-fade 0.85s linear forwards; }
+  .chain-banner { animation: crack-fade 2.4s linear forwards; }
+}
+
 /* range inputs */
 input[type="range"] {
   -webkit-appearance: none;

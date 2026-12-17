@@ -30,6 +30,10 @@ import "./suites/weather.test";
 import "./suites/netcode.test";
 import "./suites/validation.test";
 import "./suites/keybinds.test";
+import "./suites/grenades.test";
+import "./suites/smoke-los.test";
+import "./suites/project.test";
+import "./suites/feedback.test";
 import "./suites/accessibility.test";
 
 // ---- simulation (`src/game/*`) ----

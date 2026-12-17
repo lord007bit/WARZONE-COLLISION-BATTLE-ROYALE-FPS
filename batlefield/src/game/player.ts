@@ -686,11 +686,9 @@ export class Player {
     }
 
     // ---- grenade ----
-    if (locked && pressed(input.justPressed, this.binds, "grenade") && this.grenades > 0 && !this.inVehicle && this.chute === "off" && !this.downed) {
-      this.grenades--;
-      const dir = this.shotDir.set(0, 0, -1).applyEuler(this.shotEuler.set(this.pitch, this.yaw, 0, "YXZ"));
-      hooks.throwGrenade(this.eyePos, dir);
-    }
+    // Throwing moved to `Game.updateThrowables` in Phase 5C: a throwable is now
+    // held to cook and released to throw, and only the match layer knows the
+    // fuse, the arc preview and the smoke field it feeds.
 
     // ---- heals ----
     if (locked && !this.inVehicle && this.chute === "off") {

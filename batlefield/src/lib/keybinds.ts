@@ -48,6 +48,8 @@ export const KEY_ACTIONS = [
   "inspect",
   /** Hold to steady the aim while ADS. Shares `Shift` with sprint by design. */
   "holdBreath",
+  /** Cycle the carried throwable (frag → smoke → flash → incendiary). */
+  "grenadeCycle",
 ] as const;
 
 export type KeyAction = (typeof KEY_ACTIONS)[number];
@@ -80,6 +82,7 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   slot3: "Digit3",
   inspect: "KeyY",
   holdBreath: "ShiftLeft",
+  grenadeCycle: "KeyV",
 };
 
 /** Human labels for the settings rows. */
@@ -106,12 +109,13 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   slot3: "SIDEARM SLOT",
   inspect: "INSPECT WEAPON",
   holdBreath: "HOLD BREATH",
+  grenadeCycle: "CYCLE THROWABLE",
 };
 
 /** Display grouping in the settings modal. */
 export const KEY_GROUPS: readonly { title: string; actions: readonly KeyAction[] }[] = [
   { title: "MOVEMENT", actions: ["forward", "back", "left", "right", "sprint", "crouch", "jump"] },
-  { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "interact", "use", "holdBreath"] },
+  { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "grenadeCycle", "interact", "use", "holdBreath"] },
   { title: "GEAR", actions: ["armorPlate", "heal", "medkit", "slot1", "slot2", "slot3"] },
   { title: "INTERFACE", actions: ["map", "inventory", "inspect"] },
 ];
