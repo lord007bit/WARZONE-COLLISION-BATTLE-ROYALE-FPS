@@ -42,7 +42,17 @@ import { PeerRenderer } from "../src/game/peers";
 import { VehicleManager, type VehicleWorld } from "../src/game/vehicles";
 import { terrainHeight } from "../src/game/world";
 import { Zone } from "../src/game/zone";
-import { buildWeatherTimeline, weatherAt, type WeatherKind } from "../src/game/weather";
+import { WEATHERS, buildWeatherTimeline, weatherAt, type WeatherKind } from "../src/game/weather";
+import { composerPlan } from "../src/game/pipeline";
+import {
+  CLOUD_LAYER,
+  GAS_WALL,
+  cloudLayerAlpha,
+  exposureFor,
+  gasWallAlpha,
+  gasWallColor,
+  hexLuma,
+} from "../src/game/lighting";
 import { WEAPONS } from "../src/game/weaponsData";
 import type { PeerWire } from "../src/lib/netcode";
 import { mulberry32 } from "../src/game/utils";
@@ -80,7 +90,7 @@ import { recoilStep } from "../src/game/feel";
 import { landingImpact, mantlePoint, planMantle, slideSpeed, startSlide } from "../src/game/locomotion";
 import { GRENADE_KINDS, blastDamage, throwVelocity } from "../src/game/grenades";
 import { SmokeField } from "../src/game/smoke";
-import { createMask, stepMask } from "../src/game/gasmask";
+import { GAS_GRADE_TINT, createMask, gasGrade, stepMask } from "../src/game/gasmask";
 import { beginSelfRevive, createSelfRevive, stepSelfRevive } from "../src/game/revive";
 import { Zone as FinalZone } from "../src/game/zone";
 import {
@@ -465,6 +475,76 @@ function exerciseSystems(
   }
   counts.contractTypes = contracts.length;
   counts.contractTicks = timers;
+
+  // ---- 5G.0: the brightness calibration, exercised end to end ----
+  //
+  // The playtest regression was content, not code paths: a cloud deck and a gas
+  // wall authored by brightness. These counters drive the numbers that keep
+  // both bounded, on every lifecycle, so the fix cannot silently rot.
+  {
+    // Composer chain + exposure: all three tiers, and the exposure is identical
+    // across them (only the passes differ).
+    let tiers = 0;
+    const exposures: number[] = [];
+    for (const quality of ["low", "medium", "high"] as const) {
+      const plan = composerPlan(quality);
+      if (plan.length > 0) {
+        check(plan[plan.length - 1] === "output", `cycle ${cycle}: ${quality} does not end on OutputPass`);
+        check(plan.filter((p) => p === "output").length === 1, `cycle ${cycle}: ${quality} has two OutputPasses`);
+      } else {
+        check(quality === "low", `cycle ${cycle}: only low may skip the composer`);
+      }
+      exposures.push(exposureFor(WEATHERS.clear.exposure, 1));
+      checkFinite(exposureFor(WEATHERS.clear.exposure, 1.2), `cycle ${cycle}: ${quality} exposure`);
+      tiers += 1;
+    }
+    check(exposures.every((e) => Math.abs(e - exposures[0]) < 1e-12), `cycle ${cycle}: tiers disagree on exposure`);
+    counts.lightingTiers = tiers;
+
+    // Cloud deck: every altitude/cover pair the insertion and combat cameras can
+    // produce must stay under the sheet threshold.
+    let samples = 0;
+    for (const deckY of [188, 320]) {
+      for (let y = 0; y <= 420; y += 20) {
+        for (const cloud of [0, 0.25, 0.9, 1]) {
+          const alpha = cloudLayerAlpha(y, deckY, cloud);
+          check(alpha >= 0 && alpha <= CLOUD_LAYER.maxAlpha + 1e-9, `cycle ${cycle}: cloud alpha ${alpha}`);
+          samples += 1;
+        }
+      }
+    }
+    counts.cloudLayerSamples = samples;
+
+    // Gas grade: identity at this frame's "no gas" state, bounded everywhere.
+    let grades = 0;
+    for (let i = 0; i <= 20; i += 1) {
+      const g = gasGrade(i / 20, 0.3);
+      checkFinite(g.strength, `cycle ${cycle}: gas strength`);
+      check(g.strength >= 0.3 && g.strength <= 0.55, `cycle ${cycle}: gas strength ${g.strength} out of band`);
+      checkFinite(g.tint.r + g.tint.g + g.tint.b, `cycle ${cycle}: gas tint`);
+      if (i === 0) {
+        check(g.strength === 0.3, `cycle ${cycle}: gas 0 is not an identity transform`);
+        check(
+          g.tint.r === ((GAS_GRADE_TINT >> 16) & 0xff) / 255 &&
+            g.tint.g === ((GAS_GRADE_TINT >> 8) & 0xff) / 255 &&
+            g.tint.b === (GAS_GRADE_TINT & 0xff) / 255,
+          `cycle ${cycle}: gas 0 tint is not the authored tint`,
+        );
+      }
+      grades += 1;
+    }
+    counts.gasGradeSteps = grades;
+
+    // Gas wall: six rings, alpha monotone and capped, colour never a light.
+    let rings = 0;
+    for (let phase = 0; phase < 6; phase += 1) {
+      const alpha = gasWallAlpha(phase);
+      check(alpha >= GAS_WALL.minAlpha - 1e-9 && alpha <= GAS_WALL.maxAlpha + 1e-9, `cycle ${cycle}: wall alpha ${alpha}`);
+      check(hexLuma(gasWallColor(phase)) <= GAS_WALL.maxLuma + 1e-9, `cycle ${cycle}: wall luma too high at phase ${phase}`);
+      rings += 1;
+    }
+    counts.gasWallPhases = rings;
+  }
 
   return counts;
 }

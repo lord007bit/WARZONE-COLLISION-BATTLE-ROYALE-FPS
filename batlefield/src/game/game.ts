@@ -445,7 +445,7 @@ export class Game {
     const bl2 = new THREE.PointLight(0xffd9a0, 8, 18, 1.8);
     bl2.position.set(this.world.bunkerLightPos.x + 12, 4, this.world.bunkerLightPos.z);
     this.scene.add(bl2);
-    this.sky.setWeather(WEATHERS.clear, this.renderer);
+    this.sky.setWeather(WEATHERS.clear);
     // Image-based lighting: the HDRI is decoded and pre-filtered once, then
     // reused for every weather change. Until it arrives the shader dome stays
     // visible, which is why the background swap is checked in the frame loop.
@@ -556,6 +556,10 @@ export class Game {
     // reduced-motion preference: the slider can only make it gentler than that.
     this.player.cameraShake = this.shakeScale(s);
     this.player.recoilScale = s.recoilScale;
+    // Phase 5G.0: brightness is a multiplier *on* the weather exposure, written
+    // through the pipeline's single exposure path so a weather transition and a
+    // slider move can never fight over `renderer.toneMappingExposure`.
+    this.pipeline.setExposureScale(s.exposure);
   }
 
   /**
@@ -1017,7 +1021,9 @@ export class Game {
    */
   private applyWeather(params: WeatherParams, kind: WeatherKind, initial: boolean) {
     this.weatherNow = params;
-    this.sky.setWeatherParams(params, WEATHERS[kind], this.renderer);
+    this.sky.setWeatherParams(params, WEATHERS[kind]);
+    // Exposure + IBL: weather drives both, the slider rides on top of exposure.
+    this.pipeline.setExposure(params.exposure);
     // The environment map follows the dominant condition: clear daylight, the
     // overcast HDRI for fog/rain, the night sky at dusk.
     // CALIBRATION (Phase 4B.0): the HDRI is bounce light, not a key light, so it

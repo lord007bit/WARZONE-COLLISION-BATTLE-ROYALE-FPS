@@ -477,6 +477,13 @@ export interface SettingsData {
   /** Recoil punch multiplier, 0.5 – 1.5. Client-side feel only: the server's hit rules are unchanged. */
   recoilScale: number;
   /**
+   * Brightness/exposure multiplier applied over the weather preset's exposure,
+   * 0.70 – 1.20, default 1.00 (task 5G.0). It changes the *grade* only: the
+   * lighting rig, the bloom threshold and every quality tier are untouched, so
+   * the three presets keep matching each other in brightness.
+   */
+  exposure: number;
+  /**
    * Skip the insertion cinematic automatically (task 5D). Default **off**: the
    * flight is the match's opening shot, and only the player may decide they have
    * seen it enough.
@@ -502,6 +509,7 @@ export const DEFAULT_SETTINGS: SettingsData = {
   cameraShake: 1,
   reticleScale: 1,
   recoilScale: 1,
+  exposure: 1,
   autoSkipInsertion: false,
   keybinds: defaultKeybinds(),
 };

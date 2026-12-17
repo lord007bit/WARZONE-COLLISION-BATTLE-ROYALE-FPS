@@ -23,8 +23,23 @@ import {
   BLOOM_MIN_STRENGTH,
   BLOOM_RADIUS,
   BLOOM_THRESHOLD,
+  composerPlan,
   postBudget,
+  type ComposerPass,
 } from "../../../src/game/pipeline";
+import {
+  CLOUD_LAYER,
+  EXPOSURE_SLIDER,
+  GAS_WALL,
+  cloudLayerAlpha,
+  cloudLayerColor,
+  exposureFor,
+  gasWallAlpha,
+  gasWallColor,
+  hexLuma,
+} from "../../../src/game/lighting";
+import { GAS_GRADE_TINT, gasGrade } from "../../../src/game/gasmask";
+import { DEFAULT_SETTINGS } from "../../../src/game/types";
 import { SURFACE_NAMES, surfaceSpec } from "../../../src/game/materials";
 import { suite, section, test } from "../harness";
 
@@ -124,8 +139,12 @@ test("blending two presets never leaves the calibrated bands", () => {
 section("post-processing budget");
 
 test("bloom only catches true HDR emissives", () => {
-  assert.ok(BLOOM_THRESHOLD >= 1.05, `threshold ${BLOOM_THRESHOLD} would bloom lit ground`);
-  assert.ok(BLOOM_THRESHOLD <= 1.25, `threshold ${BLOOM_THRESHOLD} would never bloom lamps`);
+  // Phase 4B set 1.15; 5G.0 raised it to 1.35 because the Wave II gas wall and
+  // cloud deck sat right on the old threshold and bloomed a haze around
+  // themselves. The band is still bounded on both sides: below 1.25 lit sand
+  // glows again, above 1.45 nothing short of an explosion blooms.
+  assert.ok(BLOOM_THRESHOLD >= 1.3, `threshold ${BLOOM_THRESHOLD} would bloom lit ground`);
+  assert.ok(BLOOM_THRESHOLD <= 1.45, `threshold ${BLOOM_THRESHOLD} would never bloom lamps`);
   assert.ok(BLOOM_RADIUS > 0.2 && BLOOM_RADIUS < 1, `radius ${BLOOM_RADIUS}`);
   const high = postBudget("high");
   assert.ok(high.bloom);
@@ -174,4 +193,130 @@ test("every textured surface has a grounded albedo multiplier", () => {
     const reflectance = channel * albedo;
     assert.ok(reflectance <= 0.7, `${name} effective albedo ${reflectance.toFixed(2)} is too bright`);
   }
+});
+
+section("the composer chain (structural, 5G.0)");
+
+test("OutputPass is always the final pass and bloom never follows the grade", () => {
+  const expected: Record<string, readonly ComposerPass[]> = {
+    // `low` bypasses the composer entirely: newest-GPU cheapest path.
+    low: [],
+    medium: ["render", "vignette", "output"],
+    high: ["render", "bloom", "vignette", "output"],
+  };
+  for (const quality of ["low", "medium", "high"] as const) {
+    const plan = composerPlan(quality);
+    assert.deepEqual(plan, expected[quality], `${quality} composer plan drifted`);
+    if (plan.length === 0) {
+      assert.equal(postBudget(quality).composer, false);
+      continue;
+    }
+    // The whole point of the Phase 4B.0 / 5G.0 calibration: tone mapping and the
+    // sRGB encode happen exactly once, in the last pass. A pass appended after
+    // `output` would re-encode an already-encoded frame (the "double gamma"
+    // whiteout), and a grade *before* `render` would be a no-op.
+    assert.equal(plan[plan.length - 1], "output", `${quality}: OutputPass must be last`);
+    assert.equal(plan[0], "render", `${quality}: RenderPass must be first`);
+    assert.equal(plan.filter((p) => p === "output").length, 1, `${quality}: one OutputPass`);
+    assert.equal(plan.filter((p) => p === "render").length, 1, `${quality}: one RenderPass`);
+    if (plan.includes("bloom")) {
+      assert.ok(
+        plan.indexOf("bloom") < plan.indexOf("vignette") &&
+          plan.indexOf("vignette") < plan.indexOf("output"),
+        `${quality}: bloom must bloom linear HDR, before the grade and the encode`,
+      );
+    }
+  }
+});
+
+test("every tier shares one exposure path, so the presets match in brightness", () => {
+  // `exposureFor` has no quality parameter by design: the three tiers may differ
+  // in post passes, never in exposure, tone mapping or colour space.
+  for (const weather of KINDS) {
+    const base = WEATHERS[weather].exposure;
+    for (const scale of [0.7, 0.85, 1, 1.1, 1.2]) {
+      const value = exposureFor(base, scale);
+      assert.ok(Number.isFinite(value) && value > 0 && value <= 1.15, `${weather}@${scale} → ${value}`);
+      // A 1.2x slider must not be able to push a preset into clipping territory.
+      assert.ok(value <= 0.92 * 1.2 + 1e-9, `${weather}@${scale} exceeds the calibrated ceiling`);
+    }
+    // Identity at the default slider position.
+    assert.equal(exposureFor(base, EXPOSURE_SLIDER.default), base);
+  }
+  assert.equal(EXPOSURE_SLIDER.min, 0.7);
+  assert.equal(EXPOSURE_SLIDER.max, 1.2);
+  assert.equal(EXPOSURE_SLIDER.default, 1);
+  assert.equal(DEFAULT_SETTINGS.exposure, EXPOSURE_SLIDER.default);
+});
+
+section("gas grade and wall (5F content, re-calibrated in 5G.0)");
+
+test("gas === 0 is an exact identity transform", () => {
+  const clear = gasGrade(0, 0.3);
+  // The authored pass tint, channel for channel, with no rounding: at gas 0 the
+  // frame must be indistinguishable from a pre-5F frame.
+  assert.equal(clear.tint.r, ((GAS_GRADE_TINT >> 16) & 0xff) / 255);
+  assert.equal(clear.tint.g, ((GAS_GRADE_TINT >> 8) & 0xff) / 255);
+  assert.equal(clear.tint.b, (GAS_GRADE_TINT & 0xff) / 255);
+  assert.equal(clear.strength, 0.3);
+  // ... and a base strength of 0 is a true no-op (identity *and* zero mix).
+  const noop = gasGrade(0, 0);
+  assert.equal(noop.strength, 0);
+  assert.equal(noop.tint.r, clear.tint.r);
+});
+
+test("the gas wall shades the frame instead of lighting it", () => {
+  let lastAlpha = 0;
+  for (let phase = 0; phase < 6; phase += 1) {
+    const alpha = gasWallAlpha(phase);
+    assert.ok(alpha >= GAS_WALL.minAlpha - 1e-9 && alpha <= GAS_WALL.maxAlpha + 1e-9, `phase ${phase} alpha ${alpha}`);
+    // A 260 m band at 0.26 alpha over a dim colour can only *darken* contrast.
+    assert.ok(alpha > lastAlpha - 1e-9, "later rings must be denser, never brighter than the cap");
+    lastAlpha = alpha;
+    const luma = hexLuma(gasWallColor(phase));
+    assert.ok(luma <= GAS_WALL.maxLuma + 1e-9, `phase ${phase} wall luma ${luma.toFixed(3)} would glow`);
+    assert.ok(Number.isFinite(gasWallColor(phase)));
+  }
+  // Additive blending is what the playtest saw: forbid the cap from ever
+  // exceeding the alpha at which a normal-blended band reads as a light.
+  assert.ok(GAS_WALL.maxAlpha <= 0.3);
+});
+
+section("cloud layer (5D content, calibrated in 5G.0)");
+
+test("the cloud deck can never be a white sheet", () => {
+  const decks = [188, 320];
+  for (const deckY of decks) {
+    for (const cameraY of [0, 57, 58, 100, 150, 188, 240, 320, 480, 900]) {
+      for (const cloud of [0, 0.25, 0.5, 0.9, 1]) {
+        const alpha = cloudLayerAlpha(cameraY, deckY, cloud);
+        assert.ok(alpha >= 0, "alpha must be non-negative");
+        assert.ok(alpha <= CLOUD_LAYER.maxAlpha + 1e-9, `alpha ${alpha} at ${cameraY}/${deckY}/${cloud}`);
+        // Never over the play space: combat happens below the cutoff.
+        if (cameraY < CLOUD_LAYER.groundCutoff) assert.equal(alpha, 0);
+        // Never while the camera is inside the deck: that is the 52 %-white
+        // sheet the insertion camera used to sit in.
+        if (Math.abs(cameraY - deckY) < CLOUD_LAYER.insideMeters) assert.equal(alpha, 0);
+      }
+    }
+  }
+  // More cover is monotonically denser, and the ceiling holds even at 100 %.
+  assert.ok(cloudLayerAlpha(240, 188, 1) > cloudLayerAlpha(240, 188, 0.25));
+  assert.ok(cloudLayerAlpha(240, 188, 1) <= CLOUD_LAYER.maxAlpha + 1e-9);
+  // Distance from the plane drives the fade: the insertion camera at 240 m sits
+  // 52 m above the 188 m deck, so it sees less of it than a camera 200 m clear.
+  assert.ok(cloudLayerAlpha(240, 188, 1) < cloudLayerAlpha(388, 188, 1));
+  assert.ok(Math.abs(cloudLayerAlpha(388, 188, 1) - CLOUD_LAYER.maxAlpha) < 1e-9);
+});
+
+test("the cloud keeps the live sky colour instead of turning white", () => {
+  const clear = cloudLayerColor(WEATHERS.clear.skyHorizon);
+  const storm = cloudLayerColor(WEATHERS.rain.skyHorizon);
+  const dusk = cloudLayerColor(WEATHERS.dusk.skyHorizon, 0.3);
+  for (const colour of [clear, storm, dusk]) {
+    assert.ok(colour >= 0 && colour <= 0xffffff);
+    // Held back from pure white: a 0.28 blend is the most it may take.
+    assert.ok(hexLuma(colour) < 0.98, `cloud ${colour.toString(16)} is white`);
+  }
+  assert.ok(hexLuma(storm) < hexLuma(clear), "a storm cloud must be darker than a clear-sky one");
 });

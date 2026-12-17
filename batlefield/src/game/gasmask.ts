@@ -166,27 +166,46 @@ export function maskBar(state: MaskState): MaskBar {
 }
 
 /**
- * The screen grade for the gas (task 5F).
+ * The pass's authored vignette tint (`pipeline.ts`). The gas grade must return
+ * *these* channels at `amount === 0` — not an approximation — so an un-gassed
+ * frame is bit-identical to a pre-5F frame (task 5G.0).
+ */
+export const GAS_GRADE_TINT = 0x05070a;
+
+/** The hot end of the grade: a mid red, still a *tint*, not a light. */
+export const GAS_GRADE_HOT = { r: 0.62, g: 0.11, b: 0.03 } as const;
+
+/**
+ * The screen grade for the gas (task 5F, identity-hardened by 5G.0).
  *
- * Pure so the pipeline's uniform values can be asserted without a GL context: the
- * tint moves from a cold black-blue toward a hot red as `amount` rises, and the
- * vignette strengthens at the same time. `amount` is clamped, so a caller that
- * passes a NaN cannot black out the screen.
+ * Pure so the pipeline's uniform values can be asserted without a GL context.
+ * `amount = 0` returns the pass's authored tint and strength exactly (an
+ * identity transform); as `amount` rises the tint moves toward a hot red and the
+ * vignette tightens. The channels are **sRGB**, which is what the pipeline feeds
+ * to `Color.setRGB(..., SRGBColorSpace)` — the same conversion `new Color(hex)`
+ * performs, so the round-trip closes.
+ *
+ * `amount` is clamped, so a caller that passes a NaN cannot black out the screen.
  */
 export function gasGrade(
   amount: number,
   baseStrength = 0.3,
 ): { tint: { r: number; g: number; b: number }; strength: number } {
   const k = Number.isFinite(amount) ? Math.max(0, Math.min(1, amount)) : 0;
-  const from = { r: 0.02, g: 0.027, b: 0.039 };
-  const to = { r: 0.34, g: 0.045, b: 0.03 };
+  const from = {
+    r: ((GAS_GRADE_TINT >> 16) & 0xff) / 255,
+    g: ((GAS_GRADE_TINT >> 8) & 0xff) / 255,
+    b: (GAS_GRADE_TINT & 0xff) / 255,
+  };
+  const base = Number.isFinite(baseStrength) ? Math.max(0, Math.min(0.35, baseStrength)) : 0.3;
+  if (k === 0) return { tint: { ...from }, strength: base };
   return {
     tint: {
-      r: Math.round((from.r + (to.r - from.r) * k) * 1000) / 1000,
-      g: Math.round((from.g + (to.g - from.g) * k) * 1000) / 1000,
-      b: Math.round((from.b + (to.b - from.b) * k) * 1000) / 1000,
+      r: from.r + (GAS_GRADE_HOT.r - from.r) * k,
+      g: from.g + (GAS_GRADE_HOT.g - from.g) * k,
+      b: from.b + (GAS_GRADE_HOT.b - from.b) * k,
     },
-    strength: Math.round((baseStrength + 0.25 * k) * 1000) / 1000,
+    strength: Math.min(0.55, base + 0.25 * k),
   };
 }
 

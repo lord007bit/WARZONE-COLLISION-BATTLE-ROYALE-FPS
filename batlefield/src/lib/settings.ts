@@ -45,7 +45,8 @@ type NumericKey =
   | "volumeAmbience"
   | "cameraShake"
   | "reticleScale"
-  | "recoilScale";
+  | "recoilScale"
+  | "exposure";
 
 /** One table drives both the lenient and the strict validator. */
 const NUMERIC_SPEC: readonly { key: NumericKey; min: number; max: number }[] = [
@@ -60,6 +61,9 @@ const NUMERIC_SPEC: readonly { key: NumericKey; min: number; max: number }[] = [
   { key: "cameraShake", min: 0, max: 1.5 },
   { key: "reticleScale", min: 0.6, max: 1.4 },
   { key: "recoilScale", min: 0.5, max: 1.5 },
+  // Phase 5G.0 brightness. Out-of-band values are a 400, not a silent clamp, so
+  // a client cannot sneak a 3x exposure into a shared profile.
+  { key: "exposure", min: 0.7, max: 1.2 },
 ];
 
 const NUMERIC_KEYS = new Set<string>(NUMERIC_SPEC.map((s) => s.key));
@@ -240,6 +244,7 @@ export function settingsEqual(a: SettingsData, b: SettingsData): boolean {
     a.cameraShake === b.cameraShake &&
     a.reticleScale === b.reticleScale &&
     a.recoilScale === b.recoilScale &&
+    a.exposure === b.exposure &&
     keybindsEqual(a.keybinds, b.keybinds)
   );
 }
