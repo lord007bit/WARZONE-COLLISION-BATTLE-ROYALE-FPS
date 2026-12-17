@@ -3,7 +3,53 @@
 Legend: ✅ **Complete** (implemented + reachable; code-traced, runtime unverified) · 🟡 **Partial** (works but thin/incomplete vs brief) · 🟠 **Incomplete** (scaffolded, not reachable/finished) · ❌ **Broken** (implemented but defective) · ⛔ **Missing** (no implementation in the live app) · ⚠️ **Unverified** (cannot confirm without a browser/DB)
 
 "Live" = reachable from `src/app/page.tsx`. "Dead" = unreachable code (see audit §3.2).
-As of audit commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-royal`.
+Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-royal`.
+**Phase 0 remediation is applied on top of that baseline — see §0.** Statuses below are updated accordingly.
+
+---
+
+## 0. Phase 0 remediation — COMPLETE (2026-12-17)
+
+Scope approved by the owner: **Phase 0 only (tasks 0.1–0.9)**, decisions D1–D5 = (a) for all.
+No gameplay logic was changed. No v2 file was deleted.
+
+### Verification (exact commands, run in `batlefield/`)
+
+| Command | Environment | Result |
+|---|---|---|
+| `npx tsc --noEmit` | — | **exit 0, zero output** (331 → 0 errors) |
+| `npx eslint .` | — | **exit 0, zero output** (5 → 0 errors) |
+| `npm run build` | `DATABASE_URL` **unset** | **exit 0** — `✓ Running next.config.ts` · `✓ Compiled successfully in 6.8s` · `✓ Finished TypeScript in 5.8s` · `✓ Generating static pages (5/5)` · 7 routes (`/`, `/_not-found`, health, leaderboard, matches, multiplayer, profile) |
+| `npm run dev` | `DATABASE_URL` **unset** | ready in 393 ms; `GET /` → **200** (11,876 B) |
+| `GET /api/profile?id=smoke_phase0` | offline | **200** `{"profile":null,"history":[],"offline":true}` |
+| `GET /api/profile` (no id) | offline | 400 `{"error":"id required"}` — intentional contract, unchanged |
+| `GET /api/leaderboard` | offline | **200** `{"entries":[],"offline":true,"generatedAt":"…"}` |
+| `GET /api/multiplayer` | offline | **200** `{"rooms":[]}` |
+| `GET /api/health` | offline | 503 `{"ok":false,"configured":false,"error":"DATABASE_URL is not set (offline mode)"}` |
+| `POST /api/matches` | offline | **200** `{"ok":false,"offline":true}` |
+| `GET /fonts/rajdhani-latin-400.woff2` | dev server | **200**, 14,976 B, `font/woff2` |
+| Unreachable DB (`DATABASE_URL` → closed port 5999) | configured | health 503 `database unreachable`; leaderboard 200 offline (0.30 s); profile 200 offline (0.21 s); matches 200 offline (0.17 s) — no hang, no crash |
+
+### Tasks delivered
+
+| Task | Change | Files |
+|---|---|---|
+| 0.1 | `next.config.js` (TypeScript inside a `.js`) → typed **`next.config.ts`** | `next.config.js` (deleted), `next.config.ts` (new) |
+| 0.2 | Implemented `GET /api/leaderboard`; deleted the dead `/api/rooms/[code]/sync` route | `src/app/api/leaderboard/route.ts`, `src/lib/leaderboard.ts` (new), `src/app/api/rooms/` (removed) |
+| 0.3 | Quarantined v2 in **both** `tsconfig.json` and `eslint.config.mjs` (excluded, not deleted) | `tsconfig.json`, `eslint.config.mjs` |
+| 0.4 | Removed write-during-render ref (`settingsRef`, unused) | `src/components/GameApp.tsx` |
+| 0.5 | `drizzel.config.json` → typed **`drizzle.config.ts`** reading `process.env.DATABASE_URL` via `dotenv/config`; hardcoded credentials gone; output dir `./drizzle` | `drizzel.config.json` (deleted), `drizzle.config.ts` (new) |
+| 0.6 | Lazy DB access: `getDb()` + `isDatabaseConfigured()`, no import-time throw, single cached pool, fast-fail timeouts; API routes answer `offline: true` instead of 500 | `src/db/index.ts`, `src/app/api/{profile,matches,health}/route.ts` |
+| 0.7 | `.gitignore`, `.env.example`, committed `package-lock.json`, package metadata + scripts (`typecheck`, `lint`, `build`, `db:push`, `db:generate`, `db:studio`, `smoke`), rewritten `README.md` | repo root + `batlefield/` |
+| 0.8 | Fonts self-hosted (5 WOFF2 + licences in `public/fonts`), `@font-face` in `globals.css`, preload links in layout, `next/font/google` removed → offline builds work | `src/app/{layout.tsx,globals.css}`, `public/fonts/*` |
+| 0.9 | This section | `COMPLETION_TRACKER.md` |
+
+### Notes and deliberate non-changes
+
+- **Quarantined, not deleted:** `src/engine/**` (21 files), `Overlays.tsx`, `Gunsmith.tsx`, `Barracks.tsx`, `weaponIcon.tsx`, `src/lib/rooms.ts` remain in the tree, excluded from TypeScript and ESLint. They are still dead code — see §7.
+- **Gameplay untouched:** `src/game/**` and the live components are behaviourally unchanged; the only component edit is deleting an unused ref.
+- **Known bugs preserved on purpose** for Phase 1: `deaths + 1` on every match, placement off-by-one, settings write-only persistence, offline XP drop.
+- `npm run db:push` was **not** executed against a live PostgreSQL (none available in the audit sandbox). The config file, env plumbing and scripts are in place and type-checked; first run against a real instance is part of Phase 1 verification.
 
 ---
 
@@ -11,17 +57,17 @@ As of audit commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-ro
 
 | ID | Item | Status | Evidence | Notes |
 |---|---|---|---|---|
-| BUILD-1 | Production build | ❌ | `next build` → `Failed to load next.config.js … SyntaxError` | next.config.js contains TS (audit B-1) |
-| BUILD-2 | Type safety | ❌ | `tsc --noEmit` → 331 errors (all in dead v2) | live `game/` tree: 0 errors (B-3) |
-| BUILD-3 | Lint | ❌ | `eslint .` → 5 errors | config parse + 1 real React issue + dead-file JSX (U-6/U-7) |
+| BUILD-1 | Production build | ✅ | `npm run build` → exit 0, compiled + type-checked, 7 routes | **Phase 0:** typed `next.config.ts` (audit B-1) |
+| BUILD-2 | Type safety | ✅ | `tsc --noEmit` → exit 0, 0 errors | **Phase 0:** v2 quarantined from `tsconfig` (B-3) |
+| BUILD-3 | Lint | ✅ | `eslint .` → exit 0, 0 errors | **Phase 0:** v2 ignored, GameApp ref fixed (U-6/U-7) |
 | BUILD-4 | Dev server boot / page render | ✅ | 200, 11,093 B HTML, 61,999 B CSS compiled | verified with patched config in isolated copy |
-| BUILD-5 | Reproducible install | ❌ | no lockfile, no `.gitignore` | caret ranges on `three`/`lucide-react` (B-6) |
-| BUILD-6 | DB schema sync | ❌ | `drizzle-kit push` → `drizzle.config.json does not exist` | file is named `drizzel.config.json` (B-6) |
-| BUILD-7 | Env configuration | ❌ | `db/index.ts:5-8` throws; no `.env.example` | all APIs 500 without `DATABASE_URL` (B-6) |
-| BUILD-8 | Offline/air-gapped build | ❌ | Google Fonts fetch at build time | self-host fonts (B-5) |
-| BUILD-9 | Docs | ❌ | README = 2 lines; no setup/controls/architecture | prompt expects a real game, docs irrelevant to gameplay but blocking handoff |
+| BUILD-5 | Reproducible install | ✅ | `package-lock.json` committed, root `.gitignore` added | **Phase 0** (B-6) |
+| BUILD-6 | DB schema sync | 🟡 | `drizzle.config.ts` reads `DATABASE_URL`; script `db:push` exists | **Phase 0** fixed config, not yet run against a live DB (B-6) |
+| BUILD-7 | Env configuration | ✅ | lazy `getDb()` + `isDatabaseConfigured()`; offline responses verified; `.env.example` added | **Phase 0** (B-6) |
+| BUILD-8 | Offline/air-gapped build | ✅ | build succeeds with no network: fonts vendored in `public/fonts` | **Phase 0** (B-5) |
+| BUILD-9 | Docs | ✅ | `README.md` rewritten: setup, offline mode, scripts, controls, architecture, API, limitations | **Phase 0** |
 | BUILD-10 | Tests / CI | ⛔ | no test runner, no `test` script, no workflow; only `smoke.mjs` | `smoke.mjs` is a screenshot walkthrough (Q) |
-| BUILD-11 | Git history / traceability | ❌ | single commit `d4925fe`, 68 files, all at once | chronology unrecoverable (§3.3) |
+| BUILD-11 | Git history / traceability | ❌ | history still thin (audit + Phase 0 commits only) | chronology of v1/v2 remains unrecoverable (§3.3) |
 
 ---
 
@@ -146,25 +192,27 @@ As of audit commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battle-ro
 | B-1 | `GET /api/health` | ✅ | returns `{ok}`; 500 when DB absent (correct) |
 | B-2 | `GET/POST /api/profile` | ✅ | create/update/read + history; offline catch → 200 |
 | B-3 | `POST /api/matches` | 🟠 | persists + rollup, but `deaths+1` always (A-4), drops headshots/contracts/revives (A-5) |
-| B-4 | `GET /api/leaderboard` | ❌ | file empty → **405** (A-1) |
+| B-4 | `GET /api/leaderboard` | ✅ | top 20 by level → XP → wins → kills → id; `offline: true` with no DB; verified 200 (A-1) |
 | B-5 | `POST /api/multiplayer` (create/join/sync/leave/ready/config/start/quickmatch) | ✅ | verified end-to-end via curl |
 | B-6 | `GET /api/multiplayer?action=poll` | ✅ | verified: peer positions + event seq |
 | B-7 | `GET /api/multiplayer?action=list` | ✅ | route supports it (unused by UI) |
-| B-8 | `/api/rooms/[code]/sync` | ❌ | empty → 405; no client (A-2) |
-| B-9 | PostgreSQL schema (profiles, matches) | ✅ | `db/schema.ts`; pg pool with dev singleton |
+| B-8 | `/api/rooms/[code]/sync` | ✅ | dead empty route deleted (A-2) |
+| B-9 | PostgreSQL schema (profiles, matches) | ✅ | `db/schema.ts`; lazy singleton pool behind `getDb()` |
 | B-10 | Schema completeness (headshots/contracts/revives/accuracy) | ❌ | missing columns (A-5) |
-| B-11 | Migrations | ⛔ | only `push`, and the config filename is broken (B-6) |
+| B-11 | Migrations | 🟡 | `db:push` / `db:generate` / `db:studio` scripts with a valid config; no migration files yet |
 | B-12 | Settings persistence round-trip | ❌ | write-only column (A-7) |
 | B-13 | Offline progression | ❌ | lost on network failure; `prevIsProfile()` always true (A-8) |
 | B-14 | Authentication / session | ⛔ | none; client UUID identity (S-1) |
 | B-15 | Server-side stat validation | ⛔ | client-authoritative XP (S-2) |
 | B-16 | Rate limiting | ⛔ | none (S-7) |
-| B-17 | Duplicate room stores | ❌ | `lib/rooms.ts` (330) dead vs `lib/mpServer.ts` live (A-3) |
+| B-17 | Duplicate room stores | 🟠 | `lib/rooms.ts` (330) quarantined from TS/ESLint, still superseded by `lib/mpServer.ts` (A-3) |
 | B-18 | Room persistence across restarts | ⛔ | in-memory `globalThis` map (A-10) |
 
 ---
 
 ## 7. Dead / quarantined code (must not be mistaken for features)
+
+**Phase 0:** every path in this section is now excluded from TypeScript and ESLint (`tsconfig.json`, `eslint.config.mjs`). Quarantining makes the build green; it does **not** make this code functional or reachable.
 
 | Path | Lines | Status | What it is |
 |---|---|---|---|

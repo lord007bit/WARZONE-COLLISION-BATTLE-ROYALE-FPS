@@ -1,18 +1,5 @@
 import type { Metadata } from "next";
-import { Black_Ops_One, Rajdhani } from "next/font/google";
 import "./globals.css";
-
-const display = Black_Ops_One({
-  weight: "400",
-  subsets: ["latin"],
-  variable: "--font-display",
-});
-
-const body = Rajdhani({
-  weight: ["400", "500", "600", "700"],
-  subsets: ["latin"],
-  variable: "--font-body",
-});
 
 export const metadata: Metadata = {
   title: "WARZONE COLLISION — Battle Royale FPS",
@@ -24,7 +11,25 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={`${display.variable} ${body.variable}`}>
+    <html lang="en">
+      <head>
+        {/* Self-hosted fonts (see public/fonts). Preloading the two faces used
+            above the fold avoids a flash of fallback text on the lobby. */}
+        <link
+          rel="preload"
+          href="/fonts/rajdhani-latin-600.woff2"
+          as="font"
+          type="font/woff2"
+          crossOrigin="anonymous"
+        />
+        <link
+          rel="preload"
+          href="/fonts/black-ops-one-latin-400.woff2"
+          as="font"
+          type="font/woff2"
+          crossOrigin="anonymous"
+        />
+      </head>
       <body>{children}</body>
     </html>
   );

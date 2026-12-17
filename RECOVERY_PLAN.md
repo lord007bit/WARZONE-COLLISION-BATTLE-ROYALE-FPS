@@ -1,7 +1,7 @@
 # RECOVERY PLAN — WARZONE COLLISION: Battle Royale FPS
 
 **Companion documents:** `REPOSITORY_AUDIT.md` (findings, IDs), `COMPLETION_TRACKER.md` (status per feature), `PROJECT_INVENTORY.md` (files/systems).
-**Status: awaiting owner approval. No implementation has begun.**
+**Status: Phase 0 approved and COMPLETE (2026-12-17). Phases 1–4 awaiting approval.**
 **Golden rule for this plan: preserve the working `game/` architecture. Do not rewrite. Do not delete work. Quarantine, don't destroy.**
 
 ---
@@ -28,7 +28,14 @@ If you only answer D1 and D2, work can start safely.
 
 ---
 
-## 2. Phase 0 — Make it build (target: 1 session, low risk)
+## 2. Phase 0 — Make it build — ✅ COMPLETE (2026-12-17)
+
+> Delivered: typed `next.config.ts`, implemented `GET /api/leaderboard`, deleted the dead
+> `rooms/[code]/sync` route, v2 quarantined in `tsconfig.json` + `eslint.config.mjs`,
+> `GameApp` ref fix, `drizzle.config.ts` reading `DATABASE_URL`, lazy `getDb()` with offline
+> fallback, `.gitignore` / `.env.example` / lockfile / rewritten README, self-hosted fonts.
+> Verified: `tsc` 0 errors · `eslint` 0 errors · `next build` green · dev-server smoke 200s.
+> Task-by-task evidence: `COMPLETION_TRACKER.md` §0.
 
 **Goal: `npm ci && npm run build` green, `npm run dev` playable, no gameplay behaviour changed.**
 

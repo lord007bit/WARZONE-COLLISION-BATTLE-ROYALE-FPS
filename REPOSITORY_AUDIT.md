@@ -5,6 +5,13 @@
 **Branch audited:** `arena/de0638a4-warzone-collision-battle-royal` (base `d4925fe`, identical to `main`)
 **Auditor role:** read-only investigation. **No implementation file was modified, deleted, renamed or replaced during this audit.**
 
+> **Post-audit status (2026-12-17):** the owner approved the recovery decisions D1–D5 (all
+> option *a*) and **Phase 0 has been completed**: build blockers B-1/B-2/B-3 are fixed, v2 is
+> quarantined (not deleted), the leaderboard endpoint is implemented, the dead rooms route is
+> removed, fonts are self-hosted and the database layer is lazy/offline-safe. Everything below
+> documents the **pre-Phase-0 state** and remains accurate as the forensic record; for current
+> status see `COMPLETION_TRACKER.md` §0.
+
 ---
 
 ## 0. Verdict (read this first)
