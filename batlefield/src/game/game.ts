@@ -4,6 +4,7 @@
 import * as THREE from "three";
 import { World, terrainHeight, POIS, ISLAND_R } from "./world";
 import { SkyEnv } from "./sky";
+import { RenderPipeline, skyKindFor } from "./pipeline";
 import {
   WEATHERS,
   buildWeatherTimeline,
@@ -109,6 +110,7 @@ export class Game {
   canvas: HTMLCanvasElement;
   emit: Emit;
   renderer: THREE.WebGLRenderer;
+  pipeline: RenderPipeline;
   scene = new THREE.Scene();
   camera: THREE.PerspectiveCamera;
   world: World;
@@ -230,19 +232,18 @@ export class Game {
     this.canvas = canvas;
     this.emit = emit;
     this.settings = settings;
-    this.renderer = Game.createRenderer(canvas, settings);
     this.controls = new PointerControl(canvas, {
       onLook: (dx, dy) => this.applyLook(dx, dy),
       onModeChange: (mode) => this.onLookModeChange(mode),
       onFallback: (reason) => this.onLookFallback(reason),
     });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.shadowMap.enabled = settings.quality !== "low";
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.camera = new THREE.PerspectiveCamera(settings.fov, 1, 0.08, 2600);
     this.scene.add(this.camera);
+    // The world owns the asset cache, so the pipeline shares its textures and
+    // HDRIs instead of decoding them twice.
     this.world = new World();
+    this.pipeline = Game.createPipeline(canvas, settings, this.scene, this.camera, this.world.assets);
+    this.renderer = this.pipeline.renderer;
     this.sky = new SkyEnv(this.scene, settings.quality);
     this.fx = new ParticleFX(this.scene, settings.quality);
     this.loot = new LootManager(this.scene);
@@ -258,19 +259,18 @@ export class Game {
   }
 
   /**
-   * Builds the renderer with a typed error instead of letting a three.js
-   * exception bubble up as an unexplained black screen.
+   * Builds the render pipeline (renderer + IBL + post-processing) with a typed
+   * error instead of letting a three.js exception bubble up as a black screen.
    */
-  private static createRenderer(
+  private static createPipeline(
     canvas: HTMLCanvasElement,
     settings: SettingsData,
-  ): THREE.WebGLRenderer {
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    assets: World["assets"],
+  ): RenderPipeline {
     try {
-      return new THREE.WebGLRenderer({
-        canvas,
-        antialias: settings.quality !== "low",
-        powerPreference: "high-performance",
-      });
+      return new RenderPipeline({ canvas, quality: settings.quality, assets, scene, camera });
     } catch (error) {
       const message = error instanceof Error ? error.message : "unknown renderer failure";
       throw new GameInitError("renderer-failed", message);
@@ -289,6 +289,11 @@ export class Game {
     bl2.position.set(this.world.bunkerLightPos.x + 12, 4, this.world.bunkerLightPos.z);
     this.scene.add(bl2);
     this.sky.setWeather(WEATHERS.clear, this.renderer);
+    // Image-based lighting: the HDRI is decoded and pre-filtered once, then
+    // reused for every weather change. Until it arrives the shader dome stays
+    // visible, which is why the background swap is checked in the frame loop.
+    this.pipeline.setEnvironment(skyKindFor("clear"), 1, true);
+    this.pipeline.setExposure(this.weatherNow.exposure);
     this.attachInput();
     this.resize();
     window.addEventListener("resize", this.resize);
@@ -308,22 +313,34 @@ export class Game {
     this.netEventSink = null;
     audio.stopAllLoops();
     audio.cancelPending();
-    this.renderer.dispose();
+    this.world.dispose();
+    this.pipeline.dispose();
   }
 
   resize = () => {
     const w = this.canvas.clientWidth || window.innerWidth;
     const h = this.canvas.clientHeight || window.innerHeight;
-    this.renderer.setSize(w, h, false);
+    this.pipeline.setSize(w, h, this.pixelRatioFor(this.settings.quality));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   };
 
+  /** Device pixel ratio for a quality preset (low renders below native). */
+  private pixelRatioFor(quality: string): number {
+    if (quality === "low") return 0.7;
+    if (quality === "high") return Math.min(window.devicePixelRatio, 1.6);
+    return 1;
+  }
+
   applyQuality() {
     const q = this.settings.quality;
-    const pr = q === "low" ? 0.7 : q === "medium" ? 1 : Math.min(window.devicePixelRatio, 1.6);
-    this.renderer.setPixelRatio(pr);
-    this.renderer.shadowMap.enabled = q !== "low";
+    this.pipeline.applyQuality(q);
+    this.pipeline.setSize(
+      this.canvas.clientWidth || window.innerWidth,
+      this.canvas.clientHeight || window.innerHeight,
+      this.pixelRatioFor(q),
+    );
+    this.sky.applyShadowQuality(q);
   }
 
   setSettings(s: SettingsData) {
@@ -748,6 +765,13 @@ export class Game {
   private applyWeather(params: WeatherParams, kind: WeatherKind, initial: boolean) {
     this.weatherNow = params;
     this.sky.setWeatherParams(params, WEATHERS[kind], this.renderer);
+    // The environment map follows the dominant condition: clear daylight, the
+    // overcast HDRI for fog/rain, the night sky at dusk.
+    this.pipeline.setEnvironment(
+      skyKindFor(kind),
+      skyKindFor(kind) === "night" ? 0.75 : kind === "rain" ? 0.85 : 1,
+      true,
+    );
     this.fx.setRain(params.rainLevel, this.settings.quality);
     this.world.windowMat.emissiveIntensity = params.windowGlow;
     this.world.lampMat.emissiveIntensity = params.lampGlow;
@@ -2007,6 +2031,8 @@ export class Game {
 
     // shared updates
     this.sky.update(dt, this.camera.position);
+    // The painted dome is only needed while no real HDRI background is bound.
+    this.sky.dome.visible = this.scene.background === null;
     this.peerNet.update(dt);
     this.fx.update(dt, this.camera.position);
     this.loot.update(dt, this.camera.position);
@@ -2020,8 +2046,9 @@ export class Game {
       sprinting: this.player.isSprinting,
     });
 
+    this.world.update(dt);
     this.renderCamera(dt);
-    this.renderer.render(this.scene, this.camera);
+    this.pipeline.render();
 
     // HUD at ~12Hz
     this.hudAcc += dt;

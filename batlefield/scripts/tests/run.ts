@@ -39,6 +39,8 @@ import "./suites/zone.test";
 import "./suites/weapons.test";
 import "./suites/loot.test";
 import "./suites/audio.test";
+import "./suites/world-visual.test";
+import "./suites/structures.test";
 
 // Optional filter: `npx tsx scripts/tests/run.ts spatial` runs one suite by name.
 const filter = process.argv[2]?.toLowerCase();

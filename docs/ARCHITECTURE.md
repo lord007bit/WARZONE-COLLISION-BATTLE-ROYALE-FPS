@@ -270,7 +270,56 @@ and `AudioEngine` code.
 
 ---
 
-## 12. Quarantine (v2)
+## 12. Rendering pipeline (Phase 4A)
+
+The engine used to draw everything with flat `MeshStandardMaterial` colours and a hand-written
+sky dome. Phase 4A replaced that with an asset-driven, image-lit pipeline. Six modules carry it,
+and each one is split so it can be tested without a browser:
+
+| Module | Responsibility |
+|---|---|
+| `assets.ts` | `AssetManager`: one cache for every texture, HDRI and model. `enabled === false` in head-less Node (no `document`/`Image`) and every accessor then returns `null`, which is what lets the soak and the suites import it. Colour maps are `SRGBColorSpace`; normal/roughness/AO/metalness stay `NoColorSpace` (`textureConfig`). HDRIs decode to a linear `DataTexture`. |
+| `materials.ts` | `MaterialLibrary`: 22 named surfaces (`concrete`, `brick`, `steel`, `road`, `glass`, `containerRed`, …) each with a tile size, roughness/metalness and env intensity. Cached by `surface|repeat|tint`; a map that lands later is patched into the live material, so a match can start before the download finishes. |
+| `terrain.ts` | Splatted terrain material (`onBeforeCompile`): grass / dirt / rock / sand / asphalt blended by per-vertex `aLayer`, `aSand` and `aRoad` attributes baked by `bakeTerrainAttributes`. `terrainWeights` is a pure function (and is unit-tested) so the CPU and the shader agree on where sand, rock and tarmac belong. |
+| `water.ts` | Sea surface: two scrolling ripple normal layers, Fresnel sky reflection from the scene environment, depth-graded colour and a shoreline foam mask baked from the heightfield (`bakeShoreMask`). |
+| `foliage.ts` | `FoliageSystem`: instanced conifers (tapered trunk + alpha bough cards), sculpted boulders and wind-swayed grass tufts, one `InstancedMesh` per variant. Trunks and rocks report colliders back to the world. |
+| `pipeline.ts` | `RenderPipeline`: the `WebGLRenderer`, `PMREMGenerator` IBL per sky kind (`day`/`overcast`/`night`), a quality-gated `EffectComposer` (`RenderPass` → optional `UnrealBloomPass` → vignette → `OutputPass` for ACES tone mapping + sRGB) and `skyKindFor(weather)`. `postBudget(quality)` is the single place that decides what a quality preset may spend: low = no composer, medium = vignette only, high = subtle bloom + vignette. |
+
+Geometry detail lives in two more modules, both driven through the `SceneBuilder` interface
+(`box` / `add` / `collider` / `material`) that `World` implements:
+
+* `props.ts` — tactical cover and street furniture: ribbed containers with corner castings,
+  Jersey barriers from a real profile, stacked sandbag courses, lathed oil drums, slatted crates,
+  pallets, HVAC plants, antenna masts, street lamps, railings and external stairs.
+* `structures.ts` — the POI architecture: `buildTower`, `buildWarehouse`, `buildHouse`,
+  `buildHangar` (chord-aligned barrel vault), `buildRadar`, `buildLighthouse` and the recessed
+  `windowBay` (frame, sill, header, jambs, mullion, glass inset 12 cm).
+
+Rules that follow from this design:
+
+1. **Never touch the renderer outside `pipeline.ts`.** `game.ts` holds `this.renderer` as a
+   convenience alias for `pipeline.renderer`, but every draw goes through `pipeline.render()`.
+2. **Environment and exposure are driven by `weather.ts`.** `SkyEnv.setWeatherParams` still owns
+   the sun/hemi/fog maths and writes `renderer.toneMappingExposure`; `applyWeather` additionally
+   asks the pipeline for the matching HDRI (`skyKindFor(kind)`) and a per-condition intensity.
+3. **The sun's shadow frustum follows the player.** `SkyEnv.applyShadowQuality(quality)` sets the
+   extent (60/85/110 m), map size (1024/1536/2048) and bias for the preset, and `update` snaps the
+   light to whole shadow texels so thin geometry never crawls.
+4. **Everything loaded is owned and disposed.** `World.dispose()` disposes the material library,
+   terrain and water surfaces, the foliage meshes and the asset cache; `Game.dispose()` then
+   disposes the pipeline (composer passes, PMREM targets, environment textures, renderer). The
+   soak asserts the scene returns to its 2-object baseline after every lifecycle.
+5. **No `any`.** The pipeline uses concrete `three` types throughout — no adapter interfaces,
+   no `@ts-ignore`, no `eslint-disable`.
+
+Assets are self-hosted under `batlefield/public/assets/` (≈9.4 MB: 45 PBR maps + 3 HDRIs) and
+every file's origin and licence is recorded in
+[`../batlefield/public/assets/CREDITS.md`](../batlefield/public/assets/CREDITS.md). Nothing is
+fetched from a CDN at runtime.
+
+---
+
+## 13. Quarantine (v2)
 
 `src/engine/**`, `src/components/{Barracks,Gunsmith,Overlays,weaponIcon}.tsx` and
 `src/lib/rooms.ts` are an unfinished second-generation rewrite: a different state model, a
