@@ -80,6 +80,9 @@ import { recoilStep } from "../src/game/feel";
 import { landingImpact, mantlePoint, planMantle, slideSpeed, startSlide } from "../src/game/locomotion";
 import { GRENADE_KINDS, blastDamage, throwVelocity } from "../src/game/grenades";
 import { SmokeField } from "../src/game/smoke";
+import { createMask, stepMask } from "../src/game/gasmask";
+import { beginSelfRevive, createSelfRevive, stepSelfRevive } from "../src/game/revive";
+import { Zone as FinalZone } from "../src/game/zone";
 import {
   advanceContract,
   rollContracts,
@@ -310,6 +313,88 @@ function exerciseSystems(
     `cycle ${cycle}: economy props leaked ${objectsAfter - objectsBefore} scene objects`,
   );
   counts.stationProps = late.length;
+
+  // ---- 5F: the six-phase zone, with drift, to a closed point ----
+  {
+    const finalZone = new FinalZone(scene, rng);
+    let closings = 0;
+    let guard = 0;
+    while (finalZone.state !== "done" && guard < 40000) {
+      const ev = finalZone.update(DT);
+      if (ev.closed) {
+        closings += 1;
+        // Every child circle must sit fully inside its parent, or the map lies.
+        const gap = Math.hypot(finalZone.toCenter.x - finalZone.center.x, finalZone.toCenter.y - finalZone.center.y);
+        check(
+          gap <= finalZone.currentDrift + 1e-6,
+          `cycle ${cycle}: circle drift ${gap.toFixed(1)} m exceeds its seeded ${finalZone.currentDrift.toFixed(1)} m`,
+        );
+      }
+      checkFinite(finalZone.radius, `cycle ${cycle}: zone radius`);
+      checkFinite(finalZone.center.x, `cycle ${cycle}: zone centre`);
+      guard += 1;
+    }
+    check(closings === finalZone.phaseCount, `cycle ${cycle}: zone closed ${closings} times`);
+    check(finalZone.state === "done", `cycle ${cycle}: the zone never closed`);
+    check(finalZone.radius <= 2, `cycle ${cycle}: closed radius ${finalZone.radius}`);
+    finalZone.dispose();
+    counts.zonePhases = closings;
+  }
+
+  // ---- 5F: the gas mask, end to end (on, drain, dry, off) ----
+  {
+    let mask = createMask(true);
+    let on = 0;
+    let broke = 0;
+    for (let i = 0; i < 600; i += 1) {
+      const step = stepMask(mask, DT, { inGas: true, phase: 6 });
+      mask = step.state;
+      if (step.putOn) on += 1;
+      if (step.broke) broke += 1;
+      checkFinite(step.damageScale, `cycle ${cycle}: mask damage scale`);
+    }
+    check(on === 1, `cycle ${cycle}: the mask equipped ${on} times`);
+    check(mask.durability < 100, `cycle ${cycle}: the filter did not drain`);
+    // Out of the gas: the mask comes off, and the loop the engine would stop is
+    // represented here by the state alone.
+    const off = stepMask(mask, DT, { inGas: false, phase: 6 });
+    check(off.putOff === true || mask.durability <= 0, `cycle ${cycle}: the mask stayed on outside the gas`);
+    // Run the filter dry to prove the break path executes.
+    let dry = createMask(true);
+    for (let i = 0; i < 60 * 200 && dry.owned; i += 1) dry = stepMask(dry, DT, { inGas: true, phase: 6 }).state;
+    check(dry.owned === false && dry.durability === 0, `cycle ${cycle}: the filter never ran dry`);
+    check(broke === 0 || broke === 1, `cycle ${cycle}: mask broke ${broke} times in one life`);
+    counts.maskSteps = 600;
+  }
+
+  // ---- 5F: the self-revive channel ----
+  {
+    let kits = 0;
+    for (let i = 0; i < 3; i += 1) {
+      let rev = beginSelfRevive(createSelfRevive(1), true, false);
+      check(rev.active, `cycle ${cycle}: the self-revive channel did not start`);
+      let revived = false;
+      for (let frame = 0; frame < 60 * 14 && !revived; frame += 1) {
+        const step = stepSelfRevive(rev, DT, { downed: true, dead: false, interrupted: i === 2 && frame === 30 });
+        rev = step.state;
+        if (step.revived) revived = true;
+        checkFinite(step.fraction, `cycle ${cycle}: revive ring`);
+      }
+      if (i === 2) {
+        // The interrupted attempt must not have revived: it restarts with the
+        // penalty, which is exactly the tension the channel is meant to have.
+        check(!revived, `cycle ${cycle}: an interrupted channel still revived`);
+        check(rev.penalty === 1.6, `cycle ${cycle}: interruption penalty ${rev.penalty}`);
+        const retry = beginSelfRevive(rev, true, false);
+        check(retry.active, `cycle ${cycle}: the channel could not be restarted`);
+      } else {
+        check(revived, `cycle ${cycle}: the channel never completed`);
+        check(rev.kits === 0, `cycle ${cycle}: the kit was not consumed`);
+      }
+      kits += 1;
+    }
+    counts.selfReviveChannels = kits;
+  }
 
   // ---- Wave I: recoil, slide, mantle, grenades and smoke (task 5A/5B/5C) ----
   let recoilShots = 0;

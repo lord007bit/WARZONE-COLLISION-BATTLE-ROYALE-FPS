@@ -1,5 +1,5 @@
 // ============================================================
-// ZONE — the seven-phase collapsing safe area
+// ZONE — the six-phase collapsing safe area
 // ============================================================
 //
 // The zone drives the whole match clock, so its ladder (wait/shrink times,
@@ -14,10 +14,13 @@ import { suite, section, test } from "../harness";
 
 suite("zone");
 
-const PHASE_COUNT = 7;
+// Phase 5F rebalanced the ladder from seven phases to six (60/40, 45/30, 35/25,
+// 28/20, 20/16, 14/12) and added drift. This suite pins the *as-built* table;
+// `zone-final` owns the drift geometry.
+const PHASE_COUNT = 6;
 /** wait + shrink per phase, straight from the design table. */
-const PHASE_SECONDS = [100, 70, 58, 48, 40, 33, 26];
-const DPS_LADDER = [1, 2, 4, 8, 13, 20, 30];
+const PHASE_SECONDS = [100, 75, 60, 48, 36, 26];
+const DPS_LADDER = [1, 2, 4, 7, 11, 18];
 
 function makeZone(): { zone: Zone; scene: THREE.Scene } {
   const scene = new THREE.Scene();
@@ -38,7 +41,7 @@ test("a fresh zone waits on a 720 m ring with phase-1 damage", () => {
   assert.equal(zone.radius, 720);
   assert.equal(zone.active, true);
   assert.equal(zone.dps(), 1);
-  assert.deepEqual(zone.timeLabel(), { state: "waiting", t: 55 });
+  assert.deepEqual(zone.timeLabel(), { state: "waiting", t: 60 });
   assert.ok(scene.children.includes(zone.wall), "the wall is added to the scene");
 });
 
@@ -49,7 +52,10 @@ test("the first shrink target is a legitimate smaller circle", () => {
   // The next centre may drift, but never further than the ring allows and
   // never outside the world bounds.
   const drift = zone.toCenter.distanceTo(zone.center);
-  assert.ok(drift <= (zone.radius - zone.toRadius) * 0.55 + 1e-6, `drift ${drift} too large`);
+  // 5F: the new circle is fully inside the old one, and the first circle never
+  // drifts (drift bands start at phase 2).
+  assert.ok(drift + zone.toRadius <= zone.radius + 1e-6, `drift ${drift} escapes the circle`);
+  assert.equal(drift, 0, "the opening circle lands where it always lands");
   assert.ok(Math.abs(zone.toCenter.x) <= 350 && Math.abs(zone.toCenter.y) <= 350);
 });
 
@@ -58,14 +64,17 @@ section("phase transitions");
 test("waiting → shrinking fires `started` exactly once", () => {
   const { zone } = makeZone();
   let starts = 0;
-  const iterations = Math.round(54 / 0.05);
+  const iterations = Math.round(59 / 0.05);
   for (let i = 0; i < iterations; i++) {
     if (zone.update(0.05).started) starts += 1;
   }
-  assert.equal(zone.state, "waiting", "54 s is not yet 55 s");
+  assert.equal(zone.state, "waiting", "59 s is not yet 60 s");
   assert.equal(starts, 0);
 
-  const transition = zone.update(1.1);
+  // `update` clamps dt to 0.25 s, so the transition is reached in frames, not in
+  // one jump: the zone must never skip a phase because a tab was backgrounded.
+  let transition = { started: false, closed: false };
+  for (let i = 0; i < 8 && !transition.started; i += 1) transition = zone.update(0.25);
   assert.equal(transition.started, true);
   assert.equal(zone.state, "shrinking");
   assert.equal(starts + 1, 1);
@@ -74,7 +83,7 @@ test("waiting → shrinking fires `started` exactly once", () => {
 
 test("the ring only ever shrinks while it shrinks", () => {
   const { zone } = makeZone();
-  tick(zone, 56); // through the first wait, into the shrink
+  tick(zone, 61); // through the first wait, into the shrink
   let previous = zone.radius;
   let closings = 0;
   for (let i = 0; i < Math.round(46 / 0.05); i++) {
@@ -89,7 +98,7 @@ test("the ring only ever shrinks while it shrinks", () => {
   assert.equal(zone.dps(), 2);
 });
 
-test("all seven phases run out, then the zone is done at 2 m", () => {
+test("all six phases run out, then the zone is done at a point", () => {
   const { zone } = makeZone();
   const total = PHASE_SECONDS.reduce((a, b) => a + b, 0);
   const seen: number[] = [];
@@ -103,7 +112,7 @@ test("all seven phases run out, then the zone is done at 2 m", () => {
   }
   assert.equal(closings, PHASE_COUNT, `expected ${PHASE_COUNT} closures, saw ${closings}`);
   assert.equal(zone.state, "done");
-  assert.equal(zone.radius, 2);
+  assert.ok(zone.radius <= 2, `closed radius ${zone.radius}`);
   // Each closure promotes the zone to the next phase, so the *observed* damage
   // ladder is phases 1..6 plus the final closure, which keeps the top value.
   assert.deepEqual(seen.slice(0, PHASE_COUNT - 1), DPS_LADDER.slice(1), "damage escalates phase by phase");
@@ -128,7 +137,7 @@ test("reset() restores the opening ring", () => {
   assert.equal(zone.radius, 720);
   assert.equal(zone.phase, 0);
   assert.equal(zone.state, "waiting");
-  assert.equal(zone.timer, 55);
+  assert.equal(zone.timer, 60);
   assert.equal(zone.active, true);
   assert.equal(zone.dps(), 1);
 });
@@ -156,5 +165,8 @@ test("the wall visual tracks radius and centre", () => {
   assert.ok(Math.abs(zone.wall.scale.z - zone.radius) < 1e-6);
   assert.equal(zone.wall.position.x, zone.center.x);
   assert.equal(zone.wall.position.z, zone.center.y);
-  assert.ok(zone.wallMat.opacity > 0 && zone.wallMat.opacity < 0.2, "the pulse stays subtle");
+  // 5F replaced the flat additive cylinder with a gas shader; the visual contract
+  // is now "the shader clock advances and the wall tracks the circle".
+  assert.ok(zone.wallMat.isShaderMaterial, "the wall is a gas shader");
+  assert.ok((zone.wallMat.uniforms.uTime.value as number) > 0, "the shader clock is running");
 });

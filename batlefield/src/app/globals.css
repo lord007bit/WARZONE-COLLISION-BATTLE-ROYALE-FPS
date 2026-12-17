@@ -447,3 +447,12 @@ input[type="range"]::-moz-range-thumb {
   75% { opacity: 1; }
   100% { opacity: 0; transform: translateY(-6px); }
 }
+
+/* Final circle (task 5F): "X LEFT" breathes, it does not flash. */
+.final-left {
+  animation: final-left 2.4s ease-in-out infinite;
+}
+@keyframes final-left {
+  0%, 100% { opacity: 0.72; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.04); }
+}

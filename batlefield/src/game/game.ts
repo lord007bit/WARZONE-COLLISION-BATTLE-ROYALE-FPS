@@ -59,6 +59,8 @@ import {
 } from "@/lib/economy";
 import { CashProps, STATION_RADIUS, StationProps, activeSites, nearestSite, placeCashBundles } from "./stations";
 import { hasThreatMeter, threatLevel } from "./contracts";
+import { maskBar } from "./gasmask";
+import { SELF_REVIVE } from "./revive";
 import {
   FLASH,
   FIRE,
@@ -88,7 +90,7 @@ import {
 } from "./types";
 import { WEAPONS, ATTACHMENTS, magSizeWith, rarityDmgMult } from "./weaponsData";
 import { clamp, lerp, damp, mulberry32, raySphere, rayAABB, pick, fmtTime } from "./utils";
-import { audio } from "./audio";
+import { audio, type LoopHandle } from "./audio";
 import { PointerControl, type FallbackReason } from "./controls";
 import { GameInitError } from "./capabilities";
 import {
@@ -274,6 +276,15 @@ export class Game {
   private airstrike: { x: number; z: number; t: number; warn: number; bombs: number } | null = null;
   /** MOST WANTED: true once the player is the marked target. */
   private wanted = false;
+  // ---- Phase 5F: gas mask, gas grade and the final-circle heartbeat ----
+  /** The mask's breathing loop (null when not masked). */
+  private maskLoop: LoopHandle | null = null;
+  /** Gas damage multiplier from a working filter (1 = unprotected). */
+  private gasScale = 1;
+  /** 0..1 exposure, fed to the pipeline's red-shift. */
+  private gasExposure = 0;
+  /** Heartbeat cadence in the final circles. */
+  private heartbeatT = 0;
   /** Direction the plane is travelling (unit, XZ). */
   planeDir = new THREE.Vector3(0, 0, 1);
   private cabinLoop: { stop: () => void } | null = null;
@@ -473,6 +484,8 @@ export class Game {
     this.cabinLoop = null;
     this.dropWindLoop?.stop();
     this.dropWindLoop = null;
+    this.maskLoop?.stop();
+    this.maskLoop = null;
     this.aircraft?.dispose();
     this.aircraft = null;
     // Economy props own merged geometry, an instanced mesh and two materials.
@@ -481,6 +494,8 @@ export class Game {
     this.cashProps?.dispose();
     this.cashProps = null;
     this.sky.dispose();
+    // The zone owns a shader material and a cylinder geometry; both are per-Game.
+    this.zone.dispose();
     this.insertion = null;
     this.fx.dispose();
     this.world.dispose();
@@ -856,6 +871,14 @@ export class Game {
     this.cashDelta = 0;
     this.cashDeltaT = 0;
     this.stationOpen = false;
+    this.maskLoop?.stop();
+    this.maskLoop = null;
+    this.gasScale = 1;
+    this.gasExposure = 0;
+    this.heartbeatT = 0;
+    // The grade is a pipeline uniform, so a new match must clear it explicitly or
+    // the island would start red from the previous fight.
+    this.pipeline.setGasGrade(0)
     this.uavT = 0;
     this.uavPulses = 0;
     this.airstrike = null;
@@ -1275,7 +1298,12 @@ export class Game {
     },
     reloadSound: (s) => audio.reload(s),
     equipSound: () => audio.equip(),
-    footstep: (surf, vol) => audio.footstep(surf, vol),
+    // A boot ducking the ambience is what makes a footstep audible in a firefight
+    // and, from the top three onward, what makes it *tense* (task 5F).
+    footstep: (surf, vol) => {
+      audio.footstep(surf, vol);
+      audio.duckAmbience(vol > 1 ? 0.45 : 0.3);
+    },
     healSound: (k) => (k === "plate" ? audio.plate() : audio.heal()),
     landDamage: (dmg) => {
       const r = this.player.applyDamage(dmg);
@@ -1288,6 +1316,13 @@ export class Game {
     },
     interactPressed: () => this.tryPickup(),
     toggleFire: () => this.tryUse(),
+    // Phase 5F: the self-revive channel finished. The kit is already spent.
+    selfRevived: () => {
+      audio.contractDone();
+      audio.stinger(true);
+      this.announce("BACK UP", "Self-revive complete — move", "good");
+      this.camShake = Math.min(0.6, this.camShake + 0.2);
+    },
     // Phase 5B: a heavy landing throws dust, a slide scrapes, a mantle grabs.
     landDust: (x, y, z, strength) => {
       this.fx.dustKick(this.tmpV.set(x, y + 0.05, z));
@@ -2070,8 +2105,13 @@ export class Game {
     if (!this.player.downed && mates.length > 0 && this.mode !== "solo") {
       // go down
       this.player.downed = true;
-      this.player.bleedout = 30;
+      this.player.bleedout = SELF_REVIVE.bleedoutSeconds;
       this.player.hp = 20;
+      // A downed operator is not wearing a mask: stop the breathing loop rather
+      // than leaving it playing under the death card.
+      this.player.stopSelfRevive();
+      this.maskLoop?.stop();
+      this.maskLoop = null;
       this.announce("YOU ARE DOWN", "A squadmate is coming — stay alive", "warn");
       audio.stinger(false);
       return;
@@ -2402,6 +2442,27 @@ export class Game {
   private readonly loadoutCrates = new WeakSet<object>();
 
   /** Advances the UAV sweep, the airstrike run and the cash-delta timer. */
+  /**
+   * The self-revive key.
+   *
+   * Bound to the interact key so a downed player has exactly one thing to press:
+   * with a kit, it starts the 12 s channel; without one it does nothing (the
+   * squadmate revive is the other half of the same key, handled in `tryPickup`).
+   */
+  private handleSelfReviveInput(): void {
+    const p = this.player;
+    if (!p.downed || p.dead) return;
+    if (!this.input.justPressed.has(this.binds.interact)) return;
+    if (p.selfReviving) {
+      p.stopSelfRevive();
+      return;
+    }
+    if (p.startSelfRevive()) {
+      audio.uiClick();
+      this.announce("SELF-REVIVE", `${Math.ceil(p.selfReviveSecondsLeft())} s — do not get hit`, "warn");
+    }
+  }
+
   private updateEconomy(dt: number): void {
     // ---- cash pickups ----
     if (this.phase === "combat" && !this.player.downed && !this.player.dead) {
@@ -2493,6 +2554,81 @@ export class Game {
         if (res.died) this.killPlayer({ killer: "AIRSTRIKE", weapon: null, headshot: false });
       }
     }
+  }
+
+  // ============================================================
+  // GAS MASK AND THE FINAL CIRCLE (task 5F)
+  // ============================================================
+
+  /**
+   * Runs the mask and the gas grade for one frame.
+   *
+   * The mask's own rules live in `gasmask.ts`; this only translates their result
+   * into three things the world can feel: the breathing loop, the damage scale and
+   * the red-shift. Putting the mask on and taking it off are announced once each,
+   * which is why `putOn`/`putOff` come back from the pure step.
+   */
+  private updateGasMask(dt: number): void {
+    const p = this.player;
+    const phase = this.zone.phase + 1;
+    const inGas = !this.zone.isOutside(p.pos.x, p.pos.z) === false;
+    const step = p.updateMask(dt, inGas, phase);
+    this.gasScale = step.damageScale;
+
+    if (step.putOn) {
+      if (!this.maskLoop) this.maskLoop = audio.startMaskBreath();
+      audio.gasHiss();
+      this.announce("MASK ON", `Filter ${Math.round(p.mask.durability)}%`, "info");
+    }
+    if (step.putOff || step.broke) {
+      this.maskLoop?.stop();
+      this.maskLoop = null;
+      if (step.broke) {
+        audio.gasHiss();
+        this.announce("FILTER SPENT", "The mask is dry — get out of the gas", "warn");
+      }
+    }
+
+    // Exposure drives the grade: full red in the gas without a filter, a softer
+    // shift with one on, nothing at all inside the circle.
+    const target = inGas ? (p.maskOn ? 0.55 : 1) : 0;
+    this.gasExposure = damp(this.gasExposure, target, 4, dt);
+    this.pipeline.setGasGrade(this.gasExposure);
+  }
+
+  /**
+   * The final-circle tension bed.
+   *
+   * From three players left — and always in the last two circles — a heartbeat
+   * plays at a cadence that tightens as the lobby thins. `footstep` in the player
+   * hooks ducks the ambience, which is the other half of the same idea: late in the
+   * match you hear the things that are close to you.
+   */
+  private updateFinalCircle(dt: number): void {
+    const alive = this.aliveCount();
+    const finalPhase = this.zone.phase >= this.zone.phaseCount - 2;
+    const tense = alive <= 3 || finalPhase;
+    if (!tense || this.phase !== "combat") {
+      this.heartbeatT = 0;
+      return;
+    }
+    const pressure = Math.max(
+      alive <= 1 ? 1 : 1 - (alive - 1) / 6,
+      finalPhase ? 0.5 + 0.5 * (this.zone.phase / this.zone.phaseCount) : 0,
+    );
+    const interval = 1.05 - 0.42 * Math.min(1, pressure);
+    this.heartbeatT -= dt;
+    if (this.heartbeatT <= 0) {
+      this.heartbeatT = interval;
+      audio.heartbeat(Math.min(1, pressure));
+    }
+  }
+
+  /** Living players (bots plus the local player). */
+  private aliveCount(): number {
+    let n = this.player.dead ? 0 : 1;
+    for (const b of this.bots.bots) if (b.alive) n += 1;
+    return n;
   }
 
   // ============================================================
@@ -3097,10 +3233,13 @@ export class Game {
     }
 
     this.updateThrowables(dt);
+    this.handleSelfReviveInput();
     this.updateEconomy(dt);
     this.updateBots(dt);
     this.updateGrenades(dt);
     this.updateZone(dt);
+    this.updateGasMask(dt);
+    this.updateFinalCircle(dt);
     this.updateSupply(dt);
     this.updateSkirmish(dt);
     this.updateContractsPassive(dt);
@@ -3234,7 +3373,8 @@ export class Game {
         }
       }
       if (!this.player.dead && this.phase === "combat" && this.zone.isOutside(this.player.pos.x, this.player.pos.z)) {
-        const zoneDmg = this.zone.dps() * 0.5;
+        // A working filter cuts gas damage to 15 %; that is the mask's whole job.
+        const zoneDmg = this.zone.dps() * 0.5 * this.gasScale;
         this.recordDamage("THE ZONE", zoneDmg);
         const res = this.player.applyDamage(zoneDmg);
         if (res.died) {
@@ -3681,6 +3821,10 @@ export class Game {
           ? { ...c, threat: threatLevel(this.nearestHostileDistance(c.id === "mostWanted")) }
           : c,
       ),
+      mask: maskBar(p.mask),
+      selfRevive: p.selfReviveProgress,
+      selfReviveSeconds: p.selfReviving ? p.selfReviveSecondsLeft() : 0,
+      finalCircle: aliveBots + (p.dead ? 0 : 1) <= 3 || this.zone.phase >= this.zone.phaseCount - 2,
       cash: this.ledger.cash,
       cashDelta: this.cashDelta,
       uav: this.uavT,

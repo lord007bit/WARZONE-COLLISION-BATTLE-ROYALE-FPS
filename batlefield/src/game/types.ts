@@ -214,6 +214,15 @@ export interface HudState {
   airstrikeWarn: number;
   /** True while the player is the MOST WANTED target. */
   wanted: boolean;
+  // ---- Phase 5F: gas mask, self-revive and the final circle ----
+  /** The mask bar, or `visible: false` when the player owns no mask. */
+  mask: { visible: boolean; fraction: number; tone: "ok" | "low" | "empty"; active: boolean };
+  /** 0..1 through the self-revive channel (0 when not channelling). */
+  selfRevive: number;
+  /** Seconds left on the self-revive channel. */
+  selfReviveSeconds: number;
+  /** Chain-of-custody counter: "X LEFT" is shouted from three alive onward. */
+  finalCircle: boolean;
   teammates: { name: string; hp: number; alive: boolean; downed: boolean }[];
   hitmark: number; // timestamp of last hitmarker
   headshotMark: boolean;

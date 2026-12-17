@@ -1073,6 +1073,30 @@ export class AudioEngine {
     });
   }
 
+  /**
+   * Ducks the ambience bed so a footstep reads (task 5F).
+   *
+   * Cheap and reversible: the ambience gain is pulled down by `amount` for a beat
+   * and eased back. The point is emphasis, not volume — the world should drop
+   * slightly under your own boots.
+   */
+  duckAmbience(amount = 0.35): void {
+    if (!this.ctx || !this.ambience) return;
+    const c = this.ctx;
+    const k = Number.isFinite(amount) ? clamp(amount, 0, 1) : 0;
+    const now = c.currentTime;
+    const level = this.volumes.ambience * (1 - 0.5 * k);
+    const g = this.ambience.gain;
+    try {
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(Math.max(0.0001, g.value), now);
+      g.linearRampToValueAtTime(Math.max(0.0001, level), now + 0.05);
+      g.linearRampToValueAtTime(Math.max(0.0001, this.volumes.ambience), now + 0.42);
+    } catch {
+      // A closed context throws on scheduling; sound is optional, never fatal.
+    }
+  }
+
   /** Gas hiss / the mask's muffled warning when the filter is running dry. */
   gasHiss(): void {
     if (!this.ctx) return;

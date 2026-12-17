@@ -2,6 +2,16 @@
 // PLAYER — FPS controller, inventory, health, weapon handling
 // ============================================================
 import * as THREE from "three";
+import { MASK, createMask, maskMoveScale, stepMask, type MaskState, type MaskStep } from "./gasmask";
+import {
+  beginSelfRevive,
+  cancelSelfRevive,
+  createSelfRevive,
+  grantSelfReviveKit,
+  reviveSecondsLeft,
+  stepSelfRevive,
+  type SelfReviveState,
+} from "./revive";
 import { terrainHeight, surfaceAt, WATER_Y } from "./world";
 import { WeaponInstance, Caliber, LootSpec, Rarity, type WeaponClass } from "./types";
 import { WEAPONS, magSizeWith, CALIBER_NAMES } from "./weaponsData";
@@ -69,6 +79,9 @@ export interface InputState {
   justPressed: Set<string>;
 }
 
+/** Health a self-revive stands the player up with (mirrors `revive.ts`). */
+const SELF_REVIVE_HP = 35;
+
 export interface PlayerHooks {
   fire: (origin: THREE.Vector3, dir: THREE.Vector3, w: WeaponInstance) => void;
   throwGrenade: (origin: THREE.Vector3, dir: THREE.Vector3) => void;
@@ -87,6 +100,11 @@ export interface PlayerHooks {
   inspectBeat?: (beat: number) => void;
   /** Optional: dust/quibble thrown up by a heavy landing (task 5B). */
   landDust?: (x: number, y: number, z: number, strength: number) => void;
+  /**
+   * Optional: the self-revive channel finished (task 5F). The engine announces
+   * it and refunds nothing — the kit is spent by the time this fires.
+   */
+  selfRevived?: () => void;
   /** Optional: the scrape of a slide starting (task 5B). */
   slideSound?: () => void;
   /** Optional: the cloth/glove sound of a mantle being grabbed (task 5B). */
@@ -166,19 +184,101 @@ export class Player {
 
   downed = false;
   bleedout = 0;
-  // ---- Phase 5E/5F: gas mask and self-revive ----
-  /** True once a mask has been bought (or found). */
-  hasMask = false;
-  /** 100 at full; drains only while the mask is on and the player is in gas. */
-  maskDurability = 0;
-  /** True while the mask is actually filtering. */
-  maskOn = false;
-  /** Self-revive kits carried (0 or 1; bought at a station). */
-  selfRevives = 0;
-  /** 0..1 through the self-revive channel. */
-  selfReviveProgress = 0;
-  /** True while the self-revive channel is running. */
-  selfReviving = false;
+  // ---- Phase 5F: gas mask and self-revive ----
+  /**
+   * The mask's own state. It lives on the player because wearing one is a
+   * *movement* and *sway* cost as well as a damage filter, and both of those are
+   * applied inside `update`.
+   */
+  readonly mask: MaskState = createMask(false);
+  /** The self-revive channel and its kits. */
+  readonly selfRevive: SelfReviveState = createSelfRevive(0);
+
+  /** True once a mask has been acquired (station, loot or a loadout drop). */
+  get hasMask(): boolean {
+    return this.mask.owned;
+  }
+  set hasMask(v: boolean) {
+    this.mask.owned = v;
+    if (v && this.mask.durability <= 0) this.mask.durability = MASK.maxDurability;
+  }
+  get maskDurability(): number {
+    return this.mask.durability;
+  }
+  set maskDurability(v: number) {
+    this.mask.durability = Math.max(0, Math.min(MASK.maxDurability, v));
+    if (this.mask.durability > 0) this.mask.owned = true;
+  }
+  get maskOn(): boolean {
+    return this.mask.on;
+  }
+  get selfRevives(): number {
+    return this.selfRevive.kits;
+  }
+  set selfRevives(v: number) {
+    this.selfRevive.kits = Math.max(0, Math.floor(v));
+  }
+  /** 0..1 through the self-revive channel (the HUD ring reads this). */
+  get selfReviveProgress(): number {
+    if (!this.selfRevive.active) return 0;
+    const total = 12 + this.selfRevive.penalty;
+    return Math.max(0, Math.min(1, this.selfRevive.progress / total));
+  }
+  get selfReviving(): boolean {
+    return this.selfRevive.active;
+  }
+
+  /** Advances the mask. Returns the step so the engine can play its sounds. */
+  updateMask(dt: number, inGas: boolean, phase: number): MaskStep {
+    return stepMask(this.mask, dt, { inGas, phase });
+  }
+
+  /** Starts the self-revive channel (F while downed, with a kit). */
+  startSelfRevive(): boolean {
+    if (this.selfRevive.active) return false;
+    const next = beginSelfRevive(this.selfRevive, this.downed, this.dead);
+    if (next === this.selfRevive) return false;
+    this.selfRevive.active = next.active;
+    this.selfRevive.progress = next.progress;
+    this.selfRevive.attempts = next.attempts;
+    return this.selfRevive.active;
+  }
+
+  /** Cancels the channel (the same key again, or any other action). */
+  stopSelfRevive(): void {
+    const next = cancelSelfRevive(this.selfRevive);
+    this.selfRevive.active = next.active;
+    this.selfRevive.progress = next.progress;
+  }
+
+  /** Grants one kit (the station's buyback of a life). */
+  giveSelfReviveKit(): void {
+    const next = grantSelfReviveKit(this.selfRevive);
+    this.selfRevive.kits = next.kits;
+  }
+
+  /** Seconds left on the channel, for the HUD. */
+  selfReviveSecondsLeft(): number {
+    return reviveSecondsLeft(this.selfRevive);
+  }
+
+  /**
+   * Channelling takes over the player's own tick: a downed player with a kit is
+   * choosing to get up rather than waiting for a squadmate, and nothing else they
+   * do should fight the channel.
+   */
+  private tickSelfRevive(dt: number, interrupted: boolean): boolean {
+    const step = stepSelfRevive(this.selfRevive, dt, {
+      downed: this.downed,
+      dead: this.dead,
+      interrupted,
+    });
+    this.selfRevive.active = step.state.active;
+    this.selfRevive.progress = step.state.progress;
+    this.selfRevive.kits = step.state.kits;
+    this.selfRevive.penalty = step.state.penalty;
+    return step.revived;
+  }
   dead = false;
   reviveProgress = 0;
 
@@ -369,6 +469,18 @@ export class Player {
     this.vel.set(0, 0, 0);
     this.chute = "off";
     this.bleedout = 0;
+    // Phase 5F: a fresh match starts with no mask and no kit. Both are bought or
+    // found during the match, and neither may survive a redeploy.
+    this.mask.owned = false;
+    this.mask.durability = 0;
+    this.mask.on = false;
+    this.mask.equip = 1;
+    this.mask.filtered = 0;
+    this.selfRevive.kits = 0;
+    this.selfRevive.progress = 0;
+    this.selfRevive.active = false;
+    this.selfRevive.penalty = 0;
+    this.selfRevive.attempts = 0;
     this.adsToggle = false;
     this.adsAmt = 0;
     this.fireMode = "auto";
@@ -476,6 +588,14 @@ export class Player {
     this.hp -= remaining;
     this.damageDealt += 0; // (damage taken tracked separately if needed)
     if (this.healKind) { this.healKind = ""; this.healTimer = 0; }
+    // Taking a hit breaks a self-revive channel (task 5F): interruption applies the
+    // penalty to the *next* attempt, so getting shot while channelling costs time.
+    if (this.selfRevive.active) {
+      const step = stepSelfRevive(this.selfRevive, 0, { downed: this.downed, dead: false, interrupted: true });
+      this.selfRevive.active = step.state.active;
+      this.selfRevive.progress = step.state.progress;
+      this.selfRevive.penalty = step.state.penalty;
+    }
     const died = this.hp <= 0;
     return { broke, died };
   }
@@ -719,10 +839,19 @@ export class Player {
       }
     }
 
-    // ---- bleedout ----
+    // ---- bleedout and the self-revive channel ----
     if (this.downed) {
       this.bleedout -= dt;
       this.hp = Math.max(this.hp, 1);
+      if (this.selfRevive.active) {
+        if (this.tickSelfRevive(dt, false)) {
+          // Standing up: enough health to fight, no kit left, bleedout cleared.
+          this.downed = false;
+          this.hp = SELF_REVIVE_HP;
+          this.bleedout = 0;
+          hooks.selfRevived?.();
+        }
+      }
     }
 
     // ---- interact ----
