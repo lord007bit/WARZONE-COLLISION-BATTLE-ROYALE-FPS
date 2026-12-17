@@ -40,6 +40,7 @@ import {
   type QueuedMatch,
 } from "@/lib/matchQueue";
 import { sanitizeSettings, settingsEqual } from "@/lib/settings";
+import { paletteFor } from "@/lib/accessibility";
 import {
   DEFAULT_LOADOUTS,
   activeLoadout,
@@ -697,9 +698,12 @@ function GameShell() {
   // ---------------------------------------------------------------- keyboard (UI level)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === "KeyM" && !settingsOpen) setMapOpen((m) => !m);
-      // Backpack: `I` or `Tab`, only while the player is actually on the field.
-      if ((e.code === "KeyI" || e.code === "Tab") && !settingsOpen && !mapOpen) {
+      // Read the live map from the ref so rebinding does not re-subscribe the
+      // listener on every settings edit (task 3.5).
+      const binds = settingsRef.current.keybinds;
+      if (e.code === binds.map && !settingsOpen) setMapOpen((m) => !m);
+      // Backpack: the bound key or Tab, only while the player is on the field.
+      if ((e.code === binds.inventory || e.code === "Tab") && !settingsOpen && !mapOpen) {
         const playable = phase === "combat";
         if (playable || inventoryOpen) {
           e.preventDefault();
@@ -870,6 +874,11 @@ function GameShell() {
           gameRef={gameRef}
           mode={lastMode}
           callsign={profile?.callsign}
+          accessibility={{
+            palette: paletteFor(settings.colorblind),
+            subtitles: settings.subtitles,
+            binds: settings.keybinds,
+          }}
         />
       )}
 

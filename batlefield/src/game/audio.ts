@@ -1,201 +1,706 @@
 // ============================================================
-// Synthesized audio engine (Web Audio) — no external assets
+// AUDIO — synthesised Web Audio engine with a real master bus (task 3.1)
 // ============================================================
+//
+// Design rules, in order of importance:
+//
+//  1. **Nothing clips.** Every voice goes through one of four named buses
+//     (SFX / ambience / music / UI) into a summed master, and the master runs
+//     through a `DynamicsCompressorNode` limiter before the speakers. Sixty
+//     simultaneous gunshots, rain and an engine can no longer add up past 0 dBFS.
+//
+//  2. **Every voice is disposable.** One-shots stop themselves on a sample
+//     clock; loops are registered so `stopAllLoops()` can fade *everything* out
+//     and prove it, and every loop's `stop()` is idempotent.
+//
+//  3. **No clicks.** Gains are moved with `setTargetAtTime` (exponential, and
+//     never a bare `.value =` while a source is running), and a stop cancels
+//     whatever envelope was in flight before fading out.
+//
+//  4. **Optional real recordings.** `audioAssets.ts` loads `/audio/manifest.json`
+//     once; a cue that is listed and decodes is played instead of the synth, and
+//     anything that is missing/undecodable silently keeps the synth voice. With
+//     the shipped empty manifest not a single audio file is requested.
+//
+//  5. **Head-less safe.** The engine never touches `window` outside `ensure()`,
+//     and it talks to the Web Audio API through the narrow structural
+//     interfaces below — which is what lets the soak test drive a fake context
+//     and assert that no loop survives a match.
+//
+// The tables (`WEAPON_AUDIO_PROFILES`, `FOOTSTEP_PROFILES`, `RELOAD_FOLEY`,
+// `LIMITER_CONFIG`) are exported as data so the unit suite can assert their
+// invariants without an audio device.
+
 import * as THREE from "three";
 import { clamp } from "./utils";
+import { AudioAssetLibrary, cueForFootstep, cueForReload, cueForShotClass } from "./audioAssets";
 
-interface LoopHandle {
+// ============================================================
+// NARROW WEB AUDIO SURFACES
+// ============================================================
+//
+// The real `AudioContext` is structurally assignable to these, so the shipping
+// path uses the browser API directly while the test suite can supply a fake.
+// All ramp methods return `void`: the real ones return `AudioParam`, which is
+// assignable to `void` and means the engine cannot accidentally depend on it.
+
+export interface AudioParamLike {
+  value: number;
+  setValueAtTime(value: number, startTime: number): void;
+  linearRampToValueAtTime(value: number, endTime: number): void;
+  exponentialRampToValueAtTime(value: number, endTime: number): void;
+  setTargetAtTime(value: number, startTime: number, timeConstant: number): void;
+  cancelScheduledValues(startTime: number): void;
+}
+
+export interface AudioNodeLike {
+  connect(destination: AudioNodeLike): void;
+  /** Modulation targets (`GainNode → AudioParam`), e.g. the plane's LFO. */
+  connect(destination: AudioParamLike): void;
+  disconnect(): void;
+}
+
+export interface GainNodeLike extends AudioNodeLike {
+  gain: AudioParamLike;
+}
+
+export interface BiquadNodeLike extends AudioNodeLike {
+  type: BiquadFilterType;
+  frequency: AudioParamLike;
+  Q: AudioParamLike;
+  gain: AudioParamLike;
+}
+
+export interface PannerNodeLike extends AudioNodeLike {
+  pan: AudioParamLike;
+}
+
+export interface BufferSourceLike extends AudioNodeLike {
+  buffer: AudioBufferLike | null;
+  loop: boolean;
+  start(when?: number): void;
+  stop(when?: number): void;
+}
+
+export interface OscillatorNodeLike extends AudioNodeLike {
+  type: OscillatorType;
+  frequency: AudioParamLike;
+  start(when?: number): void;
+  stop(when?: number): void;
+}
+
+export interface ConvolverNodeLike extends AudioNodeLike {
+  buffer: AudioBufferLike | null;
+  normalize: boolean;
+}
+
+export interface CompressorNodeLike extends AudioNodeLike {
+  threshold: AudioParamLike;
+  knee: AudioParamLike;
+  ratio: AudioParamLike;
+  attack: AudioParamLike;
+  release: AudioParamLike;
+  reduction: number;
+}
+
+export interface AudioBufferLike {
+  readonly length: number;
+  readonly duration: number;
+  readonly numberOfChannels: number;
+  readonly sampleRate: number;
+  getChannelData(channel: number): Float32Array;
+}
+
+export interface AudioContextLike {
+  readonly currentTime: number;
+  readonly state: AudioContextState;
+  readonly sampleRate: number;
+  readonly destination: AudioNodeLike;
+  createGain(): GainNodeLike;
+  createBiquadFilter(): BiquadNodeLike;
+  createStereoPanner(): PannerNodeLike;
+  createBufferSource(): BufferSourceLike;
+  createOscillator(): OscillatorNodeLike;
+  createBuffer(channels: number, length: number, sampleRate: number): AudioBufferLike;
+  createConvolver(): ConvolverNodeLike;
+  createDynamicsCompressor(): CompressorNodeLike;
+  resume(): void | Promise<void>;
+}
+
+// ============================================================
+// TUNING TABLES (pure data — asserted by the unit suite)
+// ============================================================
+
+/** How much headroom the master limiter keeps below 0 dBFS. */
+export const LIMITER_CONFIG = {
+  /** dBFS where gain reduction starts. */
+  thresholdDb: -8,
+  /** Soft-knee width in dB. */
+  kneeDb: 10,
+  /** No signal above the threshold survives un-attenuated. */
+  ratio: 16,
+  /** Fast enough to catch a transient, slow enough not to pump on rain. */
+  attackSec: 0.003,
+  releaseSec: 0.22,
+} as const;
+
+/** Nominal bus gains (multiplied by the player's volume settings). */
+export const BUS_LEVELS = {
+  master: 0.85,
+  sfx: 1,
+  ambience: 0.8,
+  music: 0.9,
+  ui: 0.7,
+  /** How much of a shot is sent to the outdoor reverb. */
+  reverbSend: 0.35,
+  /** Level of the reverb return, after the convolver. */
+  reverbReturn: 0.5,
+} as const;
+
+export interface WeaponAudioProfile {
+  /** High transient: the "crack" that carries the calibre. */
+  crackFreq: number;
+  crackQ: number;
+  crackPeak: number;
+  crackDecay: number;
+  /** Body of the report (band-passed noise). */
+  bodyFreq: number;
+  bodyPeak: number;
+  bodyDecay: number;
+  /** Low thump the player feels. */
+  thumpFreq: number;
+  thumpEnd: number;
+  thumpPeak: number;
+  thumpDecay: number;
+  /** Mechanical action noise (bolt, cycling) — never silent, never dominant. */
+  mechPeak: number;
+  mechFreq: number;
+  /** How much of the shot reaches the outdoor tail. */
+  tailSend: number;
+  /** Overall scale so classes sit at a believable relative loudness. */
+  level: number;
+}
+
+/**
+ * Per-class acoustic signatures.
+ *
+ * Read this as the "character" of each weapon: pistols are bright and dry,
+ * SMGs are tight and clicky, rifles have a midrange punch and a real tail,
+ * shotguns are a wide low boom, DMRs and snipers are loud, long and very wet.
+ */
+export const WEAPON_AUDIO_PROFILES: Record<string, WeaponAudioProfile> = {
+  pistol: {
+    crackFreq: 2600, crackQ: 0.7, crackPeak: 0.5, crackDecay: 0.09,
+    bodyFreq: 1500, bodyPeak: 0.32, bodyDecay: 0.11,
+    thumpFreq: 160, thumpEnd: 60, thumpPeak: 0.3, thumpDecay: 0.08,
+    mechPeak: 0.16, mechFreq: 2400, tailSend: 0.35, level: 0.85,
+  },
+  smg: {
+    crackFreq: 3000, crackQ: 0.6, crackPeak: 0.45, crackDecay: 0.07,
+    bodyFreq: 1700, bodyPeak: 0.28, bodyDecay: 0.09,
+    thumpFreq: 150, thumpEnd: 55, thumpPeak: 0.26, thumpDecay: 0.07,
+    mechPeak: 0.2, mechFreq: 2800, tailSend: 0.3, level: 0.8,
+  },
+  ar: {
+    crackFreq: 2200, crackQ: 0.5, crackPeak: 0.62, crackDecay: 0.13,
+    bodyFreq: 1300, bodyPeak: 0.42, bodyDecay: 0.16,
+    thumpFreq: 110, thumpEnd: 45, thumpPeak: 0.42, thumpDecay: 0.12,
+    mechPeak: 0.22, mechFreq: 2000, tailSend: 0.5, level: 1,
+  },
+  lmg: {
+    crackFreq: 2000, crackQ: 0.5, crackPeak: 0.66, crackDecay: 0.15,
+    bodyFreq: 1150, bodyPeak: 0.46, bodyDecay: 0.18,
+    thumpFreq: 100, thumpEnd: 40, thumpPeak: 0.46, thumpDecay: 0.14,
+    mechPeak: 0.26, mechFreq: 1800, tailSend: 0.52, level: 1.05,
+  },
+  shotgun: {
+    crackFreq: 1300, crackQ: 0.4, crackPeak: 0.8, crackDecay: 0.22,
+    bodyFreq: 800, bodyPeak: 0.6, bodyDecay: 0.26,
+    thumpFreq: 90, thumpEnd: 36, thumpPeak: 0.55, thumpDecay: 0.18,
+    mechPeak: 0.18, mechFreq: 1500, tailSend: 0.55, level: 1.1,
+  },
+  dmr: {
+    crackFreq: 1800, crackQ: 0.5, crackPeak: 0.7, crackDecay: 0.18,
+    bodyFreq: 1000, bodyPeak: 0.5, bodyDecay: 0.22,
+    thumpFreq: 100, thumpEnd: 40, thumpPeak: 0.5, thumpDecay: 0.16,
+    mechPeak: 0.24, mechFreq: 2200, tailSend: 0.62, level: 1.05,
+  },
+  sniper: {
+    crackFreq: 1500, crackQ: 0.4, crackPeak: 0.85, crackDecay: 0.3,
+    bodyFreq: 850, bodyPeak: 0.6, bodyDecay: 0.34,
+    thumpFreq: 80, thumpEnd: 32, thumpPeak: 0.6, thumpDecay: 0.22,
+    mechPeak: 0.26, mechFreq: 1900, tailSend: 0.75, level: 1.15,
+  },
+};
+
+/** Fallback when a caller passes a class the table does not know. */
+export const DEFAULT_WEAPON_AUDIO_PROFILE: WeaponAudioProfile = WEAPON_AUDIO_PROFILES.ar;
+
+export type FootstepSurface = "grass" | "hard" | "sand" | "water";
+
+export interface FootstepProfile {
+  filter: BiquadFilterType;
+  freq: number;
+  q: number;
+  peak: number;
+  decay: number;
+  /** Optional secondary band: grit for sand, spray for water. */
+  extraFreq?: number;
+  extraPeak?: number;
+}
+
+/**
+ * Surface-specific footsteps.
+ *
+ * Grass is a soft, low, damped thud with no high end; hard ground is a sharp
+ * click with a short ring; sand is a wide, quiet crunch; water is a splash with
+ * a bright spray band.
+ */
+export const FOOTSTEP_PROFILES: Record<FootstepSurface, FootstepProfile> = {
+  grass: { filter: "lowpass", freq: 520, q: 0.7, peak: 0.42, decay: 0.075 },
+  hard: { filter: "bandpass", freq: 1450, q: 0.9, peak: 0.36, decay: 0.055, extraFreq: 2600, extraPeak: 0.14 },
+  sand: { filter: "lowpass", freq: 900, q: 0.4, peak: 0.34, decay: 0.11, extraFreq: 2100, extraPeak: 0.1 },
+  water: { filter: "bandpass", freq: 950, q: 0.6, peak: 0.4, decay: 0.13, extraFreq: 3200, extraPeak: 0.18 },
+};
+
+export interface ReloadFoley {
+  /** Metallic click of the release catch. */
+  releaseFreq: number;
+  releasePeak: number;
+  /** Weight of the magazine going in. */
+  seatFreq: number;
+  seatPeak: number;
+  /** Bolt / charging handle scrape. */
+  scrapeFreq: number;
+  scrapePeak: number;
+  /** Final snap that closes the action. */
+  snapFreq: number;
+  snapPeak: number;
+  /** Seconds the stage takes, used to space the sub-hits. */
+  span: number;
+}
+
+/**
+ * The three reload stages as *distinct* foley, not the same click at three
+ * pitches: stage 0 is the catch and the magazine dropping, stage 1 is the
+ * magazine seating, stage 2 is the bolt running home.
+ */
+export const RELOAD_FOLEY: Record<0 | 1 | 2, ReloadFoley> = {
+  0: { releaseFreq: 2600, releasePeak: 0.3, seatFreq: 300, seatPeak: 0.16, scrapeFreq: 1200, scrapePeak: 0.05, snapFreq: 1800, snapPeak: 0.08, span: 0.22 },
+  1: { releaseFreq: 1800, releasePeak: 0.14, seatFreq: 220, seatPeak: 0.34, scrapeFreq: 900, scrapePeak: 0.06, snapFreq: 2400, snapPeak: 0.18, span: 0.18 },
+  2: { releaseFreq: 3200, releasePeak: 0.18, seatFreq: 180, seatPeak: 0.1, scrapeFreq: 1500, scrapePeak: 0.22, snapFreq: 2800, snapPeak: 0.32, span: 0.26 },
+};
+
+/** Seconds a loop takes to fade out; the source stops a little later. */
+const LOOP_FADE_SEC = 0.9;
+/** How long a stopped one-shot's nodes are given before they are collected. */
+const ONESHOT_TAIL_SEC = 0.05;
+
+export interface LoopHandle {
+  /** Fades the loop out and stops its sources. Safe to call more than once. */
   stop: () => void;
-  setParam?: (k: string, v: number) => void;
-  /**
-   * Sets the loop's 0..1 level with a short equal-power-ish ramp. Used by the
-   * dynamic weather scheduler so rain/wind fade instead of clicking.
-   */
+  setParam?: (key: string, value: number) => void;
+  /** 0..1 level with a click-free ramp (weather transitions use this). */
   setLevel?: (level: number) => void;
+  readonly stopped: boolean;
+}
+
+interface VoiceSource {
+  stop: (when?: number) => void;
 }
 
 export class AudioEngine {
-  ctx: AudioContext | null = null;
-  master: GainNode | null = null;
-  sfx: GainNode | null = null;
-  music: GainNode | null = null;
-  noiseBuf: AudioBuffer | null = null;
-  private listener = { x: 0, y: 0, z: 0, yaw: 0 };
-  volumes = { master: 0.8, sfx: 0.9, music: 0.5 };
-  private startedLoops: LoopHandle[] = [];
+  ctx: AudioContextLike | null = null;
+  /** Sum of every bus, pre-limiter. */
+  master: GainNodeLike | null = null;
+  /** The limiter: the last node before the speakers. */
+  limiter: CompressorNodeLike | null = null;
+  sfx: GainNodeLike | null = null;
+  ambience: GainNodeLike | null = null;
+  music: GainNodeLike | null = null;
+  ui: GainNodeLike | null = null;
+  /** Outdoor tail: convolver fed by a send bus. */
+  private reverb: ConvolverNodeLike | null = null;
+  private reverbReturn: GainNodeLike | null = null;
+  private reverbSendBus: GainNodeLike | null = null;
 
-  ensure() {
+  noiseBuf: AudioBufferLike | null = null;
+  /** Recorded cues, when the operator installed some (see audioAssets.ts). */
+  readonly assets = new AudioAssetLibrary();
+
+  private listener = { x: 0, y: 0, z: 0, yaw: 0 };
+  /** Player-facing levels (0..1). */
+  volumes = { master: 0.8, sfx: 0.9, music: 0.5, ambience: 0.8 };
+  private startedLoops: LoopHandle[] = [];
+  private pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  private assetsRequested = false;
+
+  /** Number of loops currently running (the soak test asserts this hits 0). */
+  get activeLoopCount(): number {
+    return this.startedLoops.length;
+  }
+
+  /** Number of scheduled follow-up sounds that have not fired yet. */
+  get pendingTimerCount(): number {
+    return this.pendingTimers.size;
+  }
+
+  ensure(): void {
     if (this.ctx) {
-      if (this.ctx.state === "suspended") this.ctx.resume();
+      if (this.ctx.state === "suspended") void this.ctx.resume();
       return;
     }
-    const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AC) return;
-    this.ctx = new AC();
-    this.master = this.ctx.createGain();
-    this.master.connect(this.ctx.destination);
-    this.sfx = this.ctx.createGain();
-    this.sfx.connect(this.master);
-    this.music = this.ctx.createGain();
-    this.music.connect(this.master);
-    // white noise buffer (2s)
-    const len = this.ctx.sampleRate * 2;
-    this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    if (typeof window === "undefined") return;
+    const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return;
+    this.attach(new Ctor());
+  }
+
+  /**
+   * Builds the whole graph around an existing context.
+   *
+   * This is the seam the soak test uses: it hands over a fake context that
+   * implements the narrow interfaces above and then asserts that every bus is
+   * connected, that the limiter sits before the destination and that
+   * `stopAllLoops()` really stops every source it created.
+   */
+  attach(ctx: AudioContextLike): void {
+    this.ctx = ctx;
+
+    // ---- master chain: buses → master → limiter → speakers ----
+    this.limiter = ctx.createDynamicsCompressor();
+    this.limiter.threshold.value = LIMITER_CONFIG.thresholdDb;
+    this.limiter.knee.value = LIMITER_CONFIG.kneeDb;
+    this.limiter.ratio.value = LIMITER_CONFIG.ratio;
+    this.limiter.attack.value = LIMITER_CONFIG.attackSec;
+    this.limiter.release.value = LIMITER_CONFIG.releaseSec;
+    this.limiter.connect(ctx.destination);
+
+    this.master = ctx.createGain();
+    this.master.gain.value = BUS_LEVELS.master;
+    this.master.connect(this.limiter);
+
+    this.sfx = this.makeBus(BUS_LEVELS.sfx);
+    this.ambience = this.makeBus(BUS_LEVELS.ambience);
+    this.music = this.makeBus(BUS_LEVELS.music);
+    this.ui = this.makeBus(BUS_LEVELS.ui);
+
+    // ---- outdoor tail ----
+    this.reverb = ctx.createConvolver();
+    this.reverb.normalize = true;
+    this.reverb.buffer = this.buildImpulse(ctx);
+    this.reverbReturn = ctx.createGain();
+    this.reverbReturn.gain.value = BUS_LEVELS.reverbReturn;
+    this.reverb.connect(this.reverbReturn);
+    this.reverbReturn.connect(this.master);
+    this.reverbSendBus = ctx.createGain();
+    this.reverbSendBus.gain.value = BUS_LEVELS.reverbSend;
+    this.reverbSendBus.connect(this.reverb);
+
+    // ---- white noise bed (2 s) shared by every noisy voice ----
+    const len = Math.max(1, Math.round(ctx.sampleRate * 2));
+    this.noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = this.noiseBuf.getChannelData(0);
     for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+
     this.applyVolumes();
+    // Optional recorded cues: one manifest request, then nothing at all unless
+    // an operator installed files (see `audioAssets.ts`).
+    this.loadAssets();
   }
 
-  applyVolumes() {
+  private makeBus(level: number): GainNodeLike {
+    const bus = this.ctx!.createGain();
+    bus.gain.value = level;
+    bus.connect(this.master!);
+    return bus;
+  }
+
+  /**
+   * A procedural outdoor impulse response.
+   *
+   * Exponential noise decay with a deliberately long, darkening tail: that is
+   * what an open field between buildings sounds like, and it costs one buffer
+   * instead of loading an IR file. Two channels with a small offset give it
+   * enough width to matter.
+   */
+  private buildImpulse(ctx: AudioContextLike): AudioBufferLike {
+    const seconds = 1.6;
+    const rate = ctx.sampleRate;
+    const length = Math.max(1, Math.round(rate * seconds));
+    const buf = ctx.createBuffer(2, length, rate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < length; i++) {
+        const t = i / length;
+        // Darkening low-pass: the further into the tail, the duller it gets.
+        const coeff = 0.06 + t * 0.5;
+        lp += ((Math.random() * 2 - 1) - lp) * coeff;
+        const env = Math.pow(1 - t, 2.6);
+        // A few discrete early reflections make it read as "outdoors", not "hall".
+        const slap = i === Math.round(rate * 0.031) || i === Math.round(rate * 0.067) || i === Math.round(rate * 0.113)
+          ? 0.6
+          : 0;
+        data[i] = (lp * env + slap * (ch === 0 ? 1 : -1)) * 0.7;
+      }
+    }
+    return buf;
+  }
+
+  applyVolumes(): void {
     if (!this.ctx || !this.master || !this.sfx || !this.music) return;
-    this.master.gain.value = this.volumes.master;
-    this.sfx.gain.value = this.volumes.sfx;
-    this.music.gain.value = this.volumes.music;
+    const now = this.ctx.currentTime;
+    // Ramps, not assignments: the master can be moved while a gunfight plays.
+    this.master.gain.setTargetAtTime(BUS_LEVELS.master * clamp(this.volumes.master, 0, 1), now, 0.05);
+    this.sfx.gain.setTargetAtTime(BUS_LEVELS.sfx * clamp(this.volumes.sfx, 0, 1), now, 0.05);
+    this.music.gain.setTargetAtTime(BUS_LEVELS.music * clamp(this.volumes.music, 0, 1), now, 0.05);
+    this.ambience?.gain.setTargetAtTime(BUS_LEVELS.ambience * clamp(this.volumes.ambience, 0, 1), now, 0.05);
   }
 
-  setListener(pos: THREE.Vector3, yaw: number) {
+  setListener(pos: THREE.Vector3, yaw: number): void {
     this.listener.x = pos.x;
     this.listener.y = pos.y;
     this.listener.z = pos.z;
     this.listener.yaw = yaw;
   }
 
-  // returns {gain, pan, cutoff} for a world position
+  /**
+   * Plays a recorded cue when one is installed, and reports whether it did.
+   * Every synth path starts with `if (this.cue(...)) return;`.
+   */
+  private cue(cueName: string, gain: number, pan: number, when = 0): boolean {
+    if (!this.ctx || !this.sfx) return false;
+    const buffer = this.assets.buffer(cueName);
+    if (!buffer) return false;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    const g = this.ctx.createGain();
+    g.gain.value = gain;
+    const p = this.ctx.createStereoPanner();
+    p.pan.value = clamp(pan, -1, 1);
+    src.connect(g);
+    g.connect(p);
+    p.connect(this.sfx);
+    const start = this.ctx.currentTime + when;
+    src.start(start);
+    src.stop(start + buffer.duration + ONESHOT_TAIL_SEC);
+    return true;
+  }
+
+  /** Loads optional recorded cues once; harmless when there are none. */
+  loadAssets(): void {
+    if (this.assetsRequested || !this.ctx) return;
+    this.assetsRequested = true;
+    void this.assets.load(this.ctx);
+  }
+
+  // ------------------------------------------------------------
+  // voices
+  // ------------------------------------------------------------
+
+  /** Distance/pan/low-pass for a world position. `null` beyond `maxDist`. */
   private spatial(pos?: THREE.Vector3 | { x: number; y: number; z: number }, refDist = 30, maxDist = 320) {
-    if (!pos) return { gain: 1, pan: 0, cutoff: 18000 };
+    if (!pos) return { gain: 1, pan: 0, cutoff: 18000, dist: 0 };
     const dx = pos.x - this.listener.x;
     const dy = pos.y - this.listener.y;
     const dz = pos.z - this.listener.z;
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (d > maxDist) return null;
     const gain = clamp(refDist / (refDist + d), 0.02, 1);
-    // pan by angle relative to listener yaw
     const ang = Math.atan2(dx, dz) - this.listener.yaw;
     const pan = clamp(Math.sin(ang), -1, 1) * 0.75;
     const cutoff = clamp(18000 - d * 45, 900, 18000);
-    return { gain, pan, cutoff };
+    return { gain, pan, cutoff, dist: d };
   }
 
-  private chain(vol: number, pan: number, cutoff: number, dest?: AudioNode) {
+  /** A gain → low-pass → panner chain into `dest` (SFX by default). */
+  private chain(vol: number, pan: number, cutoff: number, dest?: AudioNodeLike, when = 0): GainNodeLike {
     const c = this.ctx!;
     const g = c.createGain();
     g.gain.value = vol;
-    const p = c.createStereoPanner();
-    p.pan.value = pan;
     const f = c.createBiquadFilter();
     f.type = "lowpass";
-    f.frequency.value = cutoff;
+    f.frequency.setValueAtTime(cutoff, c.currentTime + when);
+    const p = c.createStereoPanner();
+    p.pan.value = clamp(pan, -1, 1);
     g.connect(f);
     f.connect(p);
     p.connect(dest ?? this.sfx!);
     return g;
   }
 
-  private noise(duration: number, filterFreq: number, filterType: BiquadFilterType, peak: number, decay: number, dest: AudioNode, opts?: { q?: number; sweepTo?: number }) {
+  /** Band-passed noise burst scheduled at `when` (seconds from now). */
+  private noise(
+    duration: number,
+    filterFreq: number,
+    filterType: BiquadFilterType,
+    peak: number,
+    decay: number,
+    dest: AudioNodeLike,
+    opts?: { q?: number; sweepTo?: number; when?: number },
+  ): void {
     const c = this.ctx!;
+    if (!this.noiseBuf) return;
+    const t0 = c.currentTime + (opts?.when ?? 0);
     const src = c.createBufferSource();
-    src.buffer = this.noiseBuf!;
+    src.buffer = this.noiseBuf;
     src.loop = true;
     const f = c.createBiquadFilter();
     f.type = filterType;
-    f.frequency.setValueAtTime(filterFreq, c.currentTime);
-    if (opts?.sweepTo) f.frequency.exponentialRampToValueAtTime(Math.max(40, opts.sweepTo), c.currentTime + duration);
+    f.frequency.setValueAtTime(filterFreq, t0);
+    if (opts?.sweepTo) {
+      f.frequency.exponentialRampToValueAtTime(Math.max(40, opts.sweepTo), t0 + duration);
+    }
     f.Q.value = opts?.q ?? 1;
     const g = c.createGain();
-    g.gain.setValueAtTime(peak, c.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + decay);
+    const level = Math.max(0.0001, Math.min(1, peak));
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(level, t0 + Math.min(0.004, duration * 0.2));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.max(0.02, decay));
     src.connect(f);
     f.connect(g);
     g.connect(dest);
-    src.start();
-    src.stop(c.currentTime + duration + 0.05);
+    src.start(t0);
+    src.stop(t0 + duration + ONESHOT_TAIL_SEC);
   }
 
-  private tone(freq: number, duration: number, peak: number, dest: AudioNode, type: OscillatorType = "sine", sweepTo?: number) {
+  /** Enveloped oscillator scheduled at `when`. */
+  private tone(
+    freq: number,
+    duration: number,
+    peak: number,
+    dest: AudioNodeLike,
+    type: OscillatorType = "sine",
+    sweepTo?: number,
+    when = 0,
+  ): void {
     const c = this.ctx!;
+    const t0 = c.currentTime + when;
     const o = c.createOscillator();
     o.type = type;
-    o.frequency.setValueAtTime(freq, c.currentTime);
-    if (sweepTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, sweepTo), c.currentTime + duration);
+    o.frequency.setValueAtTime(freq, t0);
+    if (sweepTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, sweepTo), t0 + duration);
     const g = c.createGain();
-    g.gain.setValueAtTime(peak, c.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + duration);
+    const level = Math.max(0.0001, Math.min(1, peak));
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(level, t0 + Math.min(0.005, duration * 0.25));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.max(0.02, duration));
     o.connect(g);
     g.connect(dest);
-    o.start();
-    o.stop(c.currentTime + duration + 0.05);
+    o.start(t0);
+    o.stop(t0 + duration + ONESHOT_TAIL_SEC);
   }
 
-  // ---------------- SFX ----------------
-  gunshot(cls: string, pos?: THREE.Vector3, suppressed = false) {
+  /**
+   * Sends a copy of a voice to the outdoor reverb, scaled per shot.
+   *
+   * The send has its own gain so a distant sniper can be wetter than a pistol
+   * fired at the player's feet without re-plumbing the voice.
+   */
+  private sendToReverb(source: AudioNodeLike, amount: number): void {
+    if (!this.reverbSendBus || amount <= 0 || !this.ctx) return;
+    const send = this.ctx.createGain();
+    send.gain.value = clamp(amount, 0, 1);
+    source.connect(send);
+    send.connect(this.reverbSendBus);
+  }
+
+  /** Schedules a callback and forgets it once it fires (`dispose` cancels them). */
+  private later(fn: () => void, ms: number): void {
+    const id = setTimeout(() => {
+      this.pendingTimers.delete(id);
+      if (!this.ctx) return;
+      fn();
+    }, Math.max(0, ms));
+    this.pendingTimers.add(id);
+  }
+
+  // ------------------------------------------------------------
+  // weapons
+  // ------------------------------------------------------------
+
+  /**
+   * A weapon report: crack + mechanical action + body + low thump + outdoor tail.
+   *
+   * `pos` is the shooter's world position (omit for the local player). The
+   * reverb send grows with distance and with the class's `tailSend`, which is
+   * what makes a sniper across a valley read differently from a pistol in the
+   * same room.
+   */
+  gunshot(cls: string, pos?: THREE.Vector3, suppressed = false): void {
     if (!this.ctx) return;
+    const profile = WEAPON_AUDIO_PROFILES[cls] ?? DEFAULT_WEAPON_AUDIO_PROFILE;
     const sp = this.spatial(pos, suppressed ? 14 : 60, suppressed ? 130 : 900);
     if (!sp) return;
-    const out = this.chain(sp.gain, sp.pan, sp.cutoff);
-    const v = suppressed ? 0.4 : 1;
-    switch (cls) {
-      case "pistol":
-        this.noise(0.09, 2600, "bandpass", 0.5 * v, 0.08, out, { q: 0.7 });
-        this.tone(160, 0.07, 0.3 * v, out, "triangle", 60);
-        break;
-      case "smg":
-        this.noise(0.08, 3000, "bandpass", 0.45 * v, 0.07, out, { q: 0.6 });
-        this.tone(140, 0.06, 0.28 * v, out, "triangle", 55);
-        break;
-      case "ar":
-      case "lmg":
-        this.noise(0.13, 2200, "bandpass", 0.62 * v, 0.11, out, { q: 0.5 });
-        this.tone(110, 0.1, 0.42 * v, out, "triangle", 45);
-        this.noise(0.3, 500, "lowpass", 0.2 * v, 0.25, out);
-        break;
-      case "shotgun":
-        this.noise(0.22, 1300, "bandpass", 0.8 * v, 0.2, out, { q: 0.4 });
-        this.tone(90, 0.16, 0.55 * v, out, "triangle", 38);
-        break;
-      case "dmr":
-        this.noise(0.18, 1800, "bandpass", 0.7 * v, 0.16, out, { q: 0.5 });
-        this.tone(100, 0.14, 0.5 * v, out, "triangle", 40);
-        this.noise(0.45, 400, "lowpass", 0.25 * v, 0.4, out);
-        break;
-      case "sniper":
-        this.noise(0.3, 1500, "bandpass", 0.85 * v, 0.28, out, { q: 0.4 });
-        this.tone(80, 0.24, 0.6 * v, out, "triangle", 32);
-        this.noise(0.8, 350, "lowpass", 0.32 * v, 0.7, out);
-        break;
-      default:
-        this.noise(0.1, 2000, "bandpass", 0.5 * v, 0.1, out);
+    const cueName = cueForShotClass(cls);
+    if (this.cue(cueName, sp.gain * profile.level, sp.pan)) return;
+
+    const scale = profile.level * (suppressed ? 0.35 : 1);
+    const out = this.chain(sp.gain * scale, sp.pan, suppressed ? Math.min(sp.cutoff, 4200) : sp.cutoff);
+    // crack
+    this.noise(profile.crackDecay * 1.6, profile.crackFreq, "bandpass", profile.crackPeak, profile.crackDecay, out, {
+      q: profile.crackQ,
+      sweepTo: profile.crackFreq * 0.45,
+    });
+    // body
+    this.noise(profile.bodyDecay * 2, profile.bodyFreq, "lowpass", profile.bodyPeak, profile.bodyDecay, out, { q: 0.8 });
+    // low thump the player feels
+    this.tone(profile.thumpFreq, profile.thumpDecay, profile.thumpPeak, out, "triangle", profile.thumpEnd);
+    // mechanical action, slightly behind the report
+    this.noise(0.05, profile.mechFreq, "highpass", suppressed ? 0.22 : profile.mechPeak, 0.045, out, { when: 0.012 });
+
+    if (!suppressed) {
+      // Outdoor tail: only when it actually has distance to work with.
+      const wet = clamp(profile.tailSend * (0.4 + sp.dist / 260), 0, 1);
+      this.sendToReverb(out, wet);
     }
   }
 
-  distantShot(pos: THREE.Vector3) {
+  /** A shot heard from across the island: dull, late, no crack. */
+  distantShot(pos: THREE.Vector3): void {
     if (!this.ctx) return;
     const sp = this.spatial(pos, 120, 1200);
     if (!sp) return;
     const out = this.chain(sp.gain * 0.6, sp.pan, Math.min(sp.cutoff, 700));
-    this.noise(0.35, 300, "lowpass", 0.5, 0.35, out);
+    this.noise(0.3, 300, "lowpass", 0.5, 0.35, out);
     this.tone(70, 0.25, 0.25, out, "triangle", 40);
+    this.sendToReverb(out, 0.6);
   }
 
-  reload(stage: 0 | 1 | 2) {
+  /** Reload foley; each stage is its own mechanical event (see RELOAD_FOLEY). */
+  reload(stage: 0 | 1 | 2): void {
     if (!this.ctx) return;
+    const foley = RELOAD_FOLEY[stage];
+    if (this.cue(cueForReload(stage), 0.55, 0)) return;
     const out = this.chain(0.5, 0, 6000);
-    if (stage === 0) this.noise(0.06, 1800, "highpass", 0.3, 0.05, out);
-    if (stage === 1) this.tone(320, 0.05, 0.22, out, "square", 200);
-    if (stage === 2) {
-      this.noise(0.05, 2400, "highpass", 0.35, 0.04, out);
-      this.tone(440, 0.05, 0.18, out, "square", 300);
+    // release catch / magazine capture
+    this.noise(0.05, foley.releaseFreq, "highpass", foley.releasePeak, 0.045, out);
+    this.tone(foley.releaseFreq * 0.18, 0.04, foley.releasePeak * 0.5, out, "square", foley.releaseFreq * 0.12, 0.004);
+    // weight of the magazine / bolt
+    this.noise(0.08, foley.seatFreq, "lowpass", foley.seatPeak, 0.07, out, { when: foley.span * 0.35 });
+    // scrape of metal on metal
+    this.noise(0.06, foley.scrapeFreq, "bandpass", foley.scrapePeak, 0.06, out, { q: 2.4, when: foley.span * 0.6 });
+    // final snap
+    this.noise(0.04, foley.snapFreq, "highpass", foley.snapPeak, 0.04, out, { when: foley.span * 0.85 });
+  }
+
+  footstep(surface: FootstepSurface, vol = 1): void {
+    if (!this.ctx) return;
+    const profile = FOOTSTEP_PROFILES[surface] ?? FOOTSTEP_PROFILES.grass;
+    if (this.cue(cueForFootstep(surface), 0.3 * vol, 0)) return;
+    const out = this.chain(0.22 * vol, 0, 4000);
+    this.noise(profile.decay * 2.2, profile.freq, profile.filter, profile.peak, profile.decay, out, { q: profile.q });
+    if (profile.extraFreq !== undefined && profile.extraPeak !== undefined) {
+      this.noise(profile.decay * 1.6, profile.extraFreq, "bandpass", profile.extraPeak, profile.decay * 0.8, out, { q: 1.1 });
+    }
+    if (surface === "hard") {
+      // A hard sole on concrete rings for a beat.
+      this.tone(profile.freq * 0.7, 0.05, profile.peak * 0.25, out, "triangle", profile.freq * 0.5);
     }
   }
 
-  footstep(surface: "grass" | "hard" | "water", vol = 1) {
-    if (!this.ctx) return;
-    const out = this.chain(0.22 * vol, 0, 4000);
-    if (surface === "grass") this.noise(0.07, 500, "lowpass", 0.4, 0.07, out);
-    else if (surface === "water") this.noise(0.12, 900, "bandpass", 0.4, 0.11, out, { q: 0.6 });
-    else this.noise(0.05, 1400, "bandpass", 0.35, 0.05, out, { q: 0.8 });
-  }
-
-  botFootstep(pos: THREE.Vector3) {
+  botFootstep(pos: THREE.Vector3): void {
     if (!this.ctx) return;
     const sp = this.spatial(pos, 6, 40);
     if (!sp) return;
@@ -203,70 +708,77 @@ export class AudioEngine {
     this.noise(0.06, 700, "lowpass", 0.4, 0.06, out);
   }
 
-  hitmarker(headshot: boolean, kill: boolean) {
+  // ------------------------------------------------------------
+  // feedback
+  // ------------------------------------------------------------
+
+  hitmarker(headshot: boolean, kill: boolean): void {
     if (!this.ctx) return;
-    const out = this.chain(0.55, 0, 12000);
+    const out = this.chain(0.55, 0, 12000, this.ui ?? undefined);
     if (kill) {
       this.tone(880, 0.09, 0.35, out, "square", 660);
-      this.tone(1320, 0.14, 0.3, out, "sine", 990);
-    } else if (headshot) this.tone(1150, 0.07, 0.4, out, "square", 900);
-    else this.tone(700, 0.05, 0.3, out, "square", 550);
+      this.tone(1320, 0.14, 0.3, out, "sine", 990, 0.02);
+    } else if (headshot) {
+      this.tone(1150, 0.07, 0.4, out, "square", 900);
+    } else {
+      this.tone(700, 0.05, 0.3, out, "square", 550);
+    }
   }
 
-  hurt() {
+  hurt(): void {
     if (!this.ctx) return;
     const out = this.chain(0.5, 0, 3000);
     this.noise(0.12, 350, "lowpass", 0.6, 0.12, out);
     this.tone(90, 0.15, 0.4, out, "sawtooth", 55);
   }
 
-  armorCrack() {
+  armorCrack(): void {
     if (!this.ctx) return;
     const out = this.chain(0.55, 0, 8000);
     this.noise(0.1, 3200, "highpass", 0.5, 0.1, out);
     this.tone(520, 0.08, 0.25, out, "square", 300);
   }
 
-  pickup() {
+  pickup(): void {
     if (!this.ctx) return;
-    const out = this.chain(0.4, 0, 9000);
+    const out = this.chain(0.4, 0, 9000, this.ui ?? undefined);
     this.tone(520, 0.07, 0.25, out, "sine", 780);
   }
 
-  equip() {
+  equip(): void {
     if (!this.ctx) return;
     const out = this.chain(0.45, 0, 7000);
     this.noise(0.07, 1500, "bandpass", 0.4, 0.07, out, { q: 1 });
   }
 
-  heal() {
+  heal(): void {
     if (!this.ctx) return;
-    const out = this.chain(0.4, 0, 6000);
+    const out = this.chain(0.4, 0, 6000, this.ui ?? undefined);
     this.tone(440, 0.3, 0.18, out, "sine", 660);
   }
 
-  plate() {
+  plate(): void {
     if (!this.ctx) return;
     const out = this.chain(0.45, 0, 8000);
     this.noise(0.09, 2200, "bandpass", 0.45, 0.09, out, { q: 1.5 });
   }
 
-  zoneWarn() {
+  zoneWarn(): void {
     if (!this.ctx) return;
-    const out = this.chain(0.5, 0, 9000);
+    const out = this.chain(0.5, 0, 9000, this.ui ?? undefined);
     this.tone(620, 0.16, 0.3, out, "square");
-    setTimeout(() => this.ctx && this.tone(620, 0.16, 0.3, out, "square"), 260);
+    this.later(() => this.tone(620, 0.16, 0.3, out, "square"), 260);
   }
 
-  contractDone() {
+  contractDone(): void {
     if (!this.ctx) return;
-    const out = this.chain(0.5, 0, 9000);
+    const out = this.chain(0.5, 0, 9000, this.ui ?? undefined);
     this.tone(523, 0.1, 0.28, out, "sine");
-    setTimeout(() => this.ctx && this.tone(784, 0.14, 0.28, out, "sine"), 110);
-    setTimeout(() => this.ctx && this.tone(1046, 0.2, 0.28, out, "sine"), 240);
+    this.later(() => this.tone(784, 0.14, 0.28, out, "sine"), 110);
+    this.later(() => this.tone(1046, 0.2, 0.28, out, "sine"), 240);
   }
 
-  explosion(pos?: THREE.Vector3) {
+  explosion(pos?: THREE.Vector3): void {
     if (!this.ctx) return;
     const sp = this.spatial(pos, 90, 700);
     if (!sp) return;
@@ -274,96 +786,160 @@ export class AudioEngine {
     this.noise(0.6, 900, "lowpass", 1.0, 0.55, out, { sweepTo: 120 });
     this.tone(60, 0.5, 0.8, out, "triangle", 28);
     this.noise(0.15, 3000, "highpass", 0.4, 0.12, out);
+    this.sendToReverb(out, 0.8);
   }
 
-  chuteOpen() {
+  chuteOpen(): void {
     if (!this.ctx) return;
     const out = this.chain(0.6, 0, 5000);
     this.noise(0.4, 900, "bandpass", 0.7, 0.4, out, { q: 0.5, sweepTo: 300 });
   }
 
-  jumpPlane() {
+  jumpPlane(): void {
     if (!this.ctx) return;
     const out = this.chain(0.6, 0, 5000);
     this.noise(0.8, 2000, "bandpass", 0.5, 0.8, out, { q: 0.4, sweepTo: 600 });
   }
 
-  uiClick() {
+  uiClick(): void {
     if (!this.ctx) return;
-    const out = this.chain(0.35, 0, 10000);
+    const out = this.chain(0.35, 0, 10000, this.ui ?? undefined);
     this.tone(900, 0.04, 0.22, out, "square", 700);
   }
 
-  stinger(win: boolean) {
+  stinger(win: boolean): void {
     if (!this.ctx) return;
-    const out = this.chain(0.6, 0, 12000, this.music!);
-    if (win) {
-      [392, 523, 659, 784].forEach((f, i) =>
-        setTimeout(() => this.ctx && this.tone(f, 0.5, 0.3, out, "triangle"), i * 160)
-      );
-    } else {
-      [330, 262, 196].forEach((f, i) =>
-        setTimeout(() => this.ctx && this.tone(f, 0.6, 0.3, out, "triangle"), i * 220)
-      );
-    }
+    const out = this.chain(0.6, 0, 12000, this.music ?? undefined);
+    const notes = win ? [392, 523, 659, 784] : [330, 262, 196];
+    const gap = win ? 160 : 220;
+    const dur = win ? 0.5 : 0.6;
+    notes.forEach((f, i) => this.later(() => this.tone(f, dur, 0.3, out, "triangle"), i * gap));
   }
 
-  // ---------------- loops ----------------
+  thunder(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, (Math.random() - 0.5) * 1.2, 500);
+    this.noise(2.2, 180, "lowpass", 0.9, 2.0, out);
+    this.tone(48, 1.6, 0.5, out, "triangle", 26);
+    this.sendToReverb(out, 0.5);
+  }
+
+  /**
+   * The settings modal's "test" button: one clean cue that walks the SFX and
+   * ambience buses, so a player can balance them by ear without firing a gun.
+   */
+  testCue(): void {
+    this.ensure();
+    if (!this.ctx) return;
+    const sfxOut = this.chain(0.35, 0, 12000);
+    this.tone(660, 0.18, 0.3, sfxOut, "triangle", 990);
+    this.later(() => this.tone(990, 0.22, 0.26, sfxOut, "triangle", 1320), 190);
+    const ambOut = this.chain(0.3, 0, 4000, this.ambience ?? undefined);
+    this.noise(0.5, 700, "bandpass", 0.25, 0.5, ambOut, { q: 0.6, sweepTo: 1100 });
+  }
+
+  // ------------------------------------------------------------
+  // loops
+  // ------------------------------------------------------------
+
+  /**
+   * Registers a loop with a click-free fade-out.
+   *
+   * The gain is cancelled, then moved with `setTargetAtTime` (never a bare
+   * `.value =`), and the sources are stopped after the fade. `stopped` makes a
+   * double stop harmless, and the handle removes itself from the registry so
+   * `activeLoopCount` is always truthful.
+   */
+  private registerLoop(
+    ctx: AudioContextLike,
+    gain: GainNodeLike,
+    sources: VoiceSource[],
+    extra?: Omit<LoopHandle, "stop" | "stopped">,
+  ): LoopHandle {
+    let stopped = false;
+    const handle: LoopHandle = {
+      get stopped() {
+        return stopped;
+      },
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        const now = ctx.currentTime;
+        try {
+          gain.gain.cancelScheduledValues(now);
+          gain.gain.setTargetAtTime(0.0001, now, LOOP_FADE_SEC / 4);
+        } catch {
+          /* a closed context is already silent */
+        }
+        for (const src of sources) {
+          try {
+            src.stop(now + LOOP_FADE_SEC);
+          } catch {
+            /* already stopped */
+          }
+        }
+        const idx = this.startedLoops.indexOf(handle);
+        if (idx >= 0) this.startedLoops.splice(idx, 1);
+      },
+      ...extra,
+    };
+    // Register through a live getter so `stopped` stays accurate.
+    this.startedLoops.push(handle);
+    return handle;
+  }
+
+  private rampLevel(ctx: AudioContextLike, gain: GainNodeLike, level: number, timeConstant = 0.25): void {
+    const l = clamp(Number.isFinite(level) ? level : 0, 0, 1);
+    gain.gain.setTargetAtTime(Math.max(0.0001, l), ctx.currentTime, timeConstant);
+  }
+
   startWind(intensity = 0.5): LoopHandle | null {
-    if (!this.ctx) return null;
+    if (!this.ctx || !this.noiseBuf) return null;
     const c = this.ctx;
     const src = c.createBufferSource();
-    src.buffer = this.noiseBuf!;
+    src.buffer = this.noiseBuf;
     src.loop = true;
     const f = c.createBiquadFilter();
     f.type = "lowpass";
     f.frequency.value = 300 + intensity * 250;
     const g = c.createGain();
     const base = 0.06 + intensity * 0.08;
-    g.gain.value = 0;
+    g.gain.value = 0.0001;
     g.gain.linearRampToValueAtTime(base, c.currentTime + 2);
-    src.connect(f); f.connect(g); g.connect(this.sfx!);
+    src.connect(f);
+    f.connect(g);
+    g.connect(this.ambience!);
     src.start();
-    const h: LoopHandle = {
-      stop: () => { try { g.gain.linearRampToValueAtTime(0, c.currentTime + 1); src.stop(c.currentTime + 1.2); } catch { /* noop */ } },
-      // `setTargetAtTime` is exponential and click-free; a direct `.value`
-      // assignment is what produces the classic audio pop.
-      setParam: (k, v) => { if (k === "gain") g.gain.setTargetAtTime(Math.max(0, v), c.currentTime, 0.25); },
-      setLevel: (level) => {
-        const l = clamp(Number.isFinite(level) ? level : 0, 0, 1);
-        g.gain.setTargetAtTime(base * (0.25 + 0.75 * l), c.currentTime, 0.25);
+    return this.registerLoop(c, g, [src], {
+      setParam: (key, value) => {
+        if (key === "gain") this.rampLevel(c, g, value, 0.25);
       },
-    };
-    this.startedLoops.push(h);
-    return h;
+      setLevel: (level) => this.rampLevel(c, g, base * (0.25 + 0.75 * clamp(level, 0, 1)), 0.25),
+    });
   }
 
   startRain(): LoopHandle | null {
-    if (!this.ctx) return null;
+    if (!this.ctx || !this.noiseBuf) return null;
     const c = this.ctx;
     const src = c.createBufferSource();
-    src.buffer = this.noiseBuf!;
+    src.buffer = this.noiseBuf;
     src.loop = true;
     const f = c.createBiquadFilter();
     f.type = "highpass";
     f.frequency.value = 1400;
     const g = c.createGain();
-    g.gain.value = 0;
+    g.gain.value = 0.0001;
     g.gain.linearRampToValueAtTime(0.05, c.currentTime + 3);
-    src.connect(f); f.connect(g); g.connect(this.sfx!);
+    src.connect(f);
+    f.connect(g);
+    g.connect(this.ambience!);
     src.start();
-    const h: LoopHandle = {
-      stop: () => {
-        try { g.gain.linearRampToValueAtTime(0, c.currentTime + 1); src.stop(c.currentTime + 1.2); } catch { /* noop */ }
+    return this.registerLoop(c, g, [src], {
+      setParam: (key, value) => {
+        if (key === "gain") this.rampLevel(c, g, value, 0.3);
       },
-      setParam: (k, v) => { if (k === "gain") g.gain.setTargetAtTime(Math.max(0, v), c.currentTime, 0.3); },
-      setLevel: (level) => {
-        const l = clamp(Number.isFinite(level) ? level : 0, 0, 1);
-        g.gain.setTargetAtTime(0.055 * l, c.currentTime, 0.3);
-      },
-    };
-    this.startedLoops.push(h);
-    return h;
+      setLevel: (level) => this.rampLevel(c, g, 0.055 * clamp(level, 0, 1), 0.3),
+    });
   }
 
   startEngine(): LoopHandle | null {
@@ -379,21 +955,23 @@ export class AudioEngine {
     f.type = "lowpass";
     f.frequency.value = 300;
     const g = c.createGain();
-    g.gain.value = 0;
+    g.gain.value = 0.0001;
     g.gain.linearRampToValueAtTime(0.12, c.currentTime + 0.4);
-    o.connect(f); o2.connect(f); f.connect(g); g.connect(this.sfx!);
-    o.start(); o2.start();
-    const h: LoopHandle = {
-      stop: () => {
-        try {
-          g.gain.linearRampToValueAtTime(0, c.currentTime + 0.3);
-          o.stop(c.currentTime + 0.4); o2.stop(c.currentTime + 0.4);
-        } catch { /* noop */ }
+    o.connect(f);
+    o2.connect(f);
+    f.connect(g);
+    g.connect(this.ambience!);
+    o.start();
+    o2.start();
+    return this.registerLoop(c, g, [o, o2], {
+      setParam: (key, value) => {
+        if (key !== "rpm") return;
+        const rpm = clamp(Number.isFinite(value) ? value : 0, 0, 1);
+        // Engine pitch, ramped so a gear change does not click.
+        o.frequency.setTargetAtTime(55 + rpm * 90, c.currentTime, 0.08);
+        o2.frequency.setTargetAtTime(28 + rpm * 45, c.currentTime, 0.08);
       },
-      setParam: (k, v) => { if (k === "rpm") { o.frequency.value = 55 + v * 90; o2.frequency.value = 28 + v * 45; } },
-    };
-    this.startedLoops.push(h);
-    return h;
+    });
   }
 
   startPlaneLoop(): LoopHandle | null {
@@ -406,37 +984,39 @@ export class AudioEngine {
     f.type = "lowpass";
     f.frequency.value = 220;
     const g = c.createGain();
-    g.gain.value = 0;
+    g.gain.value = 0.0001;
     g.gain.linearRampToValueAtTime(0.1, c.currentTime + 1.5);
     const lfo = c.createOscillator();
     lfo.frequency.value = 11;
     const lg = c.createGain();
     lg.gain.value = 8;
-    lfo.connect(lg); lg.connect(o.frequency);
-    o.connect(f); f.connect(g); g.connect(this.sfx!);
-    o.start(); lfo.start();
-    const h: LoopHandle = {
-      stop: () => {
-        try {
-          g.gain.linearRampToValueAtTime(0, c.currentTime + 1);
-          o.stop(c.currentTime + 1.2); lfo.stop(c.currentTime + 1.2);
-        } catch { /* noop */ }
-      },
-    };
-    this.startedLoops.push(h);
-    return h;
+    lfo.connect(lg);
+    lg.connect(o.frequency);
+    o.connect(f);
+    f.connect(g);
+    g.connect(this.ambience!);
+    o.start();
+    lfo.start();
+    return this.registerLoop(c, g, [o, lfo]);
   }
 
-  thunder() {
-    if (!this.ctx) return;
-    const out = this.chain(0.5, (Math.random() - 0.5) * 1.2, 500);
-    this.noise(2.2, 180, "lowpass", 0.9, 2.0, out);
-    this.tone(48, 1.6, 0.5, out, "triangle", 26);
-  }
-
-  stopAllLoops() {
-    for (const h of this.startedLoops) h.stop();
+  /**
+   * Stops every registered loop with a fade and empties the registry.
+   * Returns how many loops were stopped (the soak test asserts the count).
+   */
+  stopAllLoops(): number {
+    const loops = [...this.startedLoops];
+    for (const h of loops) h.stop();
     this.startedLoops = [];
+    return loops.length;
+  }
+
+  /** Cancels scheduled follow-up sounds (used by `dispose`). */
+  cancelPending(): number {
+    const count = this.pendingTimers.size;
+    for (const id of this.pendingTimers) clearTimeout(id);
+    this.pendingTimers.clear();
+    return count;
   }
 }
 

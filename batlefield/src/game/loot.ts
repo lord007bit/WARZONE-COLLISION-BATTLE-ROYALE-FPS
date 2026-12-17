@@ -6,6 +6,7 @@ import { World, terrainHeight } from "./world";
 import { LootSpec, Rarity, RARITY_COLORS, WeaponInstance } from "./types";
 import { WEAPONS, LOOT_WEAPON_POOL, ATTACH_POOL, ATTACHMENTS, AMMO_STACK, CALIBER_NAMES } from "./weaponsData";
 import { weightedPick, clamp } from "./utils";
+import { SpatialHash } from "./spatial";
 
 let lootId = 1;
 
@@ -133,6 +134,18 @@ export class LootManager {
   items: LootEntity[] = [];
   crates: SupplyCrate[] = [];
   private grp = new THREE.Group();
+  /**
+   * Broadphase over ground items.
+   *
+   * `findNearest` used to walk every item in the world, and it is called by the
+   * HUD, the interact key *and* every bot's think step — with ~900 items that
+   * was the single hottest proximity query in the game (task 3.3).
+   */
+  readonly index = new SpatialHash<LootEntity>((it) => it.pos, 8);
+  /** Reused result buffers so the per-frame HUD query allocates nothing. */
+  private readonly nearScratch: LootEntity[] = [];
+  /** Items whose mesh is currently visible (drives the animation pass). */
+  private readonly visibleScratch: LootEntity[] = [];
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -144,6 +157,7 @@ export class LootManager {
     for (const c of this.crates) this.grp.remove(c.mesh);
     this.items = [];
     this.crates = [];
+    this.index.clear();
   }
 
   rollWeapon(rng: () => number, tier: number): WeaponInstance {
@@ -206,13 +220,22 @@ export class LootManager {
       label: lootLabel(spec), color, taken: false, bob: Math.random() * Math.PI * 2,
     };
     this.items.push(ent);
+    this.index.insert(ent);
     return ent;
   }
 
+  /**
+   * Closest non-taken item within `range` (metres, 3-D).
+   *
+   * The hash narrows the candidates on the XZ plane and the exact 3-D distance
+   * is still applied, so an item two floors below the player is never offered.
+   */
   findNearest(pos: THREE.Vector3, range: number): LootEntity | null {
+    if (!(range > 0)) return null;
+    const candidates = this.index.queryRadius(pos.x, pos.z, range, this.nearScratch);
     let best: LootEntity | null = null;
     let bestD = range;
-    for (const it of this.items) {
+    for (const it of candidates) {
       if (it.taken) continue;
       const d = it.pos.distanceTo(pos);
       if (d < bestD) { bestD = d; best = it; }
@@ -231,6 +254,7 @@ export class LootManager {
   take(it: LootEntity) {
     it.taken = true;
     this.grp.remove(it.mesh);
+    this.index.remove(it);
   }
 
   spawnSupplyCrate(x: number, z: number, fromY = 160): SupplyCrate {
@@ -278,17 +302,35 @@ export class LootManager {
 
   update(dt: number, camPos?: THREE.Vector3) {
     const visDist2 = 80 * 80;
-    for (const it of this.items) {
-      if (it.taken) continue;
-      if (camPos) {
-        const vis = it.pos.distanceToSquared(camPos) < visDist2;
-        if (it.mesh.visible !== vis) it.mesh.visible = vis;
-        if (!vis) continue;
+    if (!camPos) {
+      for (const it of this.items) {
+        if (it.taken) continue;
+        it.bob += dt * 2;
+        it.mesh.position.y = it.pos.y + Math.sin(it.bob) * 0.05 + 0.05;
+        it.mesh.rotation.y += dt * 0.8;
       }
+      return this.updateCrates(dt);
+    }
+    // Only items near the camera can be seen, so only those are animated. The
+    // hash answers that in one pass instead of projecting every item on screen.
+    const visible = this.index.queryRadius(camPos.x, camPos.z, 80, this.visibleScratch);
+    for (const it of visible) {
+      if (it.pos.distanceToSquared(camPos) >= visDist2) continue;
+      if (!it.mesh.visible) it.mesh.visible = true;
       it.bob += dt * 2;
       it.mesh.position.y = it.pos.y + Math.sin(it.bob) * 0.05 + 0.05;
       it.mesh.rotation.y += dt * 0.8;
     }
+    // Items that just left the radius are hidden once (a cheap flag compare).
+    for (const it of this.items) {
+      if (it.taken || !it.mesh.visible) continue;
+      if (it.pos.distanceToSquared(camPos) >= visDist2) it.mesh.visible = false;
+    }
+    this.updateCrates(dt);
+  }
+
+  /** Supply-drop descent; kept separate so `update` stays readable. */
+  private updateCrates(dt: number) {
     for (const c of this.crates) {
       if (c.state === "falling") {
         c.vy = Math.max(c.vy - dt * 2, -11);

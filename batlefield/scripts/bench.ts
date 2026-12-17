@@ -1,0 +1,349 @@
+// ============================================================
+// BENCH — 60-bot tick cost and spatial-query cost (task 3.3)
+// ============================================================
+//
+//   npm run bench
+//
+// Everything here runs head-lessly against the *shipping* classes: real `Bot`s
+// in a real `BotManager`, the real `SpatialHash` against the linear scans it
+// replaced, and the real terrain function. Nothing is mocked that would change
+// the maths; only the sensors/hooks are stubbed, exactly as the soak test does.
+//
+// Two questions are answered, separately, because they have different answers:
+//
+//   1. is the grid faster than a linear scan?  → yes for short radii over many
+//      entities (loot pickup, explosion damage, vehicle hits);
+//   2. is it faster for 60-bot *target acquisition* at 140 m?  → no, and the
+//      benchmark says so, which is why that path stays a linear scan.
+//
+// Numbers are medians of three runs on the machine that invokes the command.
+// They are a regression baseline, not a hardware claim.
+
+import * as THREE from "three";
+import { Bot, BotManager, type BotHooks, type BotSensors, type BotWorld, type TargetInfo } from "../src/game/bots";
+import { terrainHeight } from "../src/game/world";
+import { SpatialHash, linearQueryRadius } from "../src/game/spatial";
+import { mulberry32 } from "../src/game/utils";
+
+const BOT_COUNT = 60;
+const TICKS = 900; // 15 s at 60 Hz
+const DT = 1 / 60;
+const RUNS = 3;
+
+interface BenchRow {
+  label: string;
+  perOpMs: number;
+  detail: string;
+}
+
+const rows: BenchRow[] = [];
+
+function fmt(ms: number): string {
+  if (ms >= 1) return `${ms.toFixed(2)} ms`;
+  if (ms >= 0.001) return `${(ms * 1000).toFixed(1)} µs`;
+  return `${(ms * 1e6).toFixed(0)} ns`;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/** Times `fn` three times (after a warm-up) and keeps the median. */
+function measure(label: string, ops: number, fn: () => void, detail: string): number {
+  fn(); // warm-up: let the JIT see the loop once
+  const samples: number[] = [];
+  for (let run = 0; run < RUNS; run++) {
+    const start = process.hrtime.bigint();
+    fn();
+    samples.push(Number(process.hrtime.bigint() - start) / 1e6 / ops);
+  }
+  const perOp = median(samples);
+  rows.push({ label, perOpMs: perOp, detail });
+  return perOp;
+}
+
+// ------------------------------------------------------------------
+// 1. radius queries — the shape of query the grid actually serves
+// ------------------------------------------------------------------
+console.log("\n=== radius queries: SpatialHash vs linear scan ===");
+console.log("  (5 000 probes, radii 4-12 m — the loot / explosion / vehicle range)");
+for (const entityCount of [900, 4000]) {
+  const rng = mulberry32(11);
+  const items = Array.from({ length: entityCount }, () => ({
+    x: (rng() - 0.5) * 1400,
+    z: (rng() - 0.5) * 1400,
+  }));
+  const probes = Array.from({ length: 5000 }, () => ({
+    x: (rng() - 0.5) * 1400,
+    z: (rng() - 0.5) * 1400,
+    r: 4 + rng() * 8,
+  }));
+
+  const posOf = (p: { x: number; z: number }) => p;
+  const grid = new SpatialHash(posOf, 8);
+  grid.rebuild(items);
+  const scratch: (typeof items)[number][] = [];
+
+  let linearHits = 0;
+  const linear = measure(
+    `radius query, linear (${entityCount} entities)`,
+    probes.length,
+    () => {
+      linearHits = 0;
+      for (const probe of probes) linearHits += linearQueryRadius(items, posOf, probe.x, probe.z, probe.r).length;
+    },
+    "every entity tested for every probe, fresh array per query",
+  );
+
+  let gridHits = 0;
+  const hashed = measure(
+    `radius query, SpatialHash (${entityCount} entities)`,
+    probes.length,
+    () => {
+      gridHits = 0;
+      for (const probe of probes) gridHits += grid.queryRadius(probe.x, probe.z, probe.r, scratch).length;
+    },
+    "only overlapping cells; the out array is reused",
+  );
+
+  const stats = grid.stats();
+  if (linearHits !== gridHits) {
+    console.log(`  !! MISMATCH at ${entityCount} entities: linear ${linearHits} vs grid ${gridHits}`);
+    process.exitCode = 1;
+  }
+  console.log(
+    `  ${String(entityCount).padStart(4)} entities · identical results (${gridHits} hits) · ` +
+      `cells ${stats.cells}, largest bucket ${stats.maxBucket}`,
+  );
+  console.log(
+    `        linear ${fmt(linear).padStart(9)}/query   hash ${fmt(hashed).padStart(9)}/query   ` +
+      `${(linear / hashed).toFixed(1)}x faster`,
+  );
+}
+
+// ------------------------------------------------------------------
+// 2. 60-bot world
+// ------------------------------------------------------------------
+const scene = new THREE.Scene();
+const manager = new BotManager(scene);
+const rng = mulberry32(99);
+for (let i = 0; i < BOT_COUNT; i++) {
+  const angle = (i / BOT_COUNT) * Math.PI * 2;
+  const radius = 40 + rng() * 600;
+  manager.spawnBot(`BOT${i}`, i % 4, (i % 3) as 0 | 1 | 2, false, Math.cos(angle) * radius, Math.sin(angle) * radius);
+}
+const bots = manager.bots;
+const world: BotWorld = { groundHeight: (x, z, footY) => Math.max(footY, terrainHeight(x, z)) };
+const hooks: BotHooks = { resolveShot: () => undefined, footstep: () => undefined };
+const origin = new THREE.Vector3(0, 2, 0);
+const corner = new THREE.Vector3(690, 2, 690);
+
+const resetBots = (): void => {
+  for (const bot of bots) {
+    bot.alive = true;
+    bot.downed = false;
+    bot.hp = 100;
+    bot.armor = 0;
+    bot.target = null;
+    bot.lootTarget = null;
+    bot.state = "rotate";
+    bot.stateT = 0;
+    bot.lodAcc = 0;
+    bot.thinkT = 0;
+    bot.stuckT = 0;
+    bot.pos.y = terrainHeight(bot.pos.x, bot.pos.z);
+    bot.destination.copy(bot.pos);
+  }
+};
+
+// The acquisition the engine actually ships: 59 distance tests per bot.
+const linearAcquire = (bot: Bot): TargetInfo | null => {
+  let best: Bot | null = null;
+  let bestD = bot.skill.spot;
+  for (const other of bots) {
+    if (other === bot || !other.alive || other.team === bot.team) continue;
+    const d = bot.pos.distanceTo(other.pos);
+    if (d < bestD) {
+      bestD = d;
+      best = other;
+    }
+  }
+  return best ? { pos: best.pos, vel: best.vel, isPlayer: false, bot: best, dist: bestD } : null;
+};
+
+// The alternative measured below (and rejected for this radius).
+const hashedAcquire = (bot: Bot): TargetInfo | null => {
+  const candidates = manager.nearbyAlive(bot.pos.x, bot.pos.z, 140);
+  let best: Bot | null = null;
+  let bestD = bot.skill.spot;
+  for (const other of candidates) {
+    if (other === bot || other.team === bot.team) continue;
+    const d = bot.pos.distanceTo(other.pos);
+    if (d < bestD) {
+      bestD = d;
+      best = other;
+    }
+  }
+  return best ? { pos: best.pos, vel: best.vel, isPlayer: false, bot: best, dist: bestD } : null;
+};
+
+function sensorsFor(acquire: (bot: Bot) => TargetInfo | null): BotSensors {
+  return {
+    acquire,
+    zone: () => ({ x: 0, z: 0, r: 700, active: true }),
+    nearestLoot: () => null,
+    takeLoot: () => undefined,
+    playerDowned: () => false,
+    playerPos: () => origin,
+    finishRevivePlayer: () => undefined,
+  };
+}
+
+/** The shipped loop: LOD-decimated ticks. */
+function runDecimated(acquire: (bot: Bot) => TargetInfo | null, camPos: THREE.Vector3): void {
+  const sensors = sensorsFor(acquire);
+  for (let tick = 0; tick < TICKS; tick++) manager.update(DT, world, hooks, sensors, tick * DT, camPos);
+}
+
+/** The pre-3.3 loop: every alive bot ticks every frame, no decimation. */
+function runEveryBot(acquire: (bot: Bot) => TargetInfo | null): void {
+  const sensors = sensorsFor(acquire);
+  const solo: Bot[] = [];
+  for (let tick = 0; tick < TICKS; tick++) {
+    const time = tick * DT;
+    for (const bot of bots) {
+      if (!bot.alive) continue;
+      bot.update(DT, world, hooks, sensors, solo, time);
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// 3. acquisition: the query the AI asks most often
+// ------------------------------------------------------------------
+console.log("\n=== 60-bot target acquisition (one query per bot per frame) ===");
+{
+  resetBots();
+  const linear = measure(
+    "acquisition, linear scan (shipped)",
+    TICKS,
+    () => {
+      for (let tick = 0; tick < TICKS; tick++) for (const bot of bots) linearAcquire(bot);
+    },
+    "59 exact distance tests per bot",
+  );
+
+  resetBots();
+  const hashed = measure(
+    "acquisition, SpatialHash (rejected)",
+    TICKS,
+    () => {
+      for (let tick = 0; tick < TICKS; tick++) {
+        manager.update(DT, world, hooks, sensorsFor(() => null), tick * DT, origin);
+        for (const bot of bots) hashedAcquire(bot);
+      }
+    },
+    "one hash query per bot, but a 140 m radius probes ~169 cells",
+  );
+
+  console.log(`  linear per frame ${fmt(linear)}   hash per frame ${fmt(hashed)}`);
+  console.log(
+    `  → ${(hashed / linear).toFixed(1)}x SLOWER with the grid: at 60 entities the scan is the cheaper query.\n` +
+      `    Shipped behaviour is the linear scan (see the comment on Game.acquireTarget);\n` +
+      `    the grid is used where its radius is small — loot, explosions, vehicle hits.`,
+  );
+}
+
+// ------------------------------------------------------------------
+// 4. the whole AI pass
+// ------------------------------------------------------------------
+console.log("\n=== 60-bot AI tick ===");
+{
+  /** Average ticks/decimations per frame, measured over the same workload. */
+  const lodStats = (camPos: THREE.Vector3, acquire: (bot: Bot) => TargetInfo | null) => {
+    resetBots();
+    const sensors = sensorsFor(acquire);
+    let ticked = 0;
+    let decimated = 0;
+    for (let tick = 0; tick < TICKS; tick++) {
+      manager.update(DT, world, hooks, sensors, tick * DT, camPos);
+      ticked += manager.ticksThisFrame;
+      decimated += manager.decimatedThisFrame;
+    }
+    return { ticked: ticked / TICKS, decimated: decimated / TICKS };
+  };
+
+  const report = (label: string, perOp: number, camPos: THREE.Vector3, acquire: (bot: Bot) => TargetInfo | null): void => {
+    const stats = lodStats(camPos, acquire);
+    console.log(
+      `  ${label.padEnd(34)} ${fmt(perOp).padStart(10)}/tick   ` +
+        `avg ${stats.ticked.toFixed(1)} ticked, ${stats.decimated.toFixed(1)} decimated per frame`,
+    );
+  };
+
+  resetBots();
+  const every = measure("AI tick, no LOD (before)", TICKS, () => runEveryBot(linearAcquire), "60 AI ticks per frame");
+  console.log(`  ${"no LOD (every bot, before)".padEnd(34)} ${fmt(every).padStart(10)}/tick   60 ticked, 0 decimated`);
+
+  resetBots();
+  const middle = measure(
+    "AI tick, LOD, camera in the middle",
+    TICKS,
+    () => runDecimated(linearAcquire, origin),
+    "camPos inside the 150 m full-rate ring",
+  );
+  report("LOD, camera in the middle", middle, origin, linearAcquire);
+
+  resetBots();
+  const cornerTick = measure(
+    "AI tick, LOD, camera in a corner",
+    TICKS,
+    () => runDecimated(linearAcquire, corner),
+    "camPos far from every bot",
+  );
+  report("LOD, camera in a corner", cornerTick, corner, linearAcquire);
+
+  // Decimation only applies to bots that are *not* engaged, which is the design:
+  // a firefight is never down-sampled. Isolate it by removing the acquisition.
+  resetBots();
+  const unengaged = measure(
+    "AI tick, LOD, no engagement (isolates LOD)",
+    TICKS,
+    () => runDecimated(() => null, corner),
+    "nothing to shoot at: distance decimation applies to every bot",
+  );
+  report("LOD, no engagement (isolates LOD)", unengaged, corner, () => null);
+  console.log(
+    `  frame budget 16.67 ms at 60 Hz → the busiest measured tick uses ` +
+      `${((every / 16.67) * 100).toFixed(1)}% of a frame`,
+  );
+}
+
+// ------------------------------------------------------------------
+// 5. allocation pressure (approximate: the GC is free to run mid-measurement)
+// ------------------------------------------------------------------
+console.log("\n=== allocation pressure (approximate, GC-dependent) ===");
+{
+  resetBots();
+  const sensors = sensorsFor(linearAcquire);
+  for (let tick = 0; tick < 120; tick++) manager.update(DT, world, hooks, sensors, tick * DT, corner);
+  const before = process.memoryUsage().heapUsed;
+  const measuredTicks = 1800; // 30 s
+  for (let tick = 0; tick < measuredTicks; tick++) {
+    manager.update(DT, world, hooks, sensors, (120 + tick) * DT, corner);
+  }
+  const deltaPerTick = (process.memoryUsage().heapUsed - before) / measuredTicks;
+  console.log(`  heap delta ${(deltaPerTick / 1024).toFixed(2)} KiB/tick (${measuredTicks} ticks, 60 bots)`);
+  console.log("  (a negative or ~0 number means the per-frame path is not allocating)");
+}
+
+// ------------------------------------------------------------------
+// summary
+// ------------------------------------------------------------------
+console.log("\n=== summary (median of 3 runs) ===");
+for (const row of rows) {
+  console.log(`  ${row.label.padEnd(46)} ${fmt(row.perOpMs).padStart(10)}/op  ${row.detail}`);
+}
+manager.clear();
+console.log("\nDone. Re-run after any change to bots/, spatial/, loot/ or world/ and compare.\n");

@@ -16,7 +16,9 @@ Line counts measured with `wc -l`; reachability measured with an import-graph sc
 | Path | Lines | Purpose | Status |
 |---|---|---|---|
 | `Prompt` | 40 | The original brief given to the previous agent (untracked name variant of `prompt.txt`) | reference |
-| `README.md` | 2 | "first-person military battle royale game." | ❌ insufficient |
+| `README.md` | 391 | Setup, offline mode, controls, settings/accessibility, audio, multiplayer, scripts, testing + measured numbers, architecture, API, honest limitations | ✅ **Phase 3**: rewritten |
+| `CONTRIBUTING.md` | 180 | Quality gates, code standards, layer rules, test/migration workflow, v2 quarantine policy | ✅ **Phase 3**: new |
+| `docs/ARCHITECTURE.md` | 283 | Layers, module map, match lifecycle, frame budgets, persistence/network/audio models, "where do I add…" | ✅ **Phase 3**: new |
 | `error msg shown just before leaving this repo incomplete` | — | Verbatim bash script + output of the final verification run (a `psql \x27` quoting failure, not a compiler error) | forensic evidence |
 | `REPOSITORY_AUDIT.md` | new | This audit's findings | ✅ added by audit |
 | `RECOVERY_PLAN.md` | new | Ordered recovery roadmap | ✅ added by audit |
@@ -150,7 +152,7 @@ Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No 
 
 | File | State | Notes |
 |---|---|---|
-| `package.json` | ✅ | name `warzone-collision` v0.1.0, `engines.node >=20.9`, scripts `dev/build/start/lint/typecheck/db:push/db:generate/db:studio/smoke` |
+| `package.json` | ✅ | name `warzone-collision` v0.1.0, `engines.node >=20.9`, scripts `dev/build/start/lint/typecheck/db:push/db:generate/db:studio/test/test:soak/test:e2e/bench/smoke` (`verify:logic` retired in Phase 3 — the suites superseded it) |
 | `next.config.ts` | ✅ | Typed config, `poweredByHeader: false`; keyword/parse bug from B-1 fixed |
 | `tsconfig.json` | ✅ | strict, `@/*` alias, **quarantines v2** in `exclude` (B-3) |
 | `drizzle.config.ts` | ✅ | Typed config, schema `./src/db/schema.ts`, `out: ./drizzle`, URL from `process.env.DATABASE_URL` via `dotenv/config` (B-6, S-5 fixed) |
@@ -158,7 +160,7 @@ Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No 
 | `postcss.config.mjs` | ✅ | `@tailwindcss/postcss` |
 | `.gitignore` | ✅ | root-level; ignores deps, Next output, env files, logs, test artifacts |
 | `.env` / `.env.example` | ✅ | `.env` ignored; `batlefield/.env.example` documents `DATABASE_URL` and offline mode |
-| `smoke.mjs` | 🟡 | Playwright walkthrough: lobby → deploy → jump → chute → land → move/shoot → map → midgame; writes `/tmp/shot-*.png`; exits non-zero on console errors. **Not a test suite**, needs a browser |
+| `batlefield/scripts/e2e.ts` | ✅ ⚠️ | **Replaces root `smoke.mjs`** (deleted in Phase 3). Full Playwright journey — tabs, DEPLOY, ZONE HUD, Space drop, `I`/`M` overlays, fire, in-session redeploy — plus `--smoke`; asserts zero page errors, zero non-allowlisted console errors and zero 4xx/5xx; **prints a SKIP and exits 0 when Chromium is absent**. Written and type-checked, **never executed here** (no Chromium) |
 
 ---
 
@@ -166,7 +168,7 @@ Client-side callers: `GameApp.tsx` → profile (GET/POST), matches (POST). **No 
 
 **Runtime (8):** `next 16.4.6` (App Router + Turbopack), `react 19.2.6`, `react-dom 19.2.6`, `three ^0.187.0` (+`@types/three ^0.187.0`), `drizzle-orm 0.45.2`, `pg 8.20.0`, `lucide-react ^1.91.0`, `dotenv 17.3.1` *(unused)*.
 
-**Dev (11):** `typescript 5.9.3`, `@types/node 22.19.15`, `@types/react 19.2.14`, `@types/react-dom 19.2.3`, `@types/pg 8.18.0`, `eslint 9.39.4`, `eslint-config-next 16.4.6`, `tailwindcss 4.1.17`, `@tailwindcss/postcss 4.1.17`, `postcss 8.5.23`, `drizzle-kit 0.31.10`, `playwright ^1.66.0`.
+**Dev (12):** `typescript 5.9.3`, `@types/node 22.19.15`, `@types/react 19.2.14`, `@types/react-dom 19.2.3`, `@types/pg 8.18.0`, `eslint 9.39.4`, `eslint-config-next 16.4.6`, `tailwindcss 4.1.17`, `@tailwindcss/postcss 4.1.17`, `postcss 8.5.23`, `drizzle-kit 0.31.10`, `playwright ^1.66.0`, **`tsx`** (added in Phase 1; runs `test`/`test:soak`/`test:e2e`/`bench`/`smoke`).
 
 **Observations:** exact pins for the framework, caret ranges for `three`/`lucide-react`/`playwright`; no lockfile committed; `playwright` present but no test script; `dotenv` unused; `@types/three` may shadow three's bundled types.
 
@@ -290,3 +292,56 @@ Barracks.tsx` (still excluded from TS/ESLint) had to remain untouched.
 **Still not started (Phase 3):** audio asset pipeline, Playwright e2e suite, keybinding remapper,
 SpatialHash/soak/perf work. The v2 quarantine is unchanged — excluded from `tsconfig.json` and
 `eslint.config.mjs`, present in the tree, never imported.
+
+---
+
+## Phase 3 addendum (2026-12-17)
+
+Same baseline note as the Phase 2A/2B addenda: the tables above describe `d4925fe` + Phase 0. This
+section records what Phase 3 (tasks 3.1 → 3.6) added, changed or removed. **Phase 4 has not started**;
+the v2 quarantine (`src/engine/**`, `Barracks.tsx`, `Gunsmith.tsx`, `Overlays.tsx`, `weaponIcon.tsx`,
+`lib/rooms.ts`) is unchanged — still present, still excluded from TS/ESLint, still never imported.
+
+**New modules (9)**
+
+| Path | Lines | Purpose |
+|---|---|---|
+| `batlefield/src/lib/keybinds.ts` | 248 | Pure keymap domain: 20 actions, `RESERVED_CODES`, `sanitizeKeybinds`, `findConflicts`, `describeKey`, `bindingHint` |
+| `batlefield/src/lib/accessibility.ts` | 179 | `HUD_PALETTES` (4 colourblind presets), `CALLOUT_LABELS`, `CALLOUT_TTL`/`CALLOUT_LIMIT` |
+| `batlefield/src/game/spatial.ts` | 251 | Uniform hash grid (`SpatialHash`) + the linear reference it is measured against |
+| `batlefield/src/game/audioAssets.ts` | 271 | Optional recorded cues: `AUDIO_CUES`, manifest parsing, `isSafeCuePath`, silent fallback |
+| `batlefield/public/audio/manifest.json` | 4 | **Empty by design** — a default build requests zero audio files |
+| `batlefield/public/audio/README.md` | 29 | Cue schema and how to drop in recordings |
+| `batlefield/scripts/soak.ts` | 449 | 5-lifecycle soak (60 bots, 150 loot, crate, 4 vehicles, 2 peers): counts, disposal, no NaN → **10 920 checks** |
+| `batlefield/scripts/e2e.ts` | 220 | Playwright journey + `--smoke`; clean SKIP without Chromium |
+| `batlefield/scripts/tests/**` | 3 500 | `harness.ts` (147), `fakes.ts` (296), `run.ts` (60) and **21 suites**: accessibility 140, audio 449, contracts 112, death-recap 44, inventory 142, keybinds 198, level-crossing 65, loadouts 160, loot 246, netcode 150, placement 59, progression 248, ranks 97, settings 71, settings-api 232, spatial 225, utils 231, validation 178, weapons 192, weather 101, zone 160 → **199 checks** |
+
+**Changed modules**
+
+| Path | Lines | Change |
+|---|---|---|
+| `batlefield/src/game/audio.ts` | 1023 | Four buses → master → limiter → destination, procedural convolution tail, per-class weapon reports, surface footsteps, 3-stage reloads, 3-D culling, click-free loop fades, `attach`/`stopAllLoops`/`activeLoopCount` |
+| `batlefield/src/game/game.ts` | 2720 | Spatial queries for loot/splash/colliders, bot LOD driving, callout emission, palette-driven HUD, keybind reads, ADS mode, audio loop lifecycle, disposal |
+| `batlefield/src/game/{bots,player,loot,vehicles,peers,particles}.ts` | 802 / 586 / 353 / — / — / — | Allocation removal (`botQueryScratch`, scratch vectors, `seatWorld(out)`, cached peer colliders), LOD gating, hash-backed loot proximity |
+| `batlefield/src/lib/settings.ts` | 218 | `adsMode`, `colorblind`, `subtitles`, `volumeAmbience`, `keybinds` in defaults, strict parse and lenient sanitise |
+| `batlefield/src/components/{SettingsModal,Hud,GameApp}.tsx` | 374 / 549 / 954 | Key-binding grid, hold/toggle ADS, palette selector, subtitle strip, audio test button, settings sync |
+| `batlefield/src/app/globals.css` | — | Palette variables (`--danger/--good/--hazard/--info`) consumed by the HUD |
+| `batlefield/scripts/bench.ts` | 349 | Rewritten: 3-run medians, averaged LOD stats, linear-vs-hash comparison |
+| `batlefield/package.json` | — | Added `test`, `test:soak`, `test:e2e`, `bench`; `smoke` → `scripts/e2e.ts --smoke`; removed `verify:logic` |
+
+**Deleted**
+
+| Path | Reason |
+|---|---|
+| `batlefield/scripts/verify-logic.ts` | Superseded by `scripts/tests/` (64 assertions → 199 checks across 21 suites) |
+| `smoke.mjs` (repository root) | Superseded by `batlefield/scripts/e2e.ts`, which also reports a real SKIP instead of failing |
+
+**Root documentation**
+
+| Path | Lines | Change |
+|---|---|---|
+| `README.md` | 391 | Rewritten for a newcomer: requirements, 10-minute quickstart, offline mode, controls, settings/accessibility, audio, multiplayer, scripts, testing + measured numbers, architecture, API, honest limitations |
+| `CONTRIBUTING.md` | 180 | New: gate list, code standards, layer boundaries, simulation/perf/accessibility/audio rules, test recipe, migration workflow, quarantine policy, commit/PR and docs duties |
+| `docs/ARCHITECTURE.md` | 283 | New: runtime shape, layers, module map, match lifecycle, frame budgets, rendering conventions, persistence, network and audio models, testing model, "where do I add…", quarantine |
+| `COMPLETION_TRACKER.md` | 595 (was 529) | New **§0.4 Phase 3** section (verification table, per-task delivery, limits); Phase 1/2 rows annotated where they cited the retired `verify:logic` |
+| `PROJECT_INVENTORY.md` | this section | Unchanged elsewhere except the root/config/dependency rows above |

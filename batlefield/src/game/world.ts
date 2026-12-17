@@ -183,6 +183,13 @@ export class World {
       }
   }
 
+  /**
+   * Collider indices whose cell overlaps the square around `(x, z)`.
+   *
+   * This runs several times per entity per frame (movement, ground height,
+   * raycasts), so it allocates nothing: de-duplication uses a stamp array
+   * instead of a fresh `Set`, and the result is written into the caller's array.
+   */
   collidersNear(x: number, z: number, r: number, out: number[]): number[] {
     out.length = 0;
     const cs = 40;
@@ -190,15 +197,35 @@ export class World {
     const x1 = Math.floor((x + r) / cs);
     const z0 = Math.floor((z - r) / cs);
     const z1 = Math.floor((z + r) / cs);
-    const seen = new Set<number>();
-    for (let cx = x0; cx <= x1; cx++)
+    if (this.colliders.length === 0) return out;
+    if (this.visitStamp.length < this.colliders.length) {
+      const grown = new Int32Array(Math.max(64, this.colliders.length * 2));
+      grown.set(this.visitStamp);
+      this.visitStamp = grown;
+    }
+    // int32 wrap: start a fresh generation long before it could ever collide.
+    if (this.visitMark >= 2_000_000_000) {
+      this.visitStamp.fill(0);
+      this.visitMark = 0;
+    }
+    this.visitMark += 1;
+    const mark = this.visitMark;
+    for (let cx = x0; cx <= x1; cx++) {
       for (let cz = z0; cz <= z1; cz++) {
         const arr = this.grid.get(this.gridKey(cx, cz));
         if (!arr) continue;
-        for (const i of arr) if (!seen.has(i)) { seen.add(i); out.push(i); }
+        for (const i of arr) {
+          if (this.visitStamp[i] === mark) continue;
+          this.visitStamp[i] = mark;
+          out.push(i);
+        }
       }
+    }
     return out;
   }
+  /** Generation counter for `collidersNear`'s de-duplication. */
+  private visitStamp = new Int32Array(0);
+  private visitMark = 0;
 
   // ray vs world (colliders + terrain). returns {t, aabb?} 
   raycast(ro: THREE.Vector3, rd: THREE.Vector3, maxT: number): { t: number; aabb?: AABB } {
@@ -240,10 +267,12 @@ export class World {
     return bestA !== undefined || bestT < Infinity ? { t: bestT, aabb: bestA } : { t: Infinity };
   }
   private _tmpIdx: number[] = [];
+  /** Scratch list for `groundHeight` (raycast already owns `_tmpIdx`). */
+  private _groundIdx: number[] = [];
 
   groundHeight(x: number, z: number, footY: number, step = 0.55): number {
     let g = terrainHeight(x, z);
-    const idxs = this.collidersNear(x, z, 1.2, this._tmpIdx);
+    const idxs = this.collidersNear(x, z, 1.2, this._groundIdx);
     for (const i of idxs) {
       const c = this.colliders[i];
       if (

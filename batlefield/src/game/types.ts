@@ -3,6 +3,8 @@
 // ============================================================
 
 import type { WeatherSetting } from "./weather";
+import type { AdsMode, CalloutKind, ColorblindMode } from "@/lib/accessibility";
+import { defaultKeybinds, type Keybinds } from "@/lib/keybinds";
 
 export type GamePhase =
   | "menu"
@@ -202,6 +204,26 @@ export interface HudState {
   lookMode: LookMode;
   /** Live online read-out; `null` in offline play. */
   net: NetState | null;
+  /** Recent engine callouts for the subtitle strip (newest last). */
+  callouts: CalloutLine[];
+}
+
+/**
+ * One line of the accessibility subtitle strip.
+ *
+ * The engine posts these for events that were previously audio-only (zone
+ * closing, thunder, nearby gunfire, supply drops), so a deaf or muted player
+ * gets the same information. `id` is monotonic so React keys never collide.
+ */
+export interface CalloutLine {
+  id: number;
+  kind: CalloutKind;
+  /** Short label, e.g. `ZONE CLOSING`. */
+  text: string;
+  /** Optional detail, e.g. a compass bearing or a distance. */
+  detail?: string;
+  /** Engine time (seconds) when it was posted, for expiry. */
+  t: number;
 }
 
 /**
@@ -297,6 +319,8 @@ export interface SettingsData {
   volumeMaster: number;  // 0 - 1
   volumeSfx: number;
   volumeMusic: number;
+  /** Ambience bus (rain, wind, engines, the insertion plane). */
+  volumeAmbience: number;
   quality: "low" | "medium" | "high";
   invertY: boolean;
   /**
@@ -306,6 +330,14 @@ export interface SettingsData {
    * never loses its setting.
    */
   weather: WeatherSetting;
+  /** Hold right mouse to aim, or tap to toggle (task 3.5). */
+  adsMode: AdsMode;
+  /** HUD/crosshair/killfeed palette preset. */
+  colorblind: ColorblindMode;
+  /** Print engine callouts as a subtitle strip (audio is never the only cue). */
+  subtitles: boolean;
+  /** Per-action key map; always complete (see `lib/keybinds.ts`). */
+  keybinds: Keybinds;
 }
 
 export const DEFAULT_SETTINGS: SettingsData = {
@@ -314,9 +346,14 @@ export const DEFAULT_SETTINGS: SettingsData = {
   volumeMaster: 0.8,
   volumeSfx: 0.9,
   volumeMusic: 0.5,
+  volumeAmbience: 0.8,
   quality: "high",
   invertY: false,
   weather: "dynamic",
+  adsMode: "hold",
+  colorblind: "default",
+  subtitles: true,
+  keybinds: defaultKeybinds(),
 };
 
 export interface ProfileData {

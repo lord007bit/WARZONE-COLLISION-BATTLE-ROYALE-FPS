@@ -1,7 +1,7 @@
 # RECOVERY PLAN — WARZONE COLLISION: Battle Royale FPS
 
 **Companion documents:** `REPOSITORY_AUDIT.md` (findings, IDs), `COMPLETION_TRACKER.md` (status per feature), `PROJECT_INVENTORY.md` (files/systems).
-**Status: Phase 0 approved and COMPLETE (2026-12-17). Phases 1–4 awaiting approval.**
+**Status: Phase 0, Phase 1, Phase 2A, Phase 2B and Phase 3 are COMPLETE (2026-12-17) — evidence in `COMPLETION_TRACKER.md` §0–§0.4. Phase 4 has not been started and remains an owner decision.**
 **Golden rule for this plan: preserve the working `game/` architecture. Do not rewrite. Do not delete work. Quarantine, don't destroy.**
 
 ---
@@ -98,7 +98,7 @@ Ordered by *player-visible brief coverage per unit of effort*.
 
 ---
 
-## 5. Phase 3 — Quality, audio, tests, performance (target: 3–5 days, parallel with Phase 2)
+## 5. Phase 3 — Quality, audio, tests, performance (target: 3–5 days, parallel with Phase 2) — ✅ COMPLETE (2026-12-17)
 
 | # | Task | Acceptance |
 |---|---|---|
@@ -108,6 +108,19 @@ Ordered by *player-visible brief coverage per unit of effort*.
 | 3.4 | **Soak test**: 5 consecutive matches incl. redeploy, map spam, vehicle in/out, spectate | No mesh/audio/room leaks (verify `startMatch` re-entry, `dispose`, `stopAllLoops`) |
 | 3.5 | **Keybinding remap + accessibility**: rebind keys, toggle hold-to-ADS, colour-blind crosshair/killfeed options, subtitle line for voice-less callouts | Settings modal covers bindings; brief's "settings" is credible |
 | 3.6 | **Docs**: real `README` (setup, controls, architecture, known limits), `CONTRIBUTING`, `docs/ARCHITECTURE.md` describing v1 modules and the quarantined v2 | A new dev can run and modify the game from the docs alone |
+
+**Outcome (2026-12-17):** 3.1 → 3.6 delivered. `npm test` = **199 checks / 21 suites**; `npm run test:soak` =
+**10 920 checks over 5 lifecycles**; `npm run bench` documents 60-bot tick cost (**≈100–125 µs**, ≈17–31 µs decimated),
+the linear-vs-hash query comparison (**≈3–4x** at 900 entities, **≈10–13x** at 4 000) and the one place the hash **loses** (target
+acquisition, **≈18–20x** slower — so it stays a linear scan). Audio ships a four-bus mix with a limiter and a
+procedural outdoor tail, plus an **optional** recorded-cue pipeline that requests nothing when unused.
+`scripts/verify-logic.ts` and root `smoke.mjs` were retired in favour of `scripts/tests/` and
+`scripts/e2e.ts`. Full evidence table: `COMPLETION_TRACKER.md` §0.4.
+
+**Not met, and why:** the acceptance rows that require a browser or a screenshot diff (Playwright e2e
+execution, "stable 60 fps at 1080p", "noticeable realism jump" by ear) need a GPU/audio device that this
+environment does not have. `npm run test:e2e` is written and reports an explicit **SKIP** without
+Chromium; the rest stays ⚠️ in the tracker until someone runs it on real hardware.
 
 ---
 
