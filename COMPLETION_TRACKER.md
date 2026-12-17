@@ -34,7 +34,7 @@ phase, full gate at every boundary. **No Wave IV work was started** (`5I` onward
 | `npx tsc --noEmit` | **exit 0, zero output** |
 | `npx eslint .` | **exit 0, zero output** (0 errors / 0 warnings) |
 | `npm test` | **522/522 checks across 47 suites** — includes the new `landmarks`, `ambient`, `interiors`, `wetness` and `pings` suites and the widened `lighting` suite |
-| `npm run test:soak` | **276,395/276,395 across 5 lifecycles**, 34-counter manifest (adds `interiorTicks`, `interiorDoors`, `glassShatters`, `ladderClimbs`, `chestSearches`, `barrelChains`, `wetnessFrames`, `pingPlaces`, `pingProjects`, `contourLines`, `buildingFootprints`, `subAreaChecks`), 0 leaks / 0 NaN |
+| `npm run test:soak` | **276,395/276,395 across 5 lifecycles**, 35-counter manifest (adds `interiorTicks`, `interiorDoors`, `glassShatters`, `ladderClimbs`, `chestSearches`, `barrelChains`, `wetnessFrames`, `pingPlaces`, `pingProjects`, `contourLines`, `buildingFootprints`, `subAreaChecks`), 0 leaks / 0 NaN |
 | `npm run db:roundtrip` | **52/52** on real PostgreSQL (PGlite): the 5G.0 Brightness/Exposure setting **and** the 5H Ping keybind persist, 11 malformed payloads rejected (the 400 path), pre-3.5/unknown-key/NULL rows hydrate |
 | `env -u DATABASE_URL npx next build` | **exit 0** — same 7 routes as Phase 3 |
 

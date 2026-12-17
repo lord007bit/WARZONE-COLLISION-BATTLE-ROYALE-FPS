@@ -1331,7 +1331,7 @@ armoury/career UI (5L), and the full cue-scoring mix (5K). The playtest after 5F
 
 Wave III is complete: **5G.0 `3bba8d6`**, **5G `ce4da26`**, **5H `79a03d1`**. Every phase ran the full gate
 (§13.4) to 100 % before its own commit. Final numbers: `tsc` 0 · `eslint` 0/0 · **522/522 checks,
-47 suites** · soak **276,395/276,395** over 5 lifecycles with a 34-entry "systems exercised" manifest ·
+47 suites** · soak **276,395/276,395** over 5 lifecycles with a 35-entry "systems exercised" manifest ·
 PostgreSQL (PGlite) settings round-trip **52/52** · `env -u DATABASE_URL npx next build` exit 0.
 
 #### 13.8.1 The brightness regression, root-caused (5G.0)
@@ -1387,7 +1387,7 @@ added because the calibration is per-machine: 0.70–1.20, step 0.01, default 1.
   cannot test head-lessly.
 * **Barrel chains are capped at three hops by construction**, nearest-first, 0.18 s apart, damage
   `110 · 0.55^hop`, radius `7.5 · 0.8^hop` — a district cannot chain-reaction itself.
-* **The soak's 34-counter manifest now includes the interiors, wetness, ping and cartography counts**, so
+* **The soak's 35-counter manifest now includes the interiors, wetness, ping and cartography counts**, so
   the wave cannot silently stop being exercised.
 
 **Deferred to later waves, as planned:** bots using door/glass/cover knowledge (5I), door/glass/chest cue
