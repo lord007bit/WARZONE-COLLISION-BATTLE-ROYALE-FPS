@@ -35,6 +35,9 @@ import "./suites/smoke-los.test";
 import "./suites/project.test";
 import "./suites/feedback.test";
 import "./suites/insertion.test";
+import "./suites/economy.test";
+import "./suites/stations.test";
+import "./suites/contracts2.test";
 import "./suites/accessibility.test";
 
 // ---- simulation (`src/game/*`) ----

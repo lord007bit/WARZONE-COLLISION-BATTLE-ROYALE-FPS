@@ -45,6 +45,21 @@ import {
 import { distanceToRay, type ViewFrame } from "@/lib/project";
 import { chainOnKill, chainTick, isNearMiss, nearMissPan } from "./feedback";
 import {
+  CASH,
+  BUY_ITEMS,
+  MAX_MATCH_CASH,
+  canBuy,
+  credit,
+  formatCash,
+  isBuyItemId,
+  newLedger,
+  payoutFor,
+  purchase,
+  type Ledger,
+} from "@/lib/economy";
+import { CashProps, STATION_RADIUS, StationProps, activeSites, nearestSite, placeCashBundles } from "./stations";
+import { hasThreatMeter, threatLevel } from "./contracts";
+import {
   FLASH,
   FIRE,
   GRENADES,
@@ -67,6 +82,7 @@ import { REDUCED_MOTION_SHAKE } from "@/lib/accessibility";
 import { ViewModel } from "./viewmodel";
 import {
   GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats, InsertionReadout,
+  BuyStationView,
   SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
   AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo, NetState, CalloutLine,
 } from "./types";
@@ -238,6 +254,26 @@ export class Game {
   /** Drop point chosen on the tactical map before the jump. */
   dropPointX: number | null = null;
   dropPointZ: number | null = null;
+  // ---- Phase 5E: economy ----
+  /** The only writer of cash. Everything reads this. */
+  ledger: Ledger = newLedger();
+  /** Cash picked up in the last second, for the HUD's animated delta. */
+  cashDelta = 0;
+  private cashDeltaT = 0;
+  /** Buy stations: props once, visibility by zone phase. */
+  stations: StationProps | null = null;
+  cashProps: CashProps | null = null;
+  /** True while the terminal overlay owns the screen. */
+  stationOpen = false;
+  private stationSite = "";
+  /** UAV sweep: seconds left, pulses remaining, and the reveal radius. */
+  private uavT = 0;
+  private uavPulseT = 0;
+  private uavPulses = 0;
+  /** Pending airstrike: where, when, and how many bombs have landed. */
+  private airstrike: { x: number; z: number; t: number; warn: number; bombs: number } | null = null;
+  /** MOST WANTED: true once the player is the marked target. */
+  private wanted = false;
   /** Direction the plane is travelling (unit, XZ). */
   planeDir = new THREE.Vector3(0, 0, 1);
   private cabinLoop: { stop: () => void } | null = null;
@@ -360,6 +396,12 @@ export class Game {
     this.zone.wall.visible = false;
     this.bindSettings(settings);
     this.buildPlane();
+    // Economy props are built once and reused across matches: eight terminals
+    // and one instanced bundle mesh cost nothing to keep resident.
+    this.stations = new StationProps(activeSites(0));
+    this.scene.add(this.stations.group);
+    this.cashProps = new CashProps([]);
+    this.scene.add(this.cashProps.group);
   }
 
   /**
@@ -433,6 +475,11 @@ export class Game {
     this.dropWindLoop = null;
     this.aircraft?.dispose();
     this.aircraft = null;
+    // Economy props own merged geometry, an instanced mesh and two materials.
+    this.stations?.dispose();
+    this.stations = null;
+    this.cashProps?.dispose();
+    this.cashProps = null;
     this.sky.dispose();
     this.insertion = null;
     this.fx.dispose();
@@ -805,6 +852,20 @@ export class Game {
     this.killStreak = 0;
     this.killStreakT = 0;
     this.grenadeArc?.hide();
+    this.ledger = newLedger();
+    this.cashDelta = 0;
+    this.cashDeltaT = 0;
+    this.stationOpen = false;
+    this.uavT = 0;
+    this.uavPulses = 0;
+    this.airstrike = null;
+    this.wanted = false;
+    if (this.stations) {
+      this.stations.dispose();
+      this.stations = new StationProps(activeSites(0));
+      this.scene.add(this.stations.group);
+    }
+    this.cashProps?.setBundles(placeCashBundles(this.rng, 34));
     this.recentDamage = [];
     this.inventoryOpen = false;
     this.totalTeams = teamCountForMode(mode);
@@ -812,6 +873,8 @@ export class Game {
     const reconPoi = pick(this.rng, POIS);
     this.reconPoi = { name: reconPoi.name, x: reconPoi.x, z: reconPoi.z };
     this.contracts = rollContracts(this.rng, this.reconPoi);
+    // MOST WANTED marks the player from the first second of the match.
+    this.wanted = this.contracts.some((c) => c.id === "mostWanted");
     this.contractTickAcc = 0;
     this.matchTime = 0;
     this.deathInfo = null;
@@ -1177,8 +1240,11 @@ export class Game {
 
   private rewardContract(c: ContractState): void {
     this.player.plates = Math.min(this.player.plates + 2, 5);
+    // Contracts are the big payday: 900–1500, deterministic from the match rng.
+    const reward = payoutFor("contract", CASH.contractMin + this.rng() * (CASH.contractMax - CASH.contractMin));
+    this.addCash("contract", reward);
     audio.contractDone();
-    this.announce("CONTRACT COMPLETE", `${c.name} — +2 ARMOR PLATES`, "good");
+    this.announce("CONTRACT COMPLETE", `${c.name} — +${formatCash(reward)} · +2 ARMOR PLATES`, "good");
   }
 
   // ============================================================
@@ -1889,7 +1955,12 @@ export class Game {
   // KILLS / DEATH
   // ============================================================
   private onBotKilled(b: Bot, killer: { player?: boolean; bot?: Bot }, headshot: boolean) {
-    if (killer.player) this.registerKillStreak();
+    if (killer.player) {
+      this.registerKillStreak();
+      // Cash for the kill, paid through the ledger so the HUD cannot drift.
+      this.addCash("kill");
+      audio.ledgerTick(1);
+    }
     // squad members get downed instead of dying (once per match)
     if (!b.downed && !b.everDowned) {
       const mates = this.bots.bots.filter(
@@ -2127,19 +2198,338 @@ export class Game {
   }
 
   // ============================================================
+  // ECONOMY — cash, the terminal's stock and its effects (task 5E)
+  // ============================================================
+
+  /** The single write path for money. Returns the amount actually credited. */
+  private addCash(source: Parameters<typeof payoutFor>[0], contractReward?: number): number {
+    const before = this.ledger.cash;
+    this.ledger = credit(this.ledger, payoutFor(source, contractReward));
+    const gain = this.ledger.cash - before;
+    if (gain > 0) {
+      this.cashDelta += gain;
+      this.cashDeltaT = 1.6;
+    }
+    return gain;
+  }
+
+  /** The terminal's current stock, priced and validated against the ledger. */
+  private stationView(): BuyStationView {
+    const p = this.player;
+    const squadmateDown = this.bots.bots.some((b) => b.friendly && !b.alive);
+    return {
+      site: this.stationSite,
+      cash: this.ledger.cash,
+      items: BUY_ITEMS.map((item) => {
+        const check = canBuy(item.id, this.ledger, {
+          platesFull: p.plates >= 5,
+          hasMask: p.hasMask,
+          hasSelfRevive: p.selfRevives > 0,
+          squadmateDown,
+          inInsertion: this.phase === "infil" || this.phase === "drop",
+          uavActive: this.uavT > 0,
+        });
+        return {
+          id: item.id,
+          label: item.label,
+          price: item.price,
+          blurb: item.blurb,
+          ok: check.ok,
+          reason: check.reason,
+        };
+      }),
+    };
+  }
+
+  /** Opens the terminal at the player's feet (E near a station). */
+  private openStation(): void {
+    const site = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
+    if (!site) return;
+    this.stationOpen = true;
+    this.stationSite = site.name;
+    this.setUiBlocking(true);
+    this.controls.release();
+    audio.terminalBoot();
+    this.emit({ type: "buyStation", station: this.stationView() });
+  }
+
+  /** Closes the terminal and hands the mouse back. */
+  closeStation(): void {
+    if (!this.stationOpen) return;
+    this.stationOpen = false;
+    this.emit({ type: "buyStation", station: null });
+    this.setUiBlocking(false);
+    audio.uiClick();
+    if (this.isInMatch()) this.controls.request();
+  }
+
+  /**
+   * One purchase: check, debit, grant, announce.
+   *
+   * The grant happens only after `purchase()` returns an `ok` ledger, so a
+   * refused transaction leaves the world untouched. The overlay refreshes from
+   * `stationView()` afterwards, which is why the HUD cannot show a stale price.
+   */
+  buyItem(id: string): boolean {
+    if (!this.stationOpen || !isBuyItemId(id)) return false;
+    const res = purchase(id, this.ledger, {
+      platesFull: this.player.plates >= 5,
+      hasMask: this.player.hasMask,
+      hasSelfRevive: this.player.selfRevives > 0,
+      squadmateDown: this.bots.bots.some((b) => b.friendly && !b.alive),
+      uavActive: this.uavT > 0,
+    });
+    if (!res.ok) {
+      this.announce("REFUSED", "That purchase is not available right now", "warn");
+      audio.uiClick();
+      return false;
+    }
+    this.ledger = res.ledger;
+    this.applyPurchase(id);
+    audio.purchaseConfirm();
+    this.emit({ type: "buyStation", station: this.stationView() });
+    return true;
+  }
+
+  /** Grants what was bought. Split out so `buyItem` stays a transaction. */
+  private applyPurchase(id: string): void {
+    const p = this.player;
+    switch (id) {
+      case "armorBundle": {
+        p.plates = Math.min(5, p.plates + 3);
+        p.armor = p.maxArmor;
+        audio.plate();
+        this.announce("ARMOUR BUNDLE", "3 plates fitted", "good");
+        return;
+      }
+      case "gasMask": {
+        p.hasMask = true;
+        p.maskDurability = 100;
+        this.announce("GAS MASK", "Auto-equips in the gas", "good");
+        return;
+      }
+      case "selfRevive": {
+        p.selfRevives = 1;
+        this.announce("SELF-REVIVE", "One more chance when downed", "good");
+        return;
+      }
+      case "munitions": {
+        for (const cal of Object.keys(p.reserve) as (keyof typeof p.reserve)[]) {
+          p.reserve[cal] = Math.min(400, p.reserve[cal] + 120);
+        }
+        p.grenades = Math.min(4, p.grenades + 2);
+        p.bandages = Math.min(5, p.bandages + 2);
+        this.vm.setWeapon(p.weapon);
+        this.announce("MUNITIONS", "Ammo reserve and throwables restocked", "good");
+        return;
+      }
+      case "uav": {
+        this.uavT = 20;
+        this.uavPulses = 3;
+        this.uavPulseT = 0;
+        audio.uavSweep();
+        this.announce("UAV SWEEP", "20 s of eyes on the island", "good");
+        return;
+      }
+      case "airstrike": {
+        // The strike goes where the player is looking: 34 m ahead on the aim
+        // line, clamped to the island so a sky-facing click cannot call it onto
+        // water.
+        const dirX = -Math.sin(p.yaw);
+        const dirZ = -Math.cos(p.yaw);
+        const tx = Math.max(-540, Math.min(540, p.pos.x + dirX * 34));
+        const tz = Math.max(-540, Math.min(540, p.pos.z + dirZ * 34));
+        this.airstrike = { x: tx, z: tz, t: 0, warn: 8, bombs: 0 };
+        audio.airstrikeWhistle();
+        this.announce("AIRSTRIKE INBOUND", "8 s — clear the area", "warn");
+        return;
+      }
+      case "loadoutDrop": {
+        // The crate lands 18 m ahead, so the drop is somewhere the player has to
+        // walk to rather than a bag that appears in their hands.
+        const dirX = -Math.sin(p.yaw);
+        const dirZ = -Math.cos(p.yaw);
+        const x = Math.max(-520, Math.min(520, p.pos.x + dirX * 18));
+        const z = Math.max(-520, Math.min(520, p.pos.z + dirZ * 18));
+        const crate = this.loot.spawnSupplyCrate(x, z, 70);
+        this.loadoutCrates.add(crate);
+        audio.dropPlane();
+        this.announce("LOADOUT DROP", "Crate inbound — your Armoury kit", "good");
+        return;
+      }
+      case "buyback": {
+        const mate = this.bots.bots.find((b) => b.friendly && !b.alive);
+        if (!mate) return;
+        mate.alive = true;
+        mate.downed = false;
+        mate.hp = 60;
+        mate.armor = 0;
+        mate.bleedout = 0;
+        mate.state = "follow";
+        mate.pos.set(this.player.pos.x + 2, this.player.pos.y, this.player.pos.z + 2);
+        mate.parts.rig.group.visible = true;
+        this.announce("SQUADMATE RETURNED", `${mate.name} is back on their feet`, "good");
+        audio.contractDone();
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /**
+   * Distance to the nearest live hostile.
+   *
+   * MOST WANTED inverts the meaning: the threat is *you*, so the meter reads the
+   * nearest hostile that is hunting — same number, and the HUD labels it
+   * differently because `wanted` is a separate flag.
+   */
+  private nearestHostileDistance(wanted: boolean): number {
+    const p = this.player;
+    let best = Infinity;
+    for (const b of this.bots.bots) {
+      if (!b.alive || b.friendly) continue;
+      const d = b.pos.distanceTo(p.pos);
+      if (d < best) best = d;
+    }
+    // Unused parameter kept for clarity at the call site: the meter is identical
+    // in both cases, only its label changes.
+    void wanted;
+    return best;
+  }
+
+  /** Crates bought from the terminal: they hold the player's own kit. */
+  private readonly loadoutCrates = new WeakSet<object>();
+
+  /** Advances the UAV sweep, the airstrike run and the cash-delta timer. */
+  private updateEconomy(dt: number): void {
+    // ---- cash pickups ----
+    if (this.phase === "combat" && !this.player.downed && !this.player.dead) {
+      this.cashProps?.update(dt);
+      const got = this.cashProps?.collect(this.player.pos.x, this.player.pos.y + 0.8, this.player.pos.z, 2.2);
+      if (got && got.count > 0) {
+        for (const tier of got.tiers) {
+          this.addCash(tier === 3 ? "pickup3" : tier === 2 ? "pickup2" : "pickup1");
+        }
+        audio.ledgerTick(got.tiers.length);
+      }
+    }
+    this.stations?.update(dt, this.phase === "combat");
+    if (this.cashDeltaT > 0) {
+      this.cashDeltaT = Math.max(0, this.cashDeltaT - dt);
+      if (this.cashDeltaT === 0) this.cashDelta = 0;
+    }
+
+    // ---- UAV sweep: three pulses that each refresh the reveal ----
+    if (this.uavT > 0) {
+      this.uavT = Math.max(0, this.uavT - dt);
+      this.uavPulseT += dt;
+      if (this.uavPulseT >= 20 / 3) {
+        this.uavPulseT = 0;
+        if (this.uavPulses > 0) {
+          this.uavPulses -= 1;
+          audio.uavPulse();
+        }
+      }
+      if (this.uavT === 0) this.uavPulses = 0;
+    }
+
+    // ---- airstrike: warn, then six bombs down the aim line ----
+    const strike = this.airstrike;
+    if (strike) {
+      strike.t += dt;
+      if (strike.t >= strike.warn) {
+        const elapsed = strike.t - strike.warn;
+        const due = Math.min(6, Math.floor(elapsed / 0.9) + 1);
+        while (strike.bombs < due) {
+          const i = strike.bombs;
+          strike.bombs += 1;
+          // Six impacts 10 m apart along the strike axis.
+          const off = (i - 2.5) * 10;
+          const bx = Math.max(-560, Math.min(560, strike.x + off));
+          const bz = Math.max(-560, Math.min(560, strike.z));
+          this.bombImpact(bx, bz);
+        }
+        if (strike.bombs >= 6) this.airstrike = null;
+      }
+    }
+  }
+
+  /**
+   * One airstrike bomb.
+   *
+   * Concrete beats steel: a bot (or the player) under more than three metres of
+   * overhead cover takes nothing. The check is the world's own ground query —
+   * `groundHeight` from 4 m up returns the roof if there is one — which is the
+   * same geometry bullets collide with, so "cover" means what it looks like.
+   */
+  private bombImpact(x: number, z: number): void {
+    const y = this.world.groundHeight(x, z, 60, 0.6);
+    const at = this.tmpV.set(x, y, z);
+    this.fx.explosion(at, 9);
+    audio.explosion(at);
+    const covered = (px: number, pz: number, py: number): boolean => {
+      const roof = this.world.groundHeight(px, pz, py + 4.2, 0.4);
+      return roof > py + 2.6;
+    };
+    for (const b of this.bots.bots) {
+      if (!b.alive || b.downed) continue;
+      if (b.pos.distanceTo(at) > 9) continue;
+      if (covered(b.pos.x, b.pos.z, b.pos.y)) continue;
+      const dmg = blastDamage("frag", b.pos.distanceTo(at));
+      if (dmg <= 0) continue;
+      const res = b.takeDamage(dmg);
+      if (res.died) this.onBotKilled(b, { player: true }, false);
+    }
+    const p = this.player;
+    if (!p.dead && p.pos.distanceTo(at) <= 9 && !covered(p.pos.x, p.pos.z, p.pos.y)) {
+      // Self-damage is halved: calling a strike on your own head should hurt, but
+      // a badly aimed one should not end the match.
+      const dmg = blastDamage("frag", p.pos.distanceTo(at)) * 0.5;
+      if (dmg > 0) {
+        const res = p.applyDamage(dmg);
+        this.camShake = Math.min(this.camShake + 0.5, 0.9);
+        audio.hurt();
+        if (res.died) this.killPlayer({ killer: "AIRSTRIKE", weapon: null, headshot: false });
+      }
+    }
+  }
+
+  // ============================================================
   // INTERACTION
   // ============================================================
   private tryPickup() {
     if (this.phase !== "combat" || this.player.downed) return;
+    const site = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
+    if (site) {
+      this.openStation();
+      return;
+    }
     // supply crate first
     const crate = this.loot.findCrate(this.player.pos, 3.2);
     if (crate) {
+      // A loadout crate carries the player's own Armoury kit (task 5E).
+      if (this.loadoutCrates.has(crate) && this.loadout) {
+        this.loadoutCrates.delete(crate);
+        this.loot.lootCrateContents(crate);
+        const kit = this.deployKit(this.loadout, this.playerLevel);
+        this.player.weapons = kit.weapons;
+        this.player.slot = 0;
+        this.player.reserve = { ...this.player.reserve, ...kit.reserve };
+        this.player.plates = Math.min(5, this.player.plates + 2);
+        this.vm.setWeapon(this.player.weapon);
+        audio.contractDone();
+        this.announce("LOADOUT SECURED", "Your Armoury kit is in your hands", "good");
+        return;
+      }
       const contents = this.loot.lootCrateContents(crate);
       const msg = this.player.giveLoot({ kind: "weapon", weapon: contents.weapon });
       this.player.plates = Math.min(this.player.plates + 2, 5);
       this.player.medkits = Math.min(this.player.medkits + 1, 3);
       this.vm.setWeapon(this.player.weapon);
       audio.pickup();
+      this.addCash("crate");
+      audio.ledgerTick(3);
       this.contractProgress("supply");
       this.showLootMsg(`${msg ?? "SUPPLY"} +2 PLATES +MEDKIT`);
       return;
@@ -2707,6 +3097,7 @@ export class Game {
     }
 
     this.updateThrowables(dt);
+    this.updateEconomy(dt);
     this.updateBots(dt);
     this.updateGrenades(dt);
     this.updateZone(dt);
@@ -2871,6 +3262,12 @@ export class Game {
     }
     if (ev.closed) {
       this.announce("NEW SAFE ZONE", "Check your map", "info");
+      // The two late buy stations open when the third circle closes (task 5E).
+      if (this.zone.phase >= 3 && this.stations) {
+        this.stations.dispose();
+        this.stations = new StationProps(activeSites(this.zone.phase));
+        this.scene.add(this.stations.group);
+      }
       // supply drop chance
       if (this.rng() < 0.75 && this.phase === "combat") {
         const ang = this.rng() * Math.PI * 2;
@@ -2878,6 +3275,7 @@ export class Game {
         const x = this.zone.center.x + Math.cos(ang) * rr;
         const z = this.zone.center.y + Math.sin(ang) * rr;
         this.loot.spawnSupplyCrate(x, z, 170);
+        audio.dropPlane();
         this.announce("SUPPLY DROP INBOUND", "Marked with red smoke", "good");
         this.callout("supply", `${this.bearingTo(x, z)} · RED SMOKE`);
         audio.distantShot(new THREE.Vector3(x, 200, z));
@@ -2886,8 +3284,11 @@ export class Game {
   }
 
   private updateSupply(dt: number) {
+    // Every landed crate breathes smoke; the tall red pillar is emitted at a
+    // slower cadence so the column reads as a column instead of a cloud.
     for (const c of this.loot.activeCrates()) {
       if (Math.random() < dt * 6) this.fx.supplySmoke(c.pos);
+      if (Math.random() < dt * 1.6) this.fx.supplySmoke(c.pos, true);
     }
   }
 
@@ -2918,7 +3319,11 @@ export class Game {
    * throttled to once a second so a 60 fps tick does not flood React.
    */
   private updateContractsPassive(dt: number) {
-    const step = tickContracts(this.contracts, dt);
+    // MOST WANTED only runs while the player is alive and actually marked; the
+    // timer freezes during the insertion and after death rather than resetting.
+    const wanted = this.contracts.some((c) => c.id === "mostWanted" && !c.done);
+    this.wanted = wanted && this.phase === "combat" && !this.player.dead;
+    const step = tickContracts(this.contracts, this.phase === "combat" ? dt : 0, { wanted: this.wanted });
     this.contracts = step.contracts;
     for (const c of step.completed) this.rewardContract(c);
 
@@ -3207,7 +3612,11 @@ export class Game {
       ? this.bots.bots.find((b) => b.friendly && b.alive && b.downed && b.pos.distanceTo(p.pos) < 2.6)
       : null;
     let interacting: string | null = null;
-    if (crate) interacting = "E — OPEN SUPPLY DROP";
+    const station = this.phase === "combat" && !this.stationOpen
+      ? nearestSite(p.pos.x, p.pos.z, STATION_RADIUS, activeSites(this.zone.phase))
+      : null;
+    if (station) interacting = "E — BUY STATION";
+    else if (crate) interacting = "E — OPEN SUPPLY DROP";
     else if (it) interacting = `E — TAKE ${it.label}`;
     if (this.drivenVehicle) interacting = "F — EXIT VEHICLE";
     else if (downedMate) interacting = this.reviveTarget ? `REVIVING… ${Math.round((this.reviveT / 3.5) * 100)}%` : "F — REVIVE SQUADMATE";
@@ -3265,7 +3674,18 @@ export class Game {
       beingRevived: this.bots.bots.some((b) => b.friendly && b.alive && b.state === "revive" && b.reviveTarget === "player"),
       spectating: this.phase === "spectate" ? this.spectateTarget?.name ?? null : null,
       spectate: this.spectateInfo(),
-      contracts: this.contracts,
+      // Threat is computed here, not stored: it is a pure function of the live
+      // distance to the nearest hostile, so it cannot go stale.
+      contracts: this.contracts.map((c) =>
+        hasThreatMeter(c.id as ContractId) && !c.done
+          ? { ...c, threat: threatLevel(this.nearestHostileDistance(c.id === "mostWanted")) }
+          : c,
+      ),
+      cash: this.ledger.cash,
+      cashDelta: this.cashDelta,
+      uav: this.uavT,
+      airstrikeWarn: this.airstrike ? Math.max(0, this.airstrike.warn - this.airstrike.t) : 0,
+      wanted: this.wanted,
       teammates: this.bots.bots
         .filter((b) => b.friendly)
         .map((b) => ({ name: b.name, hp: Math.round(b.hp), alive: b.alive, downed: b.downed })),
@@ -3371,6 +3791,58 @@ export class Game {
       ctx.lineTo(dx + 13, dy);
       ctx.moveTo(dx, dy - 13);
       ctx.lineTo(dx, dy + 13);
+      ctx.stroke();
+    }
+    // buy stations (task 5E): amber diamonds, brighter while one is in reach
+    const nearStation = nearestSite(this.player.pos.x, this.player.pos.z, STATION_RADIUS, activeSites(this.zone.phase));
+    for (const site of activeSites(this.zone.phase)) {
+      const [sx, sy] = toPx(site.x, site.z);
+      const active = nearStation?.id === site.id;
+      const r = active ? (big ? 7 : 4.5) : big ? 5 : 3.5;
+      ctx.fillStyle = active ? "#ffd166" : "#b98a2e";
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - r);
+      ctx.lineTo(sx + r, sy);
+      ctx.lineTo(sx, sy + r);
+      ctx.lineTo(sx - r, sy);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // cash bundles on the ground, as gold flecks
+    if (this.cashProps) {
+      ctx.fillStyle = "rgba(255,220,130,0.85)";
+      for (const b of this.cashProps.bundles) {
+        if (b.taken) continue;
+        const [bx, by] = toPx(b.x, b.z);
+        const s = b.tier === 3 ? 3 : b.tier === 2 ? 2.2 : 1.6;
+        ctx.fillRect(bx - s / 2, by - s / 2, s, s);
+      }
+    }
+    // UAV sweep: hostiles inside the reveal radius, for the duration of the pulse
+    if (this.uavT > 0 && this.uavPulses > 0) {
+      ctx.strokeStyle = "rgba(90,200,255,0.55)";
+      ctx.lineWidth = 1;
+      const [ux, uy] = toPx(this.player.pos.x, this.player.pos.z);
+      ctx.beginPath();
+      ctx.arc(ux, uy, (90 / 1200) * w, 0, Math.PI * 2);
+      ctx.stroke();
+      for (const b of this.bots.bots) {
+        if (!b.alive || b.friendly) continue;
+        if (b.pos.distanceTo(this.player.pos) > 90) continue;
+        const [bx, by] = toPx(b.pos.x, b.pos.z);
+        ctx.fillStyle = "#ff4d4d";
+        ctx.beginPath();
+        ctx.arc(bx, by, big ? 4 : 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // airstrike warning footprint
+    if (this.airstrike) {
+      const [ax, ay] = toPx(this.airstrike.x, this.airstrike.z);
+      ctx.strokeStyle = "rgba(255,90,90,0.9)";
+      ctx.lineWidth = big ? 2 : 1.2;
+      ctx.beginPath();
+      ctx.arc(ax, ay, (30 / 1200) * w, 0, Math.PI * 2);
       ctx.stroke();
     }
     // supply crates

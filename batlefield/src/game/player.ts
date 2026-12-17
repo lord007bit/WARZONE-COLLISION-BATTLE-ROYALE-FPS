@@ -166,6 +166,19 @@ export class Player {
 
   downed = false;
   bleedout = 0;
+  // ---- Phase 5E/5F: gas mask and self-revive ----
+  /** True once a mask has been bought (or found). */
+  hasMask = false;
+  /** 100 at full; drains only while the mask is on and the player is in gas. */
+  maskDurability = 0;
+  /** True while the mask is actually filtering. */
+  maskOn = false;
+  /** Self-revive kits carried (0 or 1; bought at a station). */
+  selfRevives = 0;
+  /** 0..1 through the self-revive channel. */
+  selfReviveProgress = 0;
+  /** True while the self-revive channel is running. */
+  selfReviving = false;
   dead = false;
   reviveProgress = 0;
 

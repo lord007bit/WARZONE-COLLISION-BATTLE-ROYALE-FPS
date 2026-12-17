@@ -9,6 +9,7 @@ import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS, CalloutLi
 import { Game } from "@/game/game";
 import { fmtTime } from "@/game/utils";
 import { formatContractTime } from "@/game/contracts";
+import { formatCash } from "@/lib/economy";
 import { InsertionHud } from "./InsertionHud";
 import type { HudPalette } from "@/lib/accessibility";
 import { bindingHint, type Keybinds } from "@/lib/keybinds";
@@ -49,10 +50,13 @@ const CARDINALS: { deg: number; label: string }[] = [
  * `units / target` for count-based ones.
  */
 function contractProgressLabel(c: ContractState): string {
+  // Chain contracts report the stage in the label, so "2/2" is never ambiguous
+  // about which of the three scavenger beats it belongs to.
+  const stage = c.stages && c.stages > 1 ? ` · ${c.stage ?? 1}/${c.stages}` : "";
   if (c.unit === "time") {
-    return `${formatContractTime(c.progress)} / ${formatContractTime(c.target)}`;
+    return `${formatContractTime(c.progress)} / ${formatContractTime(c.target)}${stage}`;
   }
-  return `${Math.round(c.progress)}/${c.target}`;
+  return `${Math.round(c.progress)}/${c.target}${stage}`;
 }
 
 /**
@@ -330,6 +334,31 @@ export default function Hud(props: Props) {
             )}
           </div>
         ))}
+        {/* ===== CASH (task 5E): balance plus the animated delta ===== */}
+        {(hud.phase === "combat" || hud.phase === "infil" || hud.phase === "drop" || hud.phase === "victory" || hud.phase === "defeat") && (
+          <div className="panel px-2.5 py-1 mt-2 flex items-center gap-2 self-end">
+            <span className="text-[9px] tracking-[0.25em] text-white/40">CASH</span>
+            <span className="font-display text-base tabular-nums text-[var(--hazard)]">{formatCash(hud.cash)}</span>
+            {hud.cashDelta > 0 && (
+              <span key={hud.cashDelta} className="cash-delta text-[11px] font-bold text-[var(--good)] tabular-nums">
+                +{formatCash(hud.cashDelta)}
+              </span>
+            )}
+            {hud.uav > 0 && (
+              <span className="text-[8px] tracking-widest px-1 border border-[#5ac8ff]/50 text-[#5ac8ff]">
+                UAV {Math.ceil(hud.uav)}s
+              </span>
+            )}
+            {hud.airstrikeWarn > 0 && (
+              <span className="text-[8px] tracking-widest px-1 border border-[#ff5a4d]/60 text-[#ff8a7a]">
+                STRIKE {Math.ceil(hud.airstrikeWarn)}s
+              </span>
+            )}
+            {hud.wanted && (
+              <span className="text-[8px] tracking-widest px-1 bg-[var(--hazard)] text-black font-bold">WANTED</span>
+            )}
+          </div>
+        )}
         {contracts.length > 0 && (
           <div className="panel clip-corner w-full p-2.5 mt-2">
             <div className="text-[9px] tracking-[0.25em] text-white/40 font-semibold mb-1.5 flex items-center gap-1">
@@ -344,6 +373,19 @@ export default function Hud(props: Props) {
                 <div className="h-[3px] bg-white/10 mt-1">
                   <div className={`h-full ${c.done ? "bg-[var(--good)]" : "bg-[var(--hazard)]"}`} style={{ width: `${(c.progress / c.target) * 100}%` }} />
                 </div>
+                {/* Threat meter (task 5E): nearer hostile = longer red bar. */}
+                {typeof c.threat === "number" && c.threat > 0.02 && !c.done && (
+                  <div className="flex items-center gap-1 mt-1">
+                    <span className="text-[8px] tracking-[0.2em] text-white/35">THREAT</span>
+                    <div className="h-[2px] flex-1 bg-white/8">
+                      <div
+                        className="h-full transition-[width] duration-300"
+                        style={{ width: `${Math.round(c.threat * 100)}%`, background: "#ff5a4d" }}
+                      />
+                    </div>
+                    <span className="text-[8px] tabular-nums text-[#ff8a7a]">{Math.round(c.threat * 100)}%</span>
+                  </div>
+                )}
               </div>
             ))}
           </div>

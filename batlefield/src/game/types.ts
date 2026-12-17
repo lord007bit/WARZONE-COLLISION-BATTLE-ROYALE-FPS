@@ -151,6 +151,13 @@ export interface ContractState {
    * time. The HUD formats `time` as `m:ss` instead of `12/180`.
    */
   unit?: "count" | "time";
+  // ---- Phase 5E: chain stages and the live threat meter ----
+  /** Current stage of a chain contract (1-based); absent for single-bar ones. */
+  stage?: number;
+  /** How many stages the chain has; absent/1 for single-bar contracts. */
+  stages?: number;
+  /** 0..1 proximity of the nearest hostile, for bounty-style contracts. */
+  threat?: number;
 }
 
 export interface HudState {
@@ -196,6 +203,17 @@ export interface HudState {
   /** Detailed spectator target (null outside the spectate phase). */
   spectate: SpectateInfo | null;
   contracts: ContractState[];
+  // ---- Phase 5E: economy read-outs ----
+  /** Spendable cash (the ledger's balance). */
+  cash: number;
+  /** Cash gained in the last ~1.5 s, for the HUD's animated delta. */
+  cashDelta: number;
+  /** Seconds of UAV sweep left (0 = none). */
+  uav: number;
+  /** Seconds until the called airstrike lands (0 = none inbound). */
+  airstrikeWarn: number;
+  /** True while the player is the MOST WANTED target. */
+  wanted: boolean;
   teammates: { name: string; hp: number; alive: boolean; downed: boolean }[];
   hitmark: number; // timestamp of last hitmarker
   headshotMark: boolean;
@@ -273,6 +291,26 @@ export interface InsertionReadout {
 export interface DropPoint {
   x: number;
   z: number;
+}
+
+/** One line of the buy station's terminal. */
+export interface BuyStationItemView {
+  id: string;
+  label: string;
+  price: number;
+  blurb: string;
+  /** False when the row is dimmed and refuses the click. */
+  ok: boolean;
+  /** Why it is refused (`not enough cash`, `plates full`, …). */
+  reason: string;
+}
+
+/** The terminal's whole state, emitted when it opens and after every purchase. */
+export interface BuyStationView {
+  /** The site's display name, so the panel can say *where* you are. */
+  site: string;
+  cash: number;
+  items: BuyStationItemView[];
 }
 
 /** The optic overlay's input: which reticle, how far into the sight, how big. */
@@ -506,7 +544,10 @@ export type UIEvent =
   /** A bullet cracked past the player's head; `angle` is its bearing. */
   | { type: "nearMiss"; angle: number }
   /** Two or more kills inside the multi-kill window. */
-  | { type: "multiKill"; count: number };
+  | { type: "multiKill"; count: number }
+  // ---- Phase 5E: economy ----
+  /** The buy-station terminal opened, refreshed, or closed (`null`). */
+  | { type: "buyStation"; station: BuyStationView | null };
 
 /** One attached mod, as the backpack lists it. */
 export interface InventoryAttachmentView {

@@ -982,6 +982,128 @@ export class AudioEngine {
     });
   }
 
+  // ---- Phase 5E: economy ----
+
+  /** Cash pickup: a short, bright coin tick, per bundle collected. */
+  ledgerTick(count = 1): void {
+    if (!this.ctx) return;
+    const n = Math.max(1, Math.min(3, Math.floor(count)));
+    const out = this.chain(0.4, 0, 12000, this.ui ?? undefined);
+    for (let i = 0; i < n; i += 1) {
+      this.later(() => this.tone(1320 + i * 180, 0.06, 0.22, out, "triangle"), i * 55);
+    }
+  }
+
+  /** The terminal waking up: a relay click and a rising boot tone. */
+  terminalBoot(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 9000, this.ui ?? undefined);
+    this.noise(0.05, 3200, "highpass", 0.4, 0.05, out);
+    this.tone(220, 0.5, 0.2, out, "sine", 440);
+  }
+
+  /** Purchase confirmed: two clean notes, never a fanfare. */
+  purchaseConfirm(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 12000, this.ui ?? undefined);
+    this.tone(660, 0.09, 0.26, out, "sine");
+    this.later(() => this.tone(990, 0.14, 0.24, out, "sine"), 90);
+  }
+
+  /** UAV sweep: a sonar ping with a tail. */
+  uavSweep(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 14000, this.ui ?? undefined);
+    this.tone(880, 0.5, 0.2, out, "sine", 760);
+    this.later(() => this.tone(880, 0.4, 0.12, out, "sine", 700), 420);
+  }
+
+  /** One UAV pulse. */
+  uavPulse(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.35, 0, 12000, this.ui ?? undefined);
+    this.tone(1240, 0.18, 0.16, out, "sine", 1100);
+  }
+
+  /** Airstrike whistle: the falling-bomb tone that ends in the impacts. */
+  airstrikeWhistle(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.6, 0, 12000, this.ui ?? undefined);
+    this.tone(1650, 1.6, 0.2, out, "sine", 420);
+    this.noise(1.6, 2400, "bandpass", 0.25, 1.4, out, { q: 1.2, sweepTo: 500 });
+  }
+
+  /** Supply / loadout drop aircraft passing overhead. */
+  dropPlane(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0.1, 600, this.ambience ?? undefined);
+    this.noise(2.6, 320, "lowpass", 0.4, 2.4, out, { sweepTo: 180 });
+    this.tone(62, 2.0, 0.22, out, "sawtooth", 52);
+  }
+
+  /** The gas mask breathing loop (task 5F). Registered so teardown is provable. */
+  startMaskBreath(): LoopHandle | null {
+    if (!this.ctx || !this.noiseBuf) return null;
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 520;
+    bp.Q.value = 1.4;
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    g.gain.linearRampToValueAtTime(0.05, c.currentTime + 0.8);
+    // A slow tremolo stands in for the in/out breath without a sample.
+    const lfo = c.createOscillator();
+    lfo.type = "sine";
+    lfo.frequency.value = 0.42;
+    const lg = c.createGain();
+    lg.gain.value = 0.035;
+    lfo.connect(lg);
+    lg.connect(g.gain);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.sfx!);
+    src.start();
+    lfo.start();
+    return this.registerLoop(c, g, [src, lfo], {
+      setLevel: (level) => this.rampLevel(c, g, 0.055 * (0.3 + 0.7 * clamp(level, 0, 1)), 0.4),
+    });
+  }
+
+  /** Gas hiss / the mask's muffled warning when the filter is running dry. */
+  gasHiss(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.35, 0, 3000, this.ambience ?? undefined);
+    this.noise(1.2, 900, "bandpass", 0.35, 1.0, out, { q: 0.9, sweepTo: 600 });
+  }
+
+  /** Final-circle heartbeat, one beat. `intensity` scales loudness. */
+  heartbeat(intensity = 0.6): void {
+    if (!this.ctx) return;
+    const k = clamp(Number.isFinite(intensity) ? intensity : 0, 0, 1);
+    const out = this.chain(0.25 + k * 0.4, 0, 260, this.music ?? undefined);
+    this.tone(48, 0.16, 0.5 + k * 0.3, out, "sine", 40);
+    this.later(() => this.tone(44, 0.2, 0.35 + k * 0.25, out, "sine", 36), 210);
+  }
+
+  /**
+   * Muffled bus for the gas mask.
+   *
+   * Returns the filter so the caller (or the test) can see it applied; the mask
+   * routes everything *except* the breath loop through it, which is what makes
+   * the world sound like it is two rooms away.
+   */
+  maskFilter(): BiquadNodeLike | null {
+    if (!this.ctx) return null;
+    const f = this.ctx.createBiquadFilter();
+    f.type = "lowpass";
+    f.frequency.value = 900;
+    return f;
+  }
+
   chuteOpen(): void {
     if (!this.ctx) return;
     const out = this.chain(0.6, 0, 5000);

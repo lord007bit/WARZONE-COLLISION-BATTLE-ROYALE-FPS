@@ -7,6 +7,7 @@ import { describeProbe, probeWebGL2 } from "@/game/capabilities";
 import {
   ContractState,
   DEFAULT_SETTINGS,
+  BuyStationView,
   DeathInfo,
   GamePhase,
   HudState,
@@ -59,6 +60,7 @@ import MapOverlay from "./MapOverlay";
 import EndScreen from "./EndScreen";
 import SettingsModal from "./SettingsModal";
 import InventoryOverlay from "./InventoryOverlay";
+import BuyStationOverlay from "./BuyStationOverlay";
 import DeathCard from "./DeathCard";
 import FatalScreen from "./FatalScreen";
 import ErrorBoundary from "./ErrorBoundary";
@@ -225,6 +227,11 @@ function GameShell() {
   const [mapOpen, setMapOpen] = useState(false);
   /** Backpack: the engine emits the snapshot, React only owns "is it open". */
   const [inventoryOpen, setInventoryOpen] = useState(false);
+  /** The buy-station terminal, or null when it is closed (task 5E). */
+  const [station, setStation] = useState<BuyStationView | null>(null);
+  // Mirrored in a ref because the window-level key handler must read it without
+  // re-subscribing on every purchase refresh.
+  const stationRef = useRef<BuyStationView | null>(null);
   const [inventory, setInventory] = useState<InventorySnapshot | null>(null);
   /** K.I.A. card payload (null once dismissed). */
   const [deathInfo, setDeathInfo] = useState<DeathInfo | null>(null);
@@ -510,6 +517,8 @@ function GameShell() {
       case "phase":
         setPhase(ev.phase);
         if (ev.phase === "menu") {
+          stationRef.current = null;
+          setStation(null);
           setKillfeed([]);
           setEndStats(null);
           setContracts([]);
@@ -600,6 +609,10 @@ function GameShell() {
         break;
       case "inventory":
         setInventory(ev.snapshot);
+        break;
+      case "buyStation":
+        stationRef.current = ev.station;
+        setStation(ev.station);
         break;
       case "death":
         setDeathInfo(ev.info);
@@ -780,6 +793,8 @@ function GameShell() {
         setSettingsOpen(false);
         setMapOpen(false);
         setInventoryOpen(false);
+        // The terminal hands the mouse and the frame back to the engine itself.
+        if (stationRef.current) gameRef.current?.closeStation();
       }
       // The K.I.A. card is dismissed with Space or Enter as well as the button.
       if ((e.code === "Space" || e.code === "Enter") && deathInfo) {
@@ -790,7 +805,7 @@ function GameShell() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [deathInfo, inventoryOpen, mapOpen, phase, settingsOpen]);
+  }, [deathInfo, inventoryOpen, mapOpen, phase, settingsOpen, setStation]);
 
   // ---------------------------------------------------------------- online session
   /** Feeds the poller's peer snapshots and ping into the engine. */
@@ -983,6 +998,16 @@ function GameShell() {
           snapshot={inventory}
           gameRef={gameRef}
           onClose={() => setInventoryOpen(false)}
+        />
+      )}
+
+      {/* BUY STATION — the engine owns the ledger and the effects (task 5E) */}
+      {station && (
+        <BuyStationOverlay
+          station={station}
+          palette={paletteFor(settings.colorblind)}
+          onBuy={(id) => gameRef.current?.buyItem(id)}
+          onClose={() => gameRef.current?.closeStation()}
         />
       )}
 
