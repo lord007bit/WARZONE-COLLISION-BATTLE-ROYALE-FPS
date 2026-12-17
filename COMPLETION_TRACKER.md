@@ -8,13 +8,70 @@ Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battl
 
 **Phase 4 (migrating to the quarantined v2 engine) has not been started.** Everything in this file describes the live v1 tree plus the Phase 0–3 remediation on top of it.
 
-**Current state (2026-12-17): Waves I and II of `ELEVATION_PLAN.md` are shipped** — 5A/5B/5C on the
-feel pass, then 5D/5E/5F on the insertion, economy and endgame. The per-phase records live in
-`ELEVATION_PLAN.md` §13.6 (Wave I) and §13.7 (Wave II); this file keeps the feature matrix honest
-about what those waves changed. Wave III (5G+) has deliberately **not** been started: the playtest
-after 5F is the gate, per the plan's cadence rule.
+**Current state (2026-12-17): Waves I–IV of `ELEVATION_PLAN.md` are shipped** — 5A/5B/5C on the
+feel pass, 5D/5E/5F on the insertion, economy and endgame, 5G.0/5G/5H on brightness, landmarks,
+interiors and the information layer, then 5I and 5J on the tactical AI and vehicles 2.0. The per-phase
+records live in `ELEVATION_PLAN.md` §13.6 (Wave I), §13.7 (Wave II), §13.8 (Wave III) and §13.9
+(Wave IV); this file keeps the feature matrix honest about what those waves changed. Wave V (5K+) has
+deliberately **not** been started: the playtest after 5J is the gate, per the plan's cadence rule.
 
 ---
+
+## 0.7 Wave IV — Elevation phases 5I, 5J (applied 2026-12-17)
+
+Scope executed: **Tactical AI (5I) → Vehicles 2.0 & mobility (5J)**, one clean commit per phase, full gate
+at each boundary. The plan's as-built record lives in `ELEVATION_PLAN.md` §13.9; this section keeps the
+feature matrix honest about what those phases changed in the live app.
+
+| Phase | Commit | Player-visible result |
+|---|---|---|
+| 5I — Tactical AI | `7d6741e` | Bots use the map: 1 600 baked cover points, smoke-aware LOS, flash blindness, 180 m gunshot hearing, last-known-position hunts (3.5 s memory / 6 s give-up), suppression that widens spread and pins, peek / strafe / suppress / grenade / retreat-and-plate / flank / third-party per difficulty, squad roles that rotate by phase with always-labelled AI callouts, and a SQUAD · AI HUD board |
+| 5J — Vehicles 2.0 & mobility | `c8b824e` | Four hulls (truck, buggy, humvee, ATV) with seats, handbrake drift, nitro, damage stages, a 0.9 s fuse and one explosion per wreck; a 900 rpm turret and a 420 rpm boat pintle; four patrol boats with real buoyancy, a wake ribbon and a shoreline that stops you; a collided chase camera with speed/boost FOV; per-kind engine voices, horn, skid, detonation warning and two generated radio stations; a hull dashboard with detonation countdown; boats plotted on the minimap |
+
+### Systems added to the live tree
+
+| File | Phase | Role |
+|---|---|---|
+| `src/game/ai/cover.ts` | 5I | `CoverField.bake` / `.best` — face sampling, height and stance bands, door cost, `SpatialHash` index (12 m cells, 26 m default query) |
+| `src/game/ai/perception.ts` | 5I | Sight and hearing: smoke-aware LOS through the real 5C `SmokeField`, flash, suppression, memory |
+| `src/game/ai/tactics.ts` | 5I | Per-difficulty cooldowns for peek / strafe / suppress / nade / retreat+plate / flank / third-party; `nadeSafe` |
+| `src/game/ai/squads.ts` | 5I | Point / support / flank assignment, phase rotation, target and gunfire sharing, revive urgency, `isAi` callouts |
+| `src/game/vehicles.ts` (rewritten) | 5J | 4 kinds, spec table, 1/120 substeps, grip/slip, drift, nitro, seats, turret, fuse, stages, events |
+| `src/game/boats.ts` | 5J | `Boat`, `BoatManager`, `VehicleLikeWorld`, buoyancy, shoreline, wake, pintle |
+| `src/game/vehicleCamera.ts` | 5J | `ChaseCamera`, `segmentAabb`, `CAMERA` (boom, damping, FOV push, seeded shake) |
+| `src/game/water.ts` (+`WakeTrail`) | 5J | 36-point ribbon, 3 m spacing, 2.6 s life, one draw call |
+
+### Verification at the 5J boundary (exact commands, run in `batlefield/`)
+
+| Gate | Command | Result |
+|---|---|---|
+| Types | `npx tsc --noEmit` | **0 errors** |
+| Lint | `npx eslint .` | **0 errors / 0 warnings** |
+| Unit + suite tests | `npm test` | **574 checks passed across 53 suites** (5J added `vehicles2` 19, `boats` 19) |
+| Soak | `npm run test:soak` | **311 227/311 227 checks**, 5 lifecycles, **75 counters**, 0 leaks (`scene.children.length === 0`), 0 NaN, 0 surviving audio loops |
+| Bench | `npm run bench` | **PASS** all budgets — AI 95–98 µs no-LOD / 78–84 µs LOD (150), cover 1.7–2.1 µs (8), **5J frame add 26–36 µs (350)** |
+| DB round-trip | `npm run db:roundtrip` | **52/52** |
+| Build | `env -u DATABASE_URL npx next build` | **exit 0**, 7 routes (`/` prerendered, 5 API routes + `_not-found`) |
+
+Both phases are reachable from `src/app/page.tsx` with no flag: bots use cover in every match, and every
+vehicle spawn is now one of the four 5J kinds with the new handling.
+
+### Feature-matrix deltas
+
+| Area | Before Wave IV | After |
+|---|---|---|
+| Bot AI | states + line-of-sight shooting, no cover, no memory of a lost target | cover seeking and peeking, suppression, grenades, retreat-and-plate, flanking, third-party pursuit, squad roles and callouts |
+| Vehicles | one flat-driving truck, hits can destroy it | four kinds with seats, drift, nitro, stages, fuse, mounted guns, chase camera, engine voices and radio |
+| Mobility | walk / sprint / slide / parachute | + drive a truck, buggy, humvee or ATV, board a patrol boat and man its pintle |
+| HUD | vehicle bar with HP % | hull dashboard: label, seat, stage warning, HULL + km/h, NITRO, MOUNTED GUN, radio station, detonation countdown; SQUAD · AI board |
+| Map | vehicles as dots | vehicles **and** boats (cyan) |
+
+### Known limits / deferred
+
+* Bots do not yet man vehicle guns or score drivers as kills (5K scoring), and they do not drive.
+* The AI never uses the players' driving keys, so controllers have no driving bindings yet (5K).
+* Radio stations are generated in-engine; there is no ownership UI and no squad voice (5K/5M).
+* Only four boat docks exist, all on the same bay; boats do not tow or carry loot.
 
 ## 0.6 Wave III — Elevation phases 5G.0, 5G, 5H (applied 2026-12-17)
 
