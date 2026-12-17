@@ -34,6 +34,7 @@ import "./suites/grenades.test";
 import "./suites/smoke-los.test";
 import "./suites/project.test";
 import "./suites/feedback.test";
+import "./suites/insertion.test";
 import "./suites/accessibility.test";
 
 // ---- simulation (`src/game/*`) ----

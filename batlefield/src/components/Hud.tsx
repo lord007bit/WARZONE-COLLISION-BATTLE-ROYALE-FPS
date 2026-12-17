@@ -9,6 +9,7 @@ import { HudState, KillEntry, ContractState, SquadMode, RARITY_COLORS, CalloutLi
 import { Game } from "@/game/game";
 import { fmtTime } from "@/game/utils";
 import { formatContractTime } from "@/game/contracts";
+import { InsertionHud } from "./InsertionHud";
 import type { HudPalette } from "@/lib/accessibility";
 import { bindingHint, type Keybinds } from "@/lib/keybinds";
 import { OpticOverlay } from "./OpticOverlay";
@@ -212,6 +213,18 @@ export default function Hud(props: Props) {
         holdingBreath={hud.holdingBreath}
         sprintLock={hud.sprintLock}
       />
+
+      {/* Phase 5D: the insertion strip, prompt and cabin frame. */}
+      {hud.insertion && (
+        <InsertionHud
+          insertion={hud.insertion}
+          dropPoint={hud.dropPoint}
+          jumpHint={bindingHint(binds, "jump")}
+          skipHint={bindingHint(binds, "skipCinematic")}
+          palette={palette}
+          inDrop={hud.phase === "drop"}
+        />
+      )}
 
       {/* ============ TOP LEFT: minimap + zone ============ */}
       <div className="absolute left-4 top-4">

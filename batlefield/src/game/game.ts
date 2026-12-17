@@ -24,6 +24,24 @@ import { VehicleManager, Vehicle } from "./vehicles";
 import { Zone } from "./zone";
 import { Player, InputState, PlayerHooks } from "./player";
 import { PerfMonitor } from "./perf";
+import { Aircraft } from "./aircraft";
+import {
+  FLIGHT,
+  advance as advanceInsertion,
+  airspeed,
+  altimeter,
+  atPathEnd,
+  canSkip,
+  createInsertion,
+  dropEta,
+  flightPath,
+  freefallFov,
+  headingOf,
+  insertionView,
+  jumpWindow,
+  normaliseDeg,
+  type InsertionState,
+} from "./insertion";
 import { distanceToRay, type ViewFrame } from "@/lib/project";
 import { chainOnKill, chainTick, isNearMiss, nearMissPan } from "./feedback";
 import {
@@ -48,7 +66,7 @@ import { CAMERA_SHAKE_GAIN } from "./feel";
 import { REDUCED_MOTION_SHAKE } from "@/lib/accessibility";
 import { ViewModel } from "./viewmodel";
 import {
-  GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats,
+  GamePhase, SquadMode, HudState, KillEntry, ContractState, MatchEndStats, InsertionReadout,
   SettingsData, UIEvent, Rarity, RARITY_ORDER, WeaponInstance, DamageEvent, LookMode,
   AttachSlot, DeathInfo, InventorySnapshot, LootSpec, SpectateInfo, NetState, CalloutLine,
 } from "./types";
@@ -79,7 +97,7 @@ import {
   eliminationDistance, recapEntries, recordRecap, type DamageRecap,
 } from "./deathRecap";
 import { PeerRenderer } from "./peers";
-import { DEFAULT_KEYBINDS, held, pressed, type Keybinds } from "@/lib/keybinds";
+import { DEFAULT_KEYBINDS, bindingHint, held, pressed, type Keybinds } from "@/lib/keybinds";
 import { CALLOUT_LABELS, CALLOUT_LIMIT, CALLOUT_TTL, type CalloutKind } from "@/lib/accessibility";
 import type {
   LocalStateWire, NetEventType, NetEventWire, PeerWire,
@@ -213,6 +231,19 @@ export class Game {
 
   // match state
   plane = new THREE.Group();
+  /** The hero C-130 and its wingmen (task 5D); null outside a match. */
+  aircraft: Aircraft | null = null;
+  /** Insertion clock + path + drop-point choice (task 5D). */
+  insertion: InsertionState | null = null;
+  /** Drop point chosen on the tactical map before the jump. */
+  dropPointX: number | null = null;
+  dropPointZ: number | null = null;
+  /** Direction the plane is travelling (unit, XZ). */
+  planeDir = new THREE.Vector3(0, 0, 1);
+  private cabinLoop: { stop: () => void } | null = null;
+  /** Freefall wind rush (task 5D). Distinct from the weather `windLoop`. */
+  private dropWindLoop: { stop: () => void; setLevel?: (v: number) => void } | null = null;
+  private insertionHornPlayed = false;
   planeFrom = new THREE.Vector3();
   planeTo = new THREE.Vector3();
   planeT = 0;
@@ -396,6 +427,14 @@ export class Game {
     audio.cancelPending();
     this.grenadeArc?.dispose();
     this.grenadeArc = null;
+    this.cabinLoop?.stop();
+    this.cabinLoop = null;
+    this.dropWindLoop?.stop();
+    this.dropWindLoop = null;
+    this.aircraft?.dispose();
+    this.aircraft = null;
+    this.sky.dispose();
+    this.insertion = null;
     this.fx.dispose();
     this.world.dispose();
     this.pipeline.dispose();
@@ -718,30 +757,19 @@ export class Game {
   // ============================================================
   // MATCH SETUP
   // ============================================================
+  /**
+   * Builds the hero C-130 (task 5D).
+   *
+   * The airframe lives in `aircraft.ts` because it is a budget decision as much
+   * as an art one: merged per material, one instanced prop mesh, two escorts on
+   * the high tier only. `this.plane` stays the transform the rest of the engine
+   * moves around.
+   */
   private buildPlane() {
-    const fusM = new THREE.MeshStandardMaterial({ color: 0x5a6152, roughness: 0.6, metalness: 0.3 });
-    const darkM = new THREE.MeshStandardMaterial({ color: 0x33373c, roughness: 0.7 });
-    const fus = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.2, 26, 10), fusM);
-    fus.rotation.x = Math.PI / 2;
-    this.plane.add(fus);
-    const nose = new THREE.Mesh(new THREE.SphereGeometry(2.2, 10, 8), fusM);
-    nose.position.z = 13; // nose forward (+Z)
-    this.plane.add(nose);
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(30, 0.5, 4.5), fusM);
-    wing.position.z = 2;
-    this.plane.add(wing);
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.6, 4.5, 3), darkM);
-    tail.position.set(0, 3.4, -11.5);
-    this.plane.add(tail);
-    const hstab = new THREE.Mesh(new THREE.BoxGeometry(9, 0.4, 2.4), darkM);
-    hstab.position.set(0, 1.4, -11.5);
-    this.plane.add(hstab);
-    for (const sx of [-7, 7]) {
-      const eng = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 3.4, 8), darkM);
-      eng.rotation.x = Math.PI / 2;
-      eng.position.set(sx, -1, 3);
-      this.plane.add(eng);
-    }
+    const quality = this.settings.quality === "low" ? "low" : this.settings.quality === "medium" ? "medium" : "high";
+    this.aircraft?.dispose();
+    this.aircraft = new Aircraft(quality);
+    this.plane = this.aircraft.group;
     this.plane.visible = false;
     this.scene.add(this.plane);
   }
@@ -835,15 +863,21 @@ export class Game {
       }
     }
 
-    // ---- plane path ----
+    // ---- plane path (task 5D: the flight is a pure function of time) ----
     const ang = this.rng() * Math.PI * 2;
-    const dir = new THREE.Vector3(Math.cos(ang), 0, Math.sin(ang));
-    this.planeFrom.copy(dir).multiplyScalar(-820).setY(240);
-    this.planeTo.copy(dir).multiplyScalar(820).setY(240);
+    const path = flightPath(ang);
+    this.insertion = createInsertion(path);
+    this.insertionHornPlayed = false;
+    this.dropPointX = null;
+    this.dropPointZ = null;
+    const dir = this.planeDir.set(Math.cos(ang), 0, Math.sin(ang));
+    this.planeFrom.set(path.ax, path.alt, path.az);
+    this.planeTo.set(path.bx, path.alt, path.bz);
     this.planeT = 0;
     this.plane.position.copy(this.planeFrom);
     this.plane.visible = true;
     this.plane.rotation.set(0, Math.atan2(dir.x, dir.z), 0); // +Z faces travel dir
+    this.aircraft?.update(0, 1);
     this.canJump = false;
 
     // player starts in plane
@@ -854,6 +888,7 @@ export class Game {
     this.vm.setWeapon(this.player.weapon);
     this.setPhase("infil");
     this.planeLoop = audio.startPlaneLoop();
+    this.cabinLoop = audio.startCabinDrone();
     // Ask for pointer lock inside the deploy click gesture; if the browser
     // refuses, PointerControl drops to the drag fallback on its own.
     this.controls.request();
@@ -922,7 +957,7 @@ export class Game {
       this.rainLoop.stop();
       this.rainLoop = null;
     }
-    this.windLoop?.setLevel?.(0.35 + 0.65 * params.rainLevel);
+    this.dropWindLoop?.setLevel?.(0.35 + 0.65 * params.rainLevel);
 
     const changed = kind !== this.weatherKind;
     this.weatherKind = kind;
@@ -2541,15 +2576,36 @@ export class Game {
   private updateMatch(dt: number) {
     // ---------- infil (plane) ----------
     if (this.phase === "infil") {
-      this.planeT += dt;
-      const speed = 58;
-      const total = this.planeFrom.distanceTo(this.planeTo);
-      const k = (this.planeT * speed) / total;
-      this.plane.position.lerpVectors(this.planeFrom, this.planeTo, Math.min(k, 1));
+      const ins = this.insertion;
+      if (!ins) {
+        // Defensive: a phase can only be `infil` with an insertion, but a hot
+        // reload could strand one. Never leave the player stuck in the sky.
+        this.jumpFromPlane();
+        return;
+      }
+      const sample = advanceInsertion(ins, dt);
+      this.planeT = ins.t;
+      this.aircraft?.update(dt, 1);
+      this.plane.position.set(sample.x, sample.y, sample.z);
       this.player.pos.copy(this.plane.position);
-      this.canJump = k > 0.12 && k < 0.95;
-      if (pressed(this.input.justPressed, this.binds, "jump") && this.canJump) this.jumpFromPlane();
-      if (k >= 0.95 && this.phase === "infil") this.jumpFromPlane();
+      const win = jumpWindow(ins.path, ins.t);
+      this.canJump = win.open;
+      if (win.open && !this.insertionHornPlayed) {
+        this.insertionHornPlayed = true;
+        audio.insertionHorn();
+        const target = this.dropPointX !== null && this.dropPointZ !== null
+          ? " — DROP POINT MARKED"
+          : "";
+        this.announce("JUMP WINDOW OPEN", `${bindingHint(this.binds, "jump")} TO JUMP${target}`, "good");
+      }
+      const wantsJump = pressed(this.input.justPressed, this.binds, "jump") && this.canJump;
+      const wantsSkip =
+        pressed(this.input.justPressed, this.binds, "skipCinematic") && canSkip(ins.t);
+      // `autoSkipInsertion` is an opt-in: it jumps at the window, not at t=0, so
+      // the player still sees the aircraft and still chooses a drop point.
+      const autoSkip = this.settings.autoSkipInsertion && win.open;
+      if (wantsSkip) ins.skipped = true;
+      if (wantsJump || wantsSkip || autoSkip || atPathEnd(ins)) this.jumpFromPlane();
       this.updateBots(dt);
       return;
     }
@@ -2686,12 +2742,17 @@ export class Game {
       const dirZ = -Math.cos(p.yaw);
       p.pos.x += (dirX * glide + dirX * fwd * 6 + Math.cos(p.yaw) * strafe * 5) * dt;
       p.pos.z += (dirZ * glide + dirZ * fwd * 6 - Math.sin(p.yaw) * strafe * 5) * dt;
+      // Speed-linked wind: the only cue that says "you are falling fast" without
+      // looking at the HUD.
+      this.dropWindLoop?.setLevel?.(Math.min(1, Math.abs(p.vel.y) / 60));
       if (pressed(this.input.justPressed, this.binds, "jump") || p.pos.y < 120) {
         p.chute = "chute";
         audio.chuteOpen();
         this.emit({ type: "announce", title: "CANOPY DEPLOYED", tone: "info" });
       }
     } else {
+      // Under canopy the rush relaxes to a whisper.
+      this.dropWindLoop?.setLevel?.(0.12);
       p.vel.y = damp(p.vel.y, -6.8, 3, dt);
       const dirX = -Math.sin(p.yaw);
       const dirZ = -Math.cos(p.yaw);
@@ -2702,12 +2763,18 @@ export class Game {
     p.pos.y += p.vel.y * dt;
     const ground = terrainHeight(p.pos.x, p.pos.z);
     if (p.pos.y <= ground + 0.1) {
+      // Impact speed has to be read *before* the velocity is zeroed.
+      const impact = Math.abs(p.vel.y);
       p.pos.y = ground;
       p.chute = "off";
       p.vel.set(0, 0, 0);
       p.grounded = true;
       this.fx.dustKick(p.pos);
       audio.footstep("grass", 1.4);
+      // Hand the descent's arrival to the 5B landing model: the drop is the first
+      // landing of the match and should feel like the rest of them.
+      this.player.landFromDrop(impact, this.playerHooks);
+      if (this.dropWindLoop) { this.dropWindLoop.stop(); this.dropWindLoop = null; }
       this.setPhase("combat");
       this.zone.wall.visible = true;
       this.announce("WEAPONS FREE", "Loot up — the zone is collapsing", "warn");
@@ -2722,12 +2789,27 @@ export class Game {
   }
 
   private jumpFromPlane() {
+    if (this.insertion) this.insertion.jumped = true;
     this.player.chute = "freefall";
     this.player.vel.set(0, -8, 0);
     this.player.pos.copy(this.plane.position);
+    // Head for the chosen drop point: the exit velocity is aimed rather than
+    // dropped straight down, which is what makes the map marker meaningful.
+    if (this.dropPointX !== null && this.dropPointZ !== null) {
+      const dx = this.dropPointX - this.player.pos.x;
+      const dz = this.dropPointZ - this.player.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 1) {
+        this.player.yaw = Math.atan2(-dx, -dz);
+        this.player.vel.x = (dx / d) * 12;
+        this.player.vel.z = (dz / d) * 12;
+      }
+    }
     this.setPhase("drop");
     audio.jumpPlane();
     if (this.planeLoop) { this.planeLoop.stop(); this.planeLoop = null; }
+    if (this.cabinLoop) { this.cabinLoop.stop(); this.cabinLoop = null; }
+    this.dropWindLoop = audio.startWindRush();
     // teammates jump too
     for (const b of this.bots.bots) {
       if (b.friendly) {
@@ -2876,6 +2958,74 @@ export class Game {
     this.spectateTarget = alive.length > 0 ? alive[0] : null;
   }
 
+  /**
+   * Everything the insertion HUD needs, or `null` outside the insertion.
+   *
+   * The read-out is derived, never stored: one clock in `insertion.ts` feeds the
+   * plane, the camera and this object, so they cannot disagree.
+   */
+  private insertionReadout(): InsertionReadout | null {
+    const ins = this.insertion;
+    if (!ins || (this.phase !== "infil" && this.phase !== "drop")) return null;
+    const win = jumpWindow(ins.path, ins.t);
+    const alt = this.phase === "infil" ? altimeter(ins.path, ins.t) : Math.max(0, this.player.pos.y);
+    const spd = this.phase === "infil" ? airspeed(ins.path, ins.t) : Math.abs(this.player.vel.y);
+    let targetDist: number | null = null;
+    if (this.dropPointX !== null && this.dropPointZ !== null) {
+      targetDist = Math.round(
+        Math.hypot(this.dropPointX - this.player.pos.x, this.dropPointZ - this.player.pos.z),
+      );
+    }
+    return {
+      alt: Math.round(alt * 10) / 10,
+      spd: Math.round(spd * 10) / 10,
+      hdg: normaliseDeg(headingOf(ins.path) + (this.phase === "drop" ? (this.player.yaw * 180) / Math.PI : 0)),
+      view: insertionView(ins.t),
+      canJump: win.open,
+      closing: win.closing,
+      windowProgress: win.progress,
+      secondsLeft: Math.round(win.secondsLeft * 10) / 10,
+      targetDist,
+      targetEta: dropEta(alt),
+    };
+  }
+
+  /**
+   * Marks a drop point on the tactical map (task 5D).
+   *
+   * Clamped to the island: a click in the sea would aim the jump at water the
+   * game treats as an instant death plane.
+   */
+  setDropPoint(x: number, z: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    const r = Math.hypot(x, z);
+    const maxR = 520;
+    const k = r > maxR ? maxR / r : 1;
+    this.dropPointX = Math.round(x * k);
+    this.dropPointZ = Math.round(z * k);
+    if (this.insertion) {
+      this.insertion.targetX = this.dropPointX;
+      this.insertion.targetZ = this.dropPointZ;
+    }
+    if (this.phase === "infil" || this.phase === "drop") {
+      const d = Math.round(
+        Math.hypot(this.dropPointX - this.player.pos.x, this.dropPointZ - this.player.pos.z),
+      );
+      this.announce("DROP POINT SET", `${d} m — ${dropEta(Math.max(0, this.player.pos.y)).toFixed(1)}s TO GROUND`, "info");
+      audio.uiClick();
+    }
+  }
+
+  /** Clears the pre-jump marker. */
+  clearDropPoint(): void {
+    this.dropPointX = null;
+    this.dropPointZ = null;
+    if (this.insertion) {
+      this.insertion.targetX = null;
+      this.insertion.targetZ = null;
+    }
+  }
+
   // ============================================================
   // CAMERA
   // ============================================================
@@ -2895,11 +3045,28 @@ export class Game {
     }
 
     if (this.phase === "infil") {
-      // camera at the rear ramp, looking forward over the plane
-      const back = this.camA.set(0, 3.6, -15).applyQuaternion(this.plane.quaternion);
-      this.camera.position.copy(this.plane.position).add(back);
-      this.camera.quaternion.copy(this.plane.quaternion);
-      this.camera.fov = 72;
+      // Three shots, cut by `insertion.ts`: the cabin interior, the ramp, and a
+      // wing view that shows the island scrolling past. The island is the point.
+      const view = insertionView(this.insertion?.t ?? 0);
+      const fwd = this.camB.copy(this.planeDir).setY(0).normalize();
+      if (view === "cabin") {
+        const local = this.camA.set(0, 1.05, -10.5).applyQuaternion(this.plane.quaternion);
+        this.camera.position.copy(this.plane.position).add(local);
+        this.camera.quaternion.copy(this.plane.quaternion);
+        this.camera.fov = damp(this.camera.fov, 76, 3, dt);
+      } else if (view === "ramp") {
+        const local = this.camA.set(0, 3.4, -24).applyQuaternion(this.plane.quaternion);
+        this.camera.position.copy(this.plane.position).add(local);
+        const look = this.camC.copy(this.plane.position).addScaledVector(fwd, 42).setY(this.plane.position.y - 6);
+        this.camera.lookAt(look);
+        this.camera.fov = damp(this.camera.fov, 70, 3, dt);
+      } else {
+        const local = this.camA.set(-16.5, 2.6, -1.5).applyQuaternion(this.plane.quaternion);
+        this.camera.position.copy(this.plane.position).add(local);
+        const look = this.camC.copy(this.plane.position).addScaledVector(fwd, 26);
+        this.camera.lookAt(look);
+        this.camera.fov = damp(this.camera.fov, 64, 3, dt);
+      }
       this.camera.updateProjectionMatrix();
       this.vm.root.visible = false;
       audio.setListener(this.camera.position, 0);
@@ -2955,6 +3122,14 @@ export class Game {
 
     // first person (combat / drop / downed)
     const eye = p.eyePos;
+    // Freefall widens the lens with speed (task 5D); everything else uses the
+    // player's FOV. The warp is capped at +9° in `insertion.ts`.
+    if (this.phase === "drop" && p.chute === "freefall") {
+      const fall = Math.abs(p.vel.y);
+      const warp = freefallFov(this.settings.fov, fall);
+      this.camera.fov = damp(this.camera.fov, warp, 3, dt);
+      this.camera.updateProjectionMatrix();
+    }
     this.camera.position.copy(eye);
     if (p.chute === "chute") this.camera.position.y += 0.4;
     const dip = p.getLandDip();
@@ -3121,6 +3296,10 @@ export class Game {
       cookMax: readout.cookMax,
       smoke: this.smokeAtAim(),
       flash: this.flashT,
+      insertion: this.insertionReadout(),
+      dropPoint: this.dropPointX !== null && this.dropPointZ !== null
+        ? { x: this.dropPointX, z: this.dropPointZ }
+        : null,
       lookMode: this.controls.mode,
       net: this.netActive
         ? { pingMs: this.netPingMs, humans: this.onlineHumans, peers: this.onlinePeers.length }
@@ -3178,6 +3357,22 @@ export class Game {
     const [nx, ny] = toPx(this.zone.toCenter.x, this.zone.toCenter.y);
     ctx.arc(nx, ny, (this.zone.toRadius / 1200) * w, 0, Math.PI * 2);
     ctx.stroke();
+    // pre-jump drop point (task 5D): drawn above the zone rings so it is never
+    // hidden by them, and marked for the same reason 5H pings will be.
+    if (this.dropPointX !== null && this.dropPointZ !== null) {
+      const [dx, dy] = toPx(this.dropPointX, this.dropPointZ);
+      ctx.strokeStyle = "#ffe14a";
+      ctx.lineWidth = big ? 2.5 : 1.5;
+      ctx.beginPath();
+      ctx.arc(dx, dy, big ? 9 : 5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(dx - 13, dy);
+      ctx.lineTo(dx + 13, dy);
+      ctx.moveTo(dx, dy - 13);
+      ctx.lineTo(dx, dy + 13);
+      ctx.stroke();
+    }
     // supply crates
     for (const c of this.loot.crates) {
       if (c.state !== "landed") continue;

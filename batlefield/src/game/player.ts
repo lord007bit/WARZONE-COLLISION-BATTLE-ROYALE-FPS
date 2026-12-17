@@ -1005,6 +1005,17 @@ export class Player {
    * Everything comes from `landingImpact()`, so the two ways to touch the ground
    * (a collider floor and the terrain itself) can never disagree.
    */
+  /**
+   * Public landing entry for a descent the player did not walk into (task 5D).
+   *
+   * The parachute phase moves the player outside `Player.update`, so the 5B
+   * landing model has to be told about the touchdown explicitly — otherwise the
+   * first landing of the match is the only silent one.
+   */
+  landFromDrop(impactSpeed: number, hooks: PlayerHooks): void {
+    this.registerLanding(impactSpeed, hooks);
+  }
+
   private registerLanding(impactSpeed: number, hooks: PlayerHooks): void {
     const impact = landingImpact(impactSpeed);
     this.landDip = impact.dip;

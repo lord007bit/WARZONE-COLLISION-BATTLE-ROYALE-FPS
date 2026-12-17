@@ -858,6 +858,130 @@ export class AudioEngine {
     this.sendToReverb(out, 0.8);
   }
 
+  // ---- Phase 5D: the insertion ----
+
+  /** The jump horn: two low tones over the prop wash, once, when the window opens. */
+  insertionHorn(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.6, 0, 5000, this.ambience ?? undefined);
+    this.tone(196, 0.5, 0.32, out, "sine");
+    this.later(() => this.tone(146, 0.7, 0.3, out, "sine"), 240);
+  }
+
+  /** Distant formation rumble: the other two aircraft, heard through the hull. */
+  formationRumble(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.35, -0.2, 420, this.ambience ?? undefined);
+    this.noise(3.2, 220, "lowpass", 0.42, 3.0, out);
+    this.tone(41, 2.4, 0.22, out, "triangle", 38);
+  }
+
+  /**
+   * Cabin drone: the interior of a transport at cruise.
+   *
+   * Deliberately two layers — a low structural rumble and a filtered prop wash
+   * with a fast tremolo — because a single sine inside a cabin reads as a
+   * synthesiser, not an aircraft. `setLevel` follows airspeed so the montage can
+   * settle as the plane straightens out.
+   */
+  startCabinDrone(): LoopHandle | null {
+    if (!this.ctx) return null;
+    const c = this.ctx;
+    const rumble = c.createOscillator();
+    rumble.type = "sawtooth";
+    rumble.frequency.value = 44;
+    const rumble2 = c.createOscillator();
+    rumble2.type = "triangle";
+    rumble2.frequency.value = 92;
+    const lp = c.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 260;
+    const wash = c.createBufferSource();
+    if (this.noiseBuf) {
+      wash.buffer = this.noiseBuf;
+      wash.loop = true;
+    }
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 420;
+    bp.Q.value = 0.7;
+    const trem = c.createOscillator();
+    trem.frequency.value = 17;
+    const tremGain = c.createGain();
+    tremGain.gain.value = 0.35;
+    const washGain = c.createGain();
+    washGain.gain.value = 0.5;
+    trem.connect(tremGain);
+    tremGain.connect(washGain.gain);
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    g.gain.linearRampToValueAtTime(0.085, c.currentTime + 1.6);
+    rumble.connect(lp);
+    rumble2.connect(lp);
+    lp.connect(g);
+    wash.connect(bp);
+    bp.connect(washGain);
+    washGain.connect(g);
+    g.connect(this.ambience!);
+    rumble.start();
+    rumble2.start();
+    trem.start();
+    if (this.noiseBuf) wash.start();
+    return this.registerLoop(c, g, this.noiseBuf ? [rumble, rumble2, trem, wash] : [rumble, rumble2, trem], {
+      setParam: (key, value) => {
+        if (key === "rpm") {
+          const rpm = clamp(Number.isFinite(value) ? value : 0, 0, 1);
+          lp.frequency.setTargetAtTime(260 + rpm * 260, c.currentTime, 0.2);
+        }
+      },
+      setLevel: (level) => this.rampLevel(c, g, 0.09 * (0.4 + 0.6 * clamp(level, 0, 1)), 0.4),
+    });
+  }
+
+  /**
+   * Wind rush during freefall.
+   *
+   * The bandpass centre follows speed, so the fall "opens up" as the player
+   * accelerates and closes again under canopy. `setLevel` is speed-linked for the
+   * same reason: this is the only cue that tells a falling player how fast they
+   * are going without looking at the HUD.
+   */
+  startWindRush(): LoopHandle | null {
+    if (!this.ctx || !this.noiseBuf) return null;
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 900;
+    bp.Q.value = 0.6;
+    const hp = c.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 220;
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    g.gain.linearRampToValueAtTime(0.11, c.currentTime + 0.6);
+    src.connect(bp);
+    bp.connect(hp);
+    hp.connect(g);
+    g.connect(this.ambience!);
+    src.start();
+    return this.registerLoop(c, g, [src], {
+      setParam: (key, value) => {
+        if (key !== "speed") return;
+        const v = clamp(Number.isFinite(value) ? value : 0, 0, 1);
+        bp.frequency.setTargetAtTime(600 + v * 1900, c.currentTime, 0.15);
+        g.gain.setTargetAtTime(Math.max(0.002, 0.03 + v * 0.14), c.currentTime, 0.2);
+      },
+      setLevel: (level) => {
+        const v = clamp(level, 0, 1);
+        bp.frequency.setTargetAtTime(600 + v * 1900, c.currentTime, 0.25);
+        this.rampLevel(c, g, 0.03 + v * 0.14, 0.25);
+      },
+    });
+  }
+
   chuteOpen(): void {
     if (!this.ctx) return;
     const out = this.chain(0.6, 0, 5000);

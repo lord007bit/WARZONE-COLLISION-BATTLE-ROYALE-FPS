@@ -14,6 +14,25 @@ interface Props {
 
 export default function MapOverlay({ gameRef, onClose, hud }: Props) {
   const cvRef = useRef<HTMLCanvasElement>(null);
+  // The drop point is only choosable before the jump: afterwards the marker is a
+  // record of what was chosen, not a control.
+  const canPick = hud?.phase === "infil" || hud?.phase === "drop";
+
+  /**
+   * Turns a click on the map into a world position.
+   *
+   * `Game.drawMap` maps x/z ∈ [−600, 600] linearly onto the canvas, so the
+   * inverse is exact and stays exact if the canvas is ever resized.
+   */
+  const pick = (ev: React.MouseEvent<HTMLCanvasElement>) => {
+    const g = gameRef.current;
+    const cv = cvRef.current;
+    if (!g || !cv || !canPick) return;
+    const rect = cv.getBoundingClientRect();
+    const px = ((ev.clientX - rect.left) / rect.width) * 1200 - 600;
+    const pz = ((ev.clientY - rect.top) / rect.height) * 1200 - 600;
+    g.setDropPoint(px, pz);
+  };
 
   useEffect(() => {
     let raf = 0;
@@ -51,7 +70,30 @@ export default function MapOverlay({ gameRef, onClose, hud }: Props) {
             <X size={18} />
           </button>
         </div>
-        <canvas ref={cvRef} width={640} height={640} className="block max-w-[78vw] max-h-[72vh]" />
+        <canvas
+          ref={cvRef}
+          width={640}
+          height={640}
+          onClick={pick}
+          className={`block max-w-[78vw] max-h-[72vh] ${canPick ? "cursor-crosshair" : ""}`}
+        />
+        {canPick && (
+          <div className="mt-2 px-1 flex items-center justify-between text-[10px] tracking-wider">
+            <span className="text-white/50">
+              {hud?.dropPoint
+                ? `DROP POINT ${Math.round(hud.dropPoint.x)}, ${Math.round(hud.dropPoint.z)}${
+                    hud.insertion?.targetDist != null ? ` · ${hud.insertion.targetDist} M` : ""
+                  }`
+                : "CLICK THE MAP TO MARK YOUR DROP"}
+            </span>
+            <button
+              onClick={() => gameRef.current?.clearDropPoint()}
+              className="btn-ghost px-2 py-1 text-[10px] pointer-events-auto"
+            >
+              CLEAR
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-5 mt-3 px-1 text-[10px] tracking-wider text-white/50">
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-[#ffe14a] inline-block" /> YOU</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-[#3aff72] inline-block" /> SQUAD</span>

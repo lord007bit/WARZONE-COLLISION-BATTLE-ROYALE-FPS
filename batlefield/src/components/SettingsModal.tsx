@@ -344,6 +344,11 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
               onToggle={() => set("subtitles", !settings.subtitles)}
             />
             <Toggle label="INVERT Y AXIS" on={settings.invertY} onToggle={() => set("invertY", !settings.invertY)} />
+            <Toggle
+              label="AUTO-SKIP INSERTION CINEMATIC"
+              on={settings.autoSkipInsertion}
+              onToggle={() => set("autoSkipInsertion", !settings.autoSkipInsertion)}
+            />
           </Section>
 
           {/* ------------------------------------------------ keybinds */}
