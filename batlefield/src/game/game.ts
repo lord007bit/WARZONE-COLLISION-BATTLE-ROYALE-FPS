@@ -22,6 +22,9 @@ import {
   type PingKind,
   type ScreenMarker,
 } from "@/lib/pings";
+import { CoverField } from "./ai/cover";
+import { PERCEPTION, suppressionSpread, suppress } from "./ai/perception";
+import { SQUAD, type SquadCallout } from "./ai/squads";
 import { contourLines, footprintsFrom, subAreaAt, visibleSubAreas, type ContourLine, type Footprint } from "./cartography";
 import { RenderPipeline, skyKindFor } from "./pipeline";
 import {
@@ -400,6 +403,10 @@ export class Game {
   private netEventSink: ((type: NetEventType, data: Record<string, unknown>) => void) | null = null;
   planeLoop: { stop: () => void } | null = null;
   private rng = mulberry32(Date.now() % 100000);
+  /** 5I: the baked cover field (built once per match, 1 600 points max). */
+  private cover: CoverField | null = null;
+  /** 5I: live squad callouts, oldest first, capped for the HUD. */
+  private squadPings: SquadCallout[] = [];
   private tmpV = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
   private tmpV3 = new THREE.Vector3();
@@ -919,6 +926,10 @@ export class Game {
     this.rng = mulberry32((Date.now() % 1000000) + 7);
     this.loot.spawnAll(this.world, this.rng);
     this.vehicles.spawnAll(this.world);
+    // 5I: bake the cover field once per match from the world's own colliders.
+    // The world does not move, so this is the only time it costs anything.
+    this.cover = CoverField.bake(this.world.colliders);
+    this.squadPings = [];
     this.zone.reset();
     this.zone.wall.visible = false;
     this.bots.clear();
@@ -1357,6 +1368,13 @@ export class Game {
       });
       const def = WEAPONS[w.defId];
       audio.gunshot(def.cls, undefined, w.attachments.muzzle === "suppressor");
+      // 5I: the player's gunfire is information too — bots hear it and turn.
+      this.bots.hearGunshot(
+        origin.x,
+        origin.z,
+        w.attachments.muzzle === "suppressor" ? PERCEPTION.suppressedGunshotRadius : PERCEPTION.gunshotRadius,
+      );
+      this.suppressAlongRay(origin, dir, null);
       const mp = this.vm.getMuzzleWorld(this.tmpV);
       this.fx.muzzle(mp, def.cls === "sniper" || def.cls === "shotgun", true);
       // Brass out of the ejection port, to the shooter's right.
@@ -1417,6 +1435,15 @@ export class Game {
       const origin = bot.eyePos;
       this.resolveShot(origin, dir, bot.weapon, { bot });
       const def = WEAPONS[bot.weapon.defId];
+      // 5I: gunfire carries. Suppressed weapons only reach 60 m, which is the
+      // whole point of putting a suppressor on.
+      const suppressed = bot.weapon.attachments.muzzle === "suppressor";
+      this.bots.hearGunshot(
+        origin.x,
+        origin.z,
+        suppressed ? PERCEPTION.suppressedGunshotRadius : PERCEPTION.gunshotRadius,
+      );
+      this.suppressAlongRay(origin, dir, bot);
       const dist = bot.pos.distanceTo(this.player.pos);
       if (dist < 320) {
         audio.gunshot(def.cls, bot.pos, bot.weapon.attachments.muzzle === "suppressor");
@@ -1430,6 +1457,23 @@ export class Game {
       }
     },
     footstep: (pos) => audio.botFootstep(pos),
+    /**
+     * 5I: an AI frag.
+     *
+     * The tactic layer has already proved the throw is blast-safe, so this only
+     * has to make it look like a throw: a 30° lob from chest height with the
+     * engine's own grenade physics, fuse and blast (5C). Nothing is fabricated
+     * for the AI — bots and players share `spawnGrenade`.
+     */
+    throwGrenade: (bot, target) => {
+      const from = this.tmpV.set(bot.pos.x, bot.pos.y + 1.5, bot.pos.z);
+      const dx = target.x - from.x;
+      const dz = target.z - from.z;
+      const flat = Math.hypot(dx, dz) || 1;
+      const dir = this.tmpV2.set(dx / flat, 0.55, dz / flat).normalize();
+      this.spawnGrenade(from, dir, false, "frag", 0.4);
+      audio.pinPull();
+    },
   };
 
   private resolveShot(
@@ -3026,7 +3070,50 @@ export class Game {
       this.announce("REVIVED", "Back in the fight", "good");
       audio.heal();
     },
+    // ---- 5I: the world knowledge the AI is allowed to use ----
+    cover: this.cover,
+    smoke: this.smoke,
+    onCallout: (bot, callout) => this.raiseSquadCallout(bot, callout),
   };
+
+  /**
+   * 5I: every bot near the line of fire is suppressed, whether or not the round
+   * connects.
+   *
+   * Sampled along the trajectory instead of testing all 60 bots: at 12 m steps
+   * out to 66 m this is five hash probes per shot, and the falloff means a bot
+   * 60 m away is barely disturbed by a burst that is not aimed at it.
+   */
+  private suppressAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, shooter: Bot | null) {
+    const near = this.bots.nearby(origin.x + dir.x * 6, origin.z + dir.z * 6, 22);
+    for (const b of near) {
+      if (b === shooter || !b.alive || b.downed) continue;
+      // Perpendicular distance from the bot to the ray (XZ plane is enough at
+      // these ranges; the flechette spreads are small).
+      const rx = b.pos.x - origin.x;
+      const rz = b.pos.z - origin.z;
+      const along = rx * dir.x + rz * dir.z;
+      if (along < 0 || along > 70) continue;
+      const perp = Math.abs(rx * dir.z - rz * dir.x);
+      if (perp > 3.5) continue;
+      suppress(b.perception, PERCEPTION.suppressionPerHit * (1 - along / 90));
+    }
+  }
+
+  /**
+   * 5I: a squadmate raises a callout.
+   *
+   * The callout is both a HUD row (squad board, always tagged `AI`) and a real
+   * ping on the tactical map — the same 5H marker layer the player uses, with the
+   * bot's own name as the author. Rate-limited per bot by the AI itself.
+   */
+  private raiseSquadCallout(bot: Bot, callout: SquadCallout) {
+    this.squadPings.push(callout);
+    if (this.squadPings.length > 6) this.squadPings.shift();
+    if (!this.squadPings.includes(callout)) return;
+    const ping = createPing(callout.kind, { x: callout.x, y: 0, z: callout.z }, `AI ${bot.name}`, callout.label);
+    addPing(this.pings, ping);
+  }
 
   private acquireTarget(bot: Bot): TargetInfo | null {
     if (this.phase !== "combat") return null;
@@ -3143,6 +3230,20 @@ export class Game {
     });
 
     this.world.update(dt, this.camera.position);
+
+    // ---- 5H/5I shared world state ------------------------------------------
+    // Rain wetness is damped, not switched: twelve seconds of rain reaches ~0.95
+    // and twelve dry seconds bring it back to ~0.05 (`wetness.ts`).
+    this.wetness = stepWetness(this.wetness, dt, this.weatherNow.rainLevel);
+    this.world.setWetness(this.wetness.level);
+    // Pings age on the same clock as everything else, and the oldest is pooled
+    // out by `addPing` when the list is full.
+    stepPings(this.pings, dt);
+    // Squad callouts fade off the squad board after `SQUAD.calloutSeconds`.
+    for (let i = this.squadPings.length - 1; i >= 0; i -= 1) {
+      this.squadPings[i].age += dt;
+      if (this.squadPings[i].age > SQUAD.calloutSeconds) this.squadPings.splice(i, 1);
+    }
     // Living world: birds, dust devils, horizon tracers and thunder. The
     // director owns the envelope; the sky rig owns the light, and the strike is
     // clamped there (`lightningSunBoost`, never an exposure write).
@@ -3914,7 +4015,15 @@ export class Game {
       wanted: this.wanted,
       teammates: this.bots.bots
         .filter((b) => b.friendly)
-        .map((b) => ({ name: b.name, hp: Math.round(b.hp), alive: b.alive, downed: b.downed })),
+        .map((b) => ({
+          name: b.name,
+          hp: Math.round(b.hp),
+          alive: b.alive,
+          downed: b.downed,
+          role: b.role,
+          isAi: true as const,
+        })),
+      squadPings: this.squadPings,
       hitmark: 0,
       headshotMark: false,
       adsZoom: p.adsAmt > 0.5 ? p.adsZoom() : 0,

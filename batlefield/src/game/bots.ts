@@ -10,6 +10,29 @@ import { clamp, damp, angleDamp, pick, mulberry32 } from "./utils";
 import { LootEntity } from "./loot";
 import { SpatialHash } from "./spatial";
 import { SoldierRig, soldierLibrary, uniformIndex, idleAnimation, type SoldierAnimation } from "./soldierRig";
+import {
+  TACTICS,
+  createTactics,
+  nadeSafe,
+  planTactic,
+  stepTactics,
+  type TacticDecision,
+  type TacticInput,
+  type TacticState,
+} from "./ai/tactics";
+import {
+  createPerception,
+  hearShot,
+  memoryFresh,
+  observe,
+  pinned,
+  stepPerception,
+  suppressionSpread,
+  type Perception,
+  type SmokeView,
+} from "./ai/perception";
+import { assignRoles, calloutFor, roleLabel, squadCallout, type SquadCallout, type SquadRole } from "./ai/squads";
+import type { CoverField, CoverPoint } from "./ai/cover";
 
 /**
  * The slice of the world the AI needs.
@@ -59,6 +82,15 @@ export interface TargetInfo {
 export interface BotHooks {
   resolveShot(bot: Bot, dir: THREE.Vector3): void;
   footstep(pos: THREE.Vector3): void;
+  /**
+   * 5I: a bot throws a frag at a world point.
+   *
+   * The AI never spawns a grenade itself — the engine owns the physics, the
+   * fuse and the blast (5C). By the time this is called the tactic layer has
+   * already proved the throw is blast-safe via `nadeSafe`.
+   */
+  throwGrenade?(bot: Bot, target: THREE.Vector3): void;
+
 }
 
 export interface BotSensors {
@@ -69,6 +101,18 @@ export interface BotSensors {
   playerDowned(): boolean;
   playerPos(): THREE.Vector3;
   finishRevivePlayer(): void;
+  /**
+   * 5I: the baked cover field.
+   *
+   * Optional so the benchmark and the soak can run the AI without a world — a
+   * bot with no cover simply fights in the open, which is also the pre-5I
+   * behaviour.
+   */
+  cover?: CoverField | null;
+  /** 5I: the 5C smoke field — the AI obeys the same occlusion the player does. */
+  smoke?: SmokeView | null;
+  /** 5I: squad callouts raised this tick (the engine turns them into pings). */
+  onCallout?: ((bot: Bot, callout: SquadCallout) => void) | null;
 }
 
 const SKILL = [
@@ -174,6 +218,69 @@ export class Bot {
   magAmmo: number;
   everDowned = false;
   deathProcessed = false;
+  /** True once this bot's plates are gone — the tactics layer retreats on it. */
+  armorBroke = false;
+
+  // ---- 5I: the tactical layer ------------------------------------------
+  /** What this bot knows: sight (smoke- and wall-gated), memory, hearing, suppression. */
+  readonly perception: Perception = createPerception();
+  /** Cooldown-gated behaviour state (peek/strafe/suppress/nade/flank/thirdParty). */
+  readonly tactics: TacticState;
+  /** Squad job, re-assigned by `BotManager.update` from the roster. */
+  role: SquadRole = "support";
+  /** Cover point this bot is working from (null = fighting in the open). */
+  cover: CoverPoint | null = null;
+  /**
+   * Reused input record for `planTactic` (5I). Filled in place on every think
+   * tick so the planner never allocates; the field values are overwritten before
+   * each call, never read across ticks.
+   */
+  private readonly tacticInput: TacticInput = {
+    dt: 0,
+    rand: () => 0.5,
+    difficulty: 1,
+    hpFrac: 1,
+    armor: 100,
+    armorBroke: false,
+    hasTarget: false,
+    visible: false,
+    distance: 0,
+    pinned: false,
+    inCover: false,
+    coverAhead: false,
+    heardAge: 0,
+    heardDistance: 0,
+    engaged: false,
+  };
+
+  /** Last tactic decision, applied by `update` until the next think tick. */
+  readonly decision: TacticDecision = {
+    kind: "hold", advance: 0, strafe: 0, crouch: false, fire: false, throwNade: false, speed: 1,
+  };
+  /** Seconds left in a re-plate channel (5I's armour economy). */
+  plateT = 0;
+  /** Cover re-evaluation clock — the world does not move, so this is rare. */
+  private coverT = 0;
+  /** True while hunting a last-known position (no live target). */
+  private hunting = false;
+  /** Seconds since this bot last raised a callout (rate limit for the HUD). */
+  private calloutT = 0;
+  /**
+   * Animation LOD (5I, task 3.3 follow-up): whether the articulated rig is ticked
+   * this frame, and the time it has accumulated while skipped.
+   *
+   * `SoldierRig.update` is the single most expensive thing in the bot pass —
+   * measured at ~3 µs of the ~4.7 µs a bot costs per frame. A rig 200 m away is
+   * a silhouette a few pixels tall, so it is ticked at 20 Hz instead of 60, and
+   * a rig past the 360 m visibility cut is not ticked at all.
+   */
+  animDue = true;
+  private animAcc = 0;
+  /** Obstacle-probe ground reading and its 30 Hz refresh clock (5I). */
+  private probeG = 0;
+  private probeT = 0;
+  /** True when the bot is standing on the cover point it picked (set in `think`). */
+  private inCover = false;
 
   /**
    * The match RNG, retained for the bot's whole life.
@@ -186,6 +293,7 @@ export class Bot {
 
   constructor(name: string, team: number, difficulty: Difficulty, friendly: boolean, rng: () => number) {
     this.rand = rng;
+    this.tactics = createTactics(difficulty);
     this.name = name;
     this.team = team;
     this.difficulty = difficulty;
@@ -208,6 +316,15 @@ export class Bot {
     this.parts = makeSoldier(friendly, rng);
     this.parts.rig.setWeaponClass(WEAPONS[this.weapon.defId].cls);
   }
+
+  /**
+   * Squad views (`ai/squads.ts`) read `x`/`z`; the AI's truth is `pos`.
+   *
+   * Two getters are cheaper than an adapter object per bot per frame, and they
+   * let `assignRoles` mutate `role` on the real bot rather than on a copy.
+   */
+  get x(): number { return this.pos.x; }
+  get z(): number { return this.pos.z; }
 
   get skill() { return SKILL[this.difficulty]; }
   get def() { return WEAPONS[this.weapon.defId]; }
@@ -245,7 +362,10 @@ export class Bot {
     // A broken plate is the loudest thing that happens to a soldier short of
     // dying: the shards ring, the shoulder drops, and for a beat they cannot
     // shoot back. Without the stagger, armour would just be a bigger health bar.
-    if (broke && this.hp > 0) this.flinch = PLATE_FLINCH;
+    if (broke && this.hp > 0) {
+      this.flinch = PLATE_FLINCH;
+      this.armorBroke = true;
+    }
     if (this.hp <= 0) return { died: true, armorBroke: broke };
     return { died: false, armorBroke: broke };
   }
@@ -274,6 +394,16 @@ export class Bot {
 
     // ---------- plate-break stagger (task 5C) ----------
     if (this.flinch > 0) this.flinch = Math.max(0, this.flinch - dt);
+
+    // ---------- 5I: perception and the tactic clock ----------
+    // Perception ages every frame (so suppression bleeds off smoothly); the
+    // *decisions* are taken on the staggered think tick, which is what keeps the
+    // whole layer inside the tick budget.
+    stepPerception(this.perception, dt);
+    if (this.blinded > 0) this.perception.blind = Math.max(this.perception.blind, this.blinded);
+    stepTactics(this.tactics, dt, !this.perception.visible && this.perception.seenOnce);
+    this.calloutT += dt;
+    if (this.coverT > 0) this.coverT = Math.max(0, this.coverT - dt);
 
     // ---------- flash blindness (task 5C) ----------
     // A blinded bot keeps running but cannot acquire, aim or shoot: the smoke
@@ -359,40 +489,67 @@ export class Bot {
         break;
       }
       case "engage": {
-        if (this.target) {
+        if (this.target && this.perception.visible) {
           const t = this.target;
           this.targetYaw = Math.atan2(t.pos.x - this.pos.x, t.pos.z - this.pos.z) + Math.PI;
-          // strafe
-          this.strafeT -= dt;
-          if (this.strafeT <= 0) {
-            this.strafeDir = this.rand() < 0.5 ? -1 : 1;
-            this.strafeT = 0.5 + this.rand() * 0.9;
+          const plan = this.decision;
+          // The strafe direction is the tactic's (a peek leans a specific way for
+          // its whole window); fall back to the old timer when the bot is simply
+          // holding a line.
+          if (plan.strafe !== 0) this.strafeDir = plan.strafe;
+          else {
+            this.strafeT -= dt;
+            if (this.strafeT <= 0) {
+              this.strafeDir = this.rand() < 0.5 ? -1 : 1;
+              this.strafeT = 0.5 + this.rand() * 0.9;
+            }
           }
-          moveSpeed = t.dist > 40 ? 4.8 : 2.6;
-          const away = t.dist < 12 ? -1 : t.dist > 60 && this.def.cls !== "sniper" ? 1 : 0;
-          // compose move dir: strafe perpendicular + approach/back
-          const toT = this.scratchA.subVectors(t.pos, this.pos).normalize();
-          const perp = this.scratchB.set(-toT.z, 0, toT.x).multiplyScalar(this.strafeDir);
-          const mv = this.scratchC.copy(perp).addScaledVector(toT, away * 0.9);
-          this.destination.copy(this.pos).addScaledVector(mv, 6);
-          moveTarget = this.destination;
+          moveSpeed = (t.dist > 40 ? 4.8 : 2.6) * plan.speed;
+          // Crouching behind cover halves the profile *and* the pace: a bot that
+          // peeks should be a smaller target, not a faster one.
+          if (plan.crouch) moveSpeed *= 0.55;
+          if (plan.kind === "hold" && this.cover !== null && !this.inCover) {
+            // 5I: cover discipline. A bot that is holding walks into the baked
+            // cover it picked instead of trading in the open; once it is there
+            // the peek tactic unlocks and it fights from behind something.
+            this.destination.set(this.cover.x, 0, this.cover.z);
+            moveTarget = this.destination;
+            moveSpeed = Math.min(5.6, moveSpeed * 1.2);
+          } else {
+            const away = plan.advance;
+            const toT = this.scratchA.subVectors(t.pos, this.pos).normalize();
+            const perp = this.scratchB.set(-toT.z, 0, toT.x).multiplyScalar(this.strafeDir);
+            const mv = this.scratchC.copy(perp).addScaledVector(toT, away * 0.9);
+            this.destination.copy(this.pos).addScaledVector(mv, 6);
+            moveTarget = this.destination;
+          }
           this.combatFire(dt, hooks);
         } else {
+          // Lost sight: hunt the last known position, never the live one.
+          this.target = null;
           this.state = "rotate";
+          this.hunting = this.perception.seenOnce;
+          this.destination.set(this.perception.lastSeenX, 0, this.perception.lastSeenZ);
         }
         break;
       }
       case "flee": {
         moveTarget = this.destination;
         moveSpeed = 5.6;
-        if (this.stateT > 2.2) { this.state = "heal"; this.healT = 2.6; }
+        if (this.stateT > 2.2) { this.state = "heal"; this.healT = TACTICS.plateSeconds; }
         break;
       }
       case "heal": {
+        // 5I: the "heal" state is the re-plate channel. It restores plates as
+        // well as health, which is what makes a retreating bot come back kitted
+        // instead of limping — and it clears the flag so the retreat can happen
+        // again when the next plate breaks.
         this.healT -= dt;
+        this.plateT = Math.max(0, this.healT);
         if (this.healT <= 0) {
           this.hp = Math.min(this.hp + 55, 100);
           this.armor = Math.min(this.armor + 50, 150);
+          this.armorBroke = false;
           this.state = "rotate";
         }
         break;
@@ -443,6 +600,29 @@ export class Bot {
         this.state = "rotate";
     }
 
+    // ---------- 5I: a grenade the tactics layer planned ----------
+    // Safe by construction (`nadeSafe` runs in `think`), and fired exactly once:
+    // `throwNade` is a one-shot flag, not a state.
+    if (this.decision.throwNade) {
+      this.decision.throwNade = false;
+      if (hooks.throwGrenade && this.perception.seenOnce) {
+        const tx = this.perception.lastSeenX;
+        const tz = this.perception.lastSeenZ;
+        let alliesClear = true;
+        for (const mate of squadmates) {
+          if (mate === this || !mate.alive || mate.downed) continue;
+          if (!nadeSafe({ x: this.pos.x, z: this.pos.z }, { x: tx, z: tz }, [{ x: mate.pos.x, z: mate.pos.z }])) {
+            alliesClear = false;
+            break;
+          }
+        }
+        if (alliesClear) {
+          this.tactics.nades = Math.max(0, this.tactics.nades - 1);
+          hooks.throwGrenade(this, this.scratchA.set(tx, 0, tz));
+        }
+      }
+    }
+
     // ---------- movement ----------
     if (moveTarget && moveSpeed > 0) {
       const dx = moveTarget.x - this.pos.x;
@@ -454,11 +634,18 @@ export class Bot {
         // obstacle check
         const aheadX = this.pos.x + dirX * 1.4;
         const aheadZ = this.pos.z + dirZ * 1.4;
-        const gHere = terrainHeight(this.pos.x, this.pos.z);
-        const gAhead = world.groundHeight(aheadX, aheadZ, this.pos.y + 0.6, 0.6);
+        // The obstacle probe is the only ground query the steering needs, and
+        // terrain height is ~3 µs (two fbm octaves plus a road falloff), so it
+        // runs at 30 Hz and the cached reading steers the two frames between.
+        // A bot covers 18 cm in one frame at full sprint — far below the 60 cm
+        // step the check is looking for.
+        if (this.probeT <= 0) {
+          this.probeT = 0.033;
+          this.probeG = world.groundHeight(aheadX, aheadZ, this.pos.y + 0.6, 0.6);
+        }
         let mx = dirX;
         let mz = dirZ;
-        if (gAhead > this.pos.y + 0.6) {
+        if (this.probeG > this.pos.y + 0.6) {
           // blocked — steer around
           mx = dirX * 0.3 + -dirZ * this.avoidDir;
           mz = dirZ * 0.3 + dirX * this.avoidDir;
@@ -467,7 +654,9 @@ export class Bot {
           this.stuckT += dt;
           if (this.stuckT > 1.2) { this.avoidDir *= -1; this.stuckT = 0; }
         }
-        const surf = gHere < 0.3 ? 0.55 : 1;
+        // Feet in the surf slow a soldier down. `pos.y` is the contact height
+        // resolved last frame — a free read compared with re-sampling the fbm.
+        const surf = this.pos.y < 0.35 ? 0.55 : 1;
         this.pos.x += mx * moveSpeed * surf * dt;
         this.pos.z += mz * moveSpeed * surf * dt;
         this.pos.x = clamp(this.pos.x, -600, 600);
@@ -491,38 +680,114 @@ export class Bot {
     // cleared by the next think tick and would do nothing at all.
     if (this.blinded > 0) return;
 
-    // 1. target acquisition
-    const t = sensors.acquire(this);
-    if (t) {
-      const isNew = !this.target;
-      this.target = t;
-      this.lastSeenPos.copy(t.pos);
-      this.lastSeenT = time;
-      if (isNew) this.reactT = this.skill.reaction * (0.7 + this.rand() * 0.6);
-      // flee logic
-      if (this.hp < 34 && this.rand() < 0.5 && this.state !== "flee" && this.state !== "heal") {
-        this.state = "flee";
-        this.stateT = 0;
-        const away = this.scratchA.subVectors(this.pos, t.pos).normalize();
-        this.destination.copy(this.pos).addScaledVector(away, 40);
-        return;
-      }
-      if (this.state !== "engage" && this.state !== "revive") {
-        this.state = "engage";
-        this.stateT = 0;
-      }
-    } else if (this.target) {
-      if (time - this.lastSeenT > 3.5) {
-        // hunt last seen
-        this.target = null;
-        if (this.state === "engage") {
-          this.state = "rotate";
-          this.destination.copy(this.lastSeenPos);
+    // 1. target acquisition — through 5I perception
+    //
+    // `acquire` already proves line of sight; this adds the two things it cannot
+    // know: whether 5C smoke is in the way, and what this bot *remembers*. The
+    // target object is only ever held while the bot can actually see it, so the
+    // aim solver can never track a position through a wall.
+    const acquired = sensors.acquire(this);
+    if (acquired) {
+      const visible = observe(this.perception, this.eyePos, acquired.pos, 0.16, {
+        range: this.skill.spot,
+        smoke: sensors.smoke ?? null,
+      });
+      if (visible) {
+        const isNew = !this.target;
+        this.target = acquired;
+        this.hunting = false;
+        this.lastSeenPos.copy(acquired.pos);
+        this.lastSeenT = time;
+        if (isNew) this.reactT = this.skill.reaction * (0.7 + this.rand() * 0.6);
+        if (this.state !== "engage" && this.state !== "revive" && this.state !== "heal") {
+          this.state = "engage";
+          this.stateT = 0;
         }
-      } else if (this.state === "engage") {
-        // move toward last seen
-        this.destination.copy(this.lastSeenPos);
+      } else {
+        // Seen the shape, not the soldier: smoke or a flash. Hunt the memory.
+        this.target = null;
+        this.hunting = this.perception.seenOnce;
       }
+    } else {
+      this.perception.visible = false;
+      this.target = null;
+    }
+
+    // Give up a stale hunt: the bot goes back to the map rather than staring at
+    // a wall forever.
+    if (!this.target && this.hunting && !memoryFresh(this.perception)) {
+      this.hunting = false;
+      if (this.state === "engage") this.state = "rotate";
+    }
+
+    // 2. cover: pick the best point near this bot against the last known threat
+    //    (or the zone centre when there is nothing to fight). Re-evaluated at
+    //    1.5 s because the world's geometry does not move.
+    if (sensors.cover && this.coverT <= 0) {
+      this.coverT = 1.5;
+      const threatX = this.hunting || this.target ? this.perception.lastSeenX : this.pos.x + 40;
+      const threatZ = this.hunting || this.target ? this.perception.lastSeenZ : this.pos.z;
+      this.cover = sensors.cover.best(this.pos.x, this.pos.z, { x: threatX, z: threatZ }, this.armorBroke ? "crouch" : "stand", 22);
+    }
+    const inCover = this.cover !== null && Math.hypot(this.cover.x - this.pos.x, this.cover.z - this.pos.z) < 2.5;
+    this.inCover = inCover;
+
+    // 3. the tactic plan for the next window, written straight into the bot's
+    //    own decision object (no allocation on the think tick)
+    const input = this.tacticInput;
+    input.dt = 0.16;
+    input.rand = this.rand;
+    input.difficulty = this.difficulty;
+    input.hpFrac = this.hp / 100;
+    input.armor = this.armor;
+    input.armorBroke = this.armorBroke;
+    input.hasTarget = this.target !== null || this.hunting;
+    input.visible = this.perception.visible;
+    input.distance = this.target ? this.target.dist : this.perception.distance;
+    input.pinned = pinned(this.perception);
+    input.inCover = inCover;
+    input.coverAhead = this.cover !== null && !inCover;
+    input.heardAge = this.perception.heardAge;
+    input.heardDistance = Math.hypot(this.perception.heardX - this.pos.x, this.perception.heardZ - this.pos.z);
+    input.engaged = this.target !== null;
+    const decision = planTactic(this.tactics, input, this.decision);
+    if (decision !== this.decision) {
+      this.decision.kind = decision.kind;
+      this.decision.advance = decision.advance;
+      this.decision.strafe = decision.strafe;
+      this.decision.crouch = decision.crouch;
+      this.decision.fire = decision.fire;
+      this.decision.throwNade = decision.throwNade;
+      this.decision.speed = decision.speed;
+    }
+
+    // 4. survive: a cracked bot breaks contact and re-plates (5I)
+    if (decision.kind === "retreat" && this.state !== "flee" && this.state !== "heal" && this.state !== "revive") {
+      this.state = "flee";
+      this.stateT = 0;
+      const away = this.scratchA.set(this.pos.x - this.perception.lastSeenX, 0, this.pos.z - this.perception.lastSeenZ);
+      if (away.lengthSq() < 1e-4) away.set(this.rand() - 0.5, 0, this.rand() - 0.5);
+      away.normalize();
+      this.destination.copy(this.pos).addScaledVector(away, 26);
+      return;
+    }
+
+    // 5. a callout the squad can act on (always tagged as AI by `squads.ts`)
+    if (sensors.onCallout && this.target && this.calloutT > 2.5) {
+      this.calloutT = 0;
+      sensors.onCallout(this, squadCallout(
+        { id: this.id, name: this.name, x: this.pos.x, z: this.pos.z, role: this.role, alive: this.alive, downed: this.downed, hp: this.hp },
+        calloutFor("engage"),
+        this.perception.lastSeenX,
+        this.perception.lastSeenZ,
+        roleLabel(this.role),
+      ));
+    }
+
+    // hunting movement: walk to the last known position (not to the target)
+    if (!this.target && this.hunting && this.state !== "flee" && this.state !== "heal" && this.state !== "revive") {
+      this.state = "rotate";
+      this.destination.set(this.perception.lastSeenX, 0, this.perception.lastSeenZ);
     }
 
     // friendly squad behavior
@@ -631,6 +896,9 @@ export class Bot {
 
   private combatFire(dt: number, hooks: BotHooks) {
     if (!this.target) return;
+    // 5I: never shoot at a memory. `perception.visible` is false behind a wall,
+    // inside smoke or while flashed — the three ways the AI used to cheat.
+    if (!this.perception.visible) return;
     // Staggered by a plate break: hold the shot. The aim still tracks, so the
     // player wins tempo rather than free damage.
     if (this.flinch > 0) return;
@@ -665,7 +933,8 @@ export class Bot {
       // lead
       const dist = tgt.dist;
       aimPoint.addScaledVector(tgt.vel, dist / 300 * 0.5);
-      const err = this.skill.aimErr * (1 + dist / 120) * (tgt.vel.lengthSq() > 4 ? 1.5 : 1);
+      // Suppression widens the cone: a pinned bot still fires, it just misses.
+      const err = this.skill.aimErr * suppressionSpread(this.perception) * (1 + dist / 120) * (tgt.vel.lengthSq() > 4 ? 1.5 : 1);
       aimPoint.x += (this.rand() - 0.5) * err * dist;
       aimPoint.y += (this.rand() - 0.5) * err * dist * 0.6;
       aimPoint.z += (this.rand() - 0.5) * err * dist;
@@ -702,7 +971,15 @@ export class Bot {
     g.position.copy(this.pos);
     this.yaw = angleDamp(this.yaw, this.targetYaw, 10, dt);
     g.rotation.y = this.yaw;
-    this.parts.rig.update(dt, this.soldierAnimation(speed));
+    if (this.animDue) {
+      // Skipped frames are paid back in one clamped step, so a stride keeps its
+      // wall-clock cadence instead of slowing down at range.
+      const step = Math.min(0.2, this.animAcc + dt);
+      this.animAcc = 0;
+      this.parts.rig.update(step, this.soldierAnimation(speed));
+    } else {
+      this.animAcc = Math.min(0.2, this.animAcc + dt);
+    }
   }
 }
 
@@ -720,6 +997,8 @@ export class BotManager {
   ticksThisFrame = 0;
   /** Bots that skipped their tick because of LOD decimation. */
   decimatedThisFrame = 0;
+  /** Animation-LOD frame counter (0..8), so rig updates spread across frames. */
+  private frame = 0;
   /** Shared "no teammates" array, so a solo bot does not allocate one per frame. */
   private readonly emptyRoster: Bot[] = [];
 
@@ -741,6 +1020,24 @@ export class BotManager {
   /** Bots within `radius` of a point (uses the hash, not a full scan). */
   nearby(x: number, z: number, radius: number, out: Bot[] = this.scratch): Bot[] {
     return this.index.queryRadius(x, z, radius, out);
+  }
+
+  /**
+   * A shot was fired at `(x, z)` (task 5I).
+   *
+   * Broadcast, not queried: every living bot inside `radius` gets a *bearing* on
+   * the noise and nothing else. `radius` is the weapon's audibility (180 m
+   * normally, 60 m suppressed), so silence is a suppressor's real reward.
+   */
+  hearGunshot(x: number, z: number, radius: number): number {
+    let heard = 0;
+    const r = Number.isFinite(radius) && radius > 0 ? radius : 0;
+    if (r === 0) return 0;
+    for (const b of this.bots) {
+      if (!b.alive || b.downed) continue;
+      if (hearShot(b.perception, { x: b.pos.x, z: b.pos.z }, { x, z }, r)) heard += 1;
+    }
+    return heard;
   }
 
   /** Alive bots within `radius`, written into `out`. */
@@ -793,18 +1090,29 @@ export class BotManager {
       if (roster) roster.push(b);
       else this.rosters.set(b.team, [b]);
     }
+    // 5I: squad roles are re-derived from the roster once per frame. It is a
+    // centroid plus two extrema per team, so the cost is a handful of adds.
+    for (const roster of this.rosters.values()) {
+      if (roster.length > 1) assignRoles(roster);
+    }
 
     this.ticksThisFrame = 0;
     this.decimatedThisFrame = 0;
+    this.frame = (this.frame + 1) % 9;
     for (const b of this.bots) {
       const d2 = b.pos.distanceToSquared(camPos);
       // LOD: hide distant, and swap the articulated rig for its two-mesh
       // silhouette past the range where a limb is even a few pixels tall.
-      b.parts.group.visible = d2 < 360 * 360;
+      const visible = d2 < 360 * 360;
+      b.parts.group.visible = visible;
       b.parts.rig.setDetailed(d2 < 90 * 90);
+      // Animation LOD: full rate inside the detailed silhouette ring (90 m,
+      // the same distance the rig swaps to its two-mesh stand-in), 20 Hz out to
+      // the visibility cut, and nothing at all past it (the rig is off screen).
+      b.animDue = visible && (d2 < 90 * 90 || this.frame % 3 === 0);
       if (!b.alive) {
         // Corpses still collapse: the death animation runs without the AI.
-        b.parts.rig.update(dt, b.soldierAnimation(0));
+        if (b.animDue) b.parts.rig.update(dt, b.soldierAnimation(0));
         continue;
       }
 

@@ -69,6 +69,12 @@ import "./suites/locomotion.test";
 import "./suites/landmarks.test";
 import "./suites/ambient.test";
 
+// ---- Phase 5I: the tactical AI ----
+import "./suites/ai-cover.test";
+import "./suites/ai-perception.test";
+import "./suites/ai-tactics.test";
+import "./suites/squad.test";
+
 // ---- Phase 5H: interiors, wetness and the information layer ----
 import "./suites/interiors.test";
 import "./suites/wetness.test";

@@ -594,13 +594,25 @@ export default function Hud(props: Props) {
       <div className="absolute left-4 bottom-4 w-[300px]">
         {hud.teammates.length > 0 && (
           <div className="flex flex-col gap-1 mb-2">
+            {/* Phase 5I: the squad board names every member's job and says, on
+                every row, that the member is a bot. The disclosure is not a
+                tooltip or a footnote — it is a chip in the row. */}
+            <div className="text-[9px] tracking-[0.2em] text-white/35 px-1">SQUAD · AI</div>
             {hud.teammates.map((t) => (
               <div key={t.name} className="panel px-2.5 py-1 flex items-center gap-2 text-[11px]">
                 <span className={`w-1.5 h-1.5 rounded-full ${!t.alive ? "bg-white/25" : t.downed ? "bg-[var(--danger)] pulse-warn" : "bg-[var(--good)]"}`} />
                 <span className={t.alive ? "text-white/85" : "text-white/30 line-through"}>{t.name}</span>
+                <span className="text-[8px] tracking-[0.14em] text-white/40">{t.role.toUpperCase()}</span>
+                <span className="text-[8px] tracking-[0.12em] text-[var(--info)] border border-white/15 px-1">AI</span>
                 {t.alive && <span className="ml-auto text-white/45">{t.downed ? "DOWN" : `${t.hp}`}</span>}
               </div>
             ))}
+            {hud.squadPings.length > 0 && (
+              <div className="text-[9px] tracking-[0.1em] text-white/45 px-1 truncate">
+                {hud.squadPings[hud.squadPings.length - 1].name} · {hud.squadPings[hud.squadPings.length - 1].label} ·{" "}
+                {hud.squadPings[hud.squadPings.length - 1].kind.toUpperCase()}
+              </div>
+            )}
           </div>
         )}
         <div className="panel clip-corner p-3">

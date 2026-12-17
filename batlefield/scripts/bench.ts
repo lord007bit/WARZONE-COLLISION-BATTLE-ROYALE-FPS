@@ -23,6 +23,7 @@ import * as THREE from "three";
 import { Bot, BotManager, type BotHooks, type BotSensors, type BotWorld, type TargetInfo } from "../src/game/bots";
 import { terrainHeight } from "../src/game/world";
 import { SpatialHash, linearQueryRadius } from "../src/game/spatial";
+import { CoverField } from "../src/game/ai/cover";
 import { mulberry32 } from "../src/game/utils";
 
 const BOT_COUNT = 60;
@@ -37,6 +38,15 @@ interface BenchRow {
 }
 
 const rows: BenchRow[] = [];
+
+/**
+ * Budgets this phase promises, filled in by the sections below and reported at
+ * the end. A breach sets the exit code, so `npm run bench` is a gate rather
+ * than a printout (`5I`: 60-bot AI tick ≤ 150 µs, cover query ≤ 8 µs).
+ */
+const budgets: { label: string; actualUs: number; limitUs: number }[] = [];
+/** Keeps query results alive so V8 cannot drop the measured work. */
+let sink = 0;
 
 function fmt(ms: number): string {
   if (ms >= 1) return `${ms.toFixed(2)} ms`;
@@ -284,6 +294,7 @@ console.log("\n=== 60-bot AI tick ===");
 
   resetBots();
   const every = measure("AI tick, no LOD (before)", TICKS, () => runEveryBot(linearAcquire), "60 AI ticks per frame");
+  budgets.push({ label: "60-bot AI tick, no LOD", actualUs: every * 1000, limitUs: 150 });
   console.log(`  ${"no LOD (every bot, before)".padEnd(34)} ${fmt(every).padStart(10)}/tick   60 ticked, 0 decimated`);
 
   resetBots();
@@ -294,6 +305,7 @@ console.log("\n=== 60-bot AI tick ===");
     "camPos inside the 150 m full-rate ring",
   );
   report("LOD, camera in the middle", middle, origin, linearAcquire);
+  budgets.push({ label: "60-bot AI tick, LOD (camera in the middle)", actualUs: middle * 1000, limitUs: 150 });
 
   resetBots();
   const cornerTick = measure(
@@ -303,6 +315,7 @@ console.log("\n=== 60-bot AI tick ===");
     "camPos far from every bot",
   );
   report("LOD, camera in a corner", cornerTick, corner, linearAcquire);
+  budgets.push({ label: "60-bot AI tick, LOD (camera in a corner)", actualUs: cornerTick * 1000, limitUs: 150 });
 
   // Decimation only applies to bots that are *not* engaged, which is the design:
   // a firefight is never down-sampled. Isolate it by removing the acquisition.
@@ -318,6 +331,49 @@ console.log("\n=== 60-bot AI tick ===");
     `  frame budget 16.67 ms at 60 Hz → the busiest measured tick uses ` +
       `${((every / 16.67) * 100).toFixed(1)}% of a frame`,
   );
+}
+
+// ------------------------------------------------------------------
+// 4b. cover field (5I): bake cost and the query budget
+// ------------------------------------------------------------------
+console.log("\n=== 5I cover field ===");
+{
+  const rngC = mulberry32(7);
+  const boxes: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }[] = [];
+  for (let i = 0; i < 420; i++) {
+    const x = (rngC() - 0.5) * 1100;
+    const z = (rngC() - 0.5) * 1100;
+    const w = 2 + rngC() * 9;
+    const d = 2 + rngC() * 9;
+    const h = 1.4 + rngC() * 5;
+    const y = terrainHeight(x, z);
+    boxes.push({ min: { x: x - w / 2, y, z: z - d / 2 }, max: { x: x + w / 2, y: y + h, z: z + d / 2 } });
+  }
+  const bakeStart = process.hrtime.bigint();
+  const field = CoverField.bake(boxes);
+  const bakeMs = Number(process.hrtime.bigint() - bakeStart) / 1e6;
+  console.log(`  baked ${field.size} points from ${boxes.length} boxes in ${bakeMs.toFixed(1)} ms (once per match)`);
+
+  const PROBES = 4000;
+  const xs = new Float64Array(PROBES);
+  const zs = new Float64Array(PROBES);
+  for (let i = 0; i < PROBES; i++) {
+    xs[i] = (rngC() - 0.5) * 1100;
+    zs[i] = (rngC() - 0.5) * 1100;
+  }
+  const threat = { x: 120, z: -80 };
+  const cover = measure(
+    "5I cover query (index + score, 26 m)",
+    PROBES,
+    () => {
+      for (let i = 0; i < PROBES; i++) {
+        const p = field.best(xs[i], zs[i], threat, "stand", 26);
+        sink += p === null ? 0 : p.quality + p.height;
+      }
+    },
+    "one pick per think tick: 60 bots at 1.5 s is 40 queries/s",
+  );
+  budgets.push({ label: "cover query (best-of-26 m)", actualUs: cover * 1000, limitUs: 8 });
 }
 
 // ------------------------------------------------------------------
@@ -339,6 +395,23 @@ console.log("\n=== allocation pressure (approximate, GC-dependent) ===");
 }
 
 // ------------------------------------------------------------------
+// budgets — a breach fails the run
+// ------------------------------------------------------------------
+console.log("\n=== budgets ===");
+let breached = 0;
+for (const b of budgets) {
+  const ok = b.actualUs <= b.limitUs;
+  if (!ok) breached += 1;
+  console.log(
+    `  ${ok ? "PASS" : "FAIL"}  ${b.label.padEnd(44)} ${b.actualUs.toFixed(1).padStart(8)} µs  (limit ${b.limitUs} µs)`,
+  );
+}
+if (breached > 0) {
+  console.log(`  ${breached} budget(s) exceeded`);
+  process.exitCode = 1;
+}
+
+// ------------------------------------------------------------------
 // summary
 // ------------------------------------------------------------------
 console.log("\n=== summary (median of 3 runs) ===");
@@ -346,4 +419,5 @@ for (const row of rows) {
   console.log(`  ${row.label.padEnd(46)} ${fmt(row.perOpMs).padStart(10)}/op  ${row.detail}`);
 }
 manager.clear();
+void sink;
 console.log("\nDone. Re-run after any change to bots/, spatial/, loot/ or world/ and compare.\n");

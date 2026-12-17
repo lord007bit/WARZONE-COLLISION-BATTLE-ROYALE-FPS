@@ -6,6 +6,7 @@ import type { WeatherSetting } from "./weather";
 import type { AdsMode, CalloutKind, ColorblindMode } from "@/lib/accessibility";
 import { defaultKeybinds, type Keybinds } from "@/lib/keybinds";
 import type { PingKind } from "@/lib/pings";
+import type { SquadCallout } from "./ai/squads";
 
 export type GamePhase =
   | "menu"
@@ -224,7 +225,16 @@ export interface HudState {
   selfReviveSeconds: number;
   /** Chain-of-custody counter: "X LEFT" is shouted from three alive onward. */
   finalCircle: boolean;
-  teammates: { name: string; hp: number; alive: boolean; downed: boolean }[];
+  /**
+   * The player's squad.
+   *
+   * `role` and `isAi` are 5I: the squad panel must be able to say what job each
+   * member has *and* that the member is a bot. `isAi` is typed as the literal
+   * `true` so nothing can render a bot without the disclosure.
+   */
+  teammates: { name: string; hp: number; alive: boolean; downed: boolean; role: string; isAi: true }[];
+  /** 5I: squad callouts (always AI-authored), newest last. */
+  squadPings: SquadCallout[];
   hitmark: number; // timestamp of last hitmarker
   headshotMark: boolean;
   adsZoom: number; // 0 none

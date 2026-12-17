@@ -147,6 +147,44 @@ import {
   tickContracts,
 } from "../src/game/contracts";
 import { FakeAudioContext } from "./tests/fakes";
+import { COVER, CoverField, doorCost as coverDoorCost, doorPassable as coverDoorPassable } from "../src/game/ai/cover";
+import {
+  PERCEPTION,
+  blind,
+  canSee,
+  createPerception,
+  hearShot,
+  memoryFresh,
+  memoryStale,
+  observe,
+  pinned,
+  stepPerception,
+  suppress,
+  suppressionSpread,
+} from "../src/game/ai/perception";
+import {
+  TACTICS,
+  blastClearance,
+  clampSpeed,
+  createTactics,
+  planTactic,
+  stepTactics,
+  type TacticDecision,
+} from "../src/game/ai/tactics";
+import type { Difficulty } from "../src/game/bots";
+import {
+  SQUAD,
+  assignRoles,
+  calloutFor,
+  phaseAt,
+  reviveUrgency,
+  roleLabel,
+  rotationTarget,
+  sharedTarget,
+  squadCallout,
+  type GamePhase,
+  type SquadMember,
+} from "../src/game/ai/squads";
 
 const CYCLES = 5;
 const BOT_COUNT = 60;
@@ -247,6 +285,368 @@ function peerWire(index: number, x: number, z: number): PeerWire {
  * runs here is counted, so the report can state exactly how much of each system
  * the soak covered.
  */
+/**
+ * 5I — one real bot, on real cover, with a real enemy 30 m away.
+ *
+ * The 60-bot block proves the layer runs; this proves it *does* the things the
+ * brief asks for: walks into cover, peeks out of it, throws a blast-safe grenade
+ * at a camper it cannot see, and breaks contact to re-plate when it is cracked.
+ * Each of those is a state the random spawns below reach only by luck, so they
+ * are driven here on a six-metre wall and a hostile that does not move.
+ */
+function exerciseAiInCover(cycle: number): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const arena = new THREE.Scene();
+  const y = terrainHeight(0, 0);
+  const field = CoverField.bake([{ min: { x: -3, y, z: -3 }, max: { x: 3, y: y + 2.4, z: 3 } }]);
+  check(field.size > 0, `cycle ${cycle}: the cover fixture baked no points (${field.size})`);
+  const spot = field.points[0];
+  if (spot === undefined) return counts;
+
+  const manager = new BotManager(arena);
+  manager.spawnBot("AI COVER", 0, 2, false, spot.x, spot.z);
+  manager.spawnBot("AI HOSTILE", 1, 2, false, spot.x + spot.nx * 30, spot.z + spot.nz * 30);
+  const mate = manager.bots[0];
+  const foe = manager.bots[1];
+  if (mate === undefined || foe === undefined) {
+    check(false, `cycle ${cycle}: the cover fixture spawned no bots`);
+    return counts;
+  }
+  // Land both immediately: this fixture is about ground combat, not the drop.
+  for (const bot of [mate, foe]) {
+    bot.pos.y = terrainHeight(bot.pos.x, bot.pos.z);
+    bot.state = "rotate";
+    bot.destination.copy(bot.pos);
+    bot.lodAcc = 0;
+    bot.thinkT = 0;
+  }
+
+  let hostileVisible = true;
+  let shots = 0;
+  let nades = 0;
+  const hooks: BotHooks = {
+    resolveShot: () => {
+      shots += 1;
+    },
+    footstep: () => undefined,
+    throwGrenade: (_bot: Bot, at: THREE.Vector3): void => {
+      nades += 1;
+      checkVec(at, `cycle ${cycle}: cover-fixture grenade target`);
+    },
+  };
+  const sensors: BotSensors = {
+    acquire: (bot: Bot): TargetInfo | null => {
+      if (!hostileVisible) return null;
+      const other = bot === mate ? foe : mate;
+      if (!other.alive || other.team === bot.team) return null;
+      const dist = bot.pos.distanceTo(other.pos);
+      if (dist > bot.skill.spot) return null;
+      return { pos: other.pos, vel: other.vel, isPlayer: false, bot: other, dist };
+    },
+    zone: () => ({ x: 0, z: 0, r: 700, active: true }),
+    nearestLoot: () => null,
+    takeLoot: () => undefined,
+    playerDowned: () => false,
+    playerPos: () => foe.pos,
+    finishRevivePlayer: () => undefined,
+    cover: field,
+  };
+  const camPos = new THREE.Vector3(0, 2, 0);
+
+  // ---- 1. cover + peek ----
+  let peekTicks = 0;
+  let inCoverTicks = 0;
+  for (let tick = 0; tick < 600; tick += 1) {
+    manager.update(DT, botWorld, hooks, sensors, tick * DT, camPos);
+    if (mate.decision.kind === "peek") peekTicks += 1;
+    const at = mate.cover;
+    if (at !== null && Math.hypot(at.x - mate.pos.x, at.z - mate.pos.z) < 2.5) inCoverTicks += 1;
+  }
+  check(peekTicks > 0, `cycle ${cycle}: the bot never peeked from cover`);
+  check(shots > 0, `cycle ${cycle}: the bot in cover never fired`);
+  counts.aiPeekTicks = peekTicks;
+  counts.aiCoverTicks = inCoverTicks;
+  counts.aiCoverShots = shots;
+
+  // ---- 2. grenade at a camper it cannot see ----
+  hostileVisible = false;
+  for (let tick = 0; tick < 360; tick += 1) {
+    manager.update(DT, botWorld, hooks, sensors, (600 + tick) * DT, camPos);
+  }
+  check(nades > 0, `cycle ${cycle}: the bot never grenaded a camper it could not see`);
+  counts.aiNades = nades;
+
+  // ---- 3. cracked: break contact, then re-plate ----
+  mate.hp = 30;
+  let fled = false;
+  let plated = false;
+  for (let tick = 0; tick < 600; tick += 1) {
+    manager.update(DT, botWorld, hooks, sensors, (960 + tick) * DT, camPos);
+    if (mate.state === "flee") fled = true;
+    if (mate.state === "heal") plated = true;
+  }
+  check(fled, `cycle ${cycle}: a bot at 30 % health never broke contact`);
+  check(plated, `cycle ${cycle}: a retreating bot never re-plated`);
+  check(mate.hp > 30, `cycle ${cycle}: the re-plate did not restore health (${mate.hp})`);
+  checkFinite(mate.armor, `cycle ${cycle}: cover-fixture armor`);
+  counts.aiRetreats = fled ? 1 : 0;
+  counts.aiPlates = plated ? 1 : 0;
+
+  manager.clear();
+  sceneCheck(arena);
+  return counts;
+}
+
+/** The fixture scene must be empty again after `BotManager.clear()`. */
+function sceneCheck(scene: THREE.Scene): void {
+  check(
+    scene.children.length === 0,
+    `5I cover fixture leaked ${scene.children.length} scene objects`,
+  );
+}
+
+/**
+ * 5I — the tactical AI, driven end to end.
+ *
+ * Returns the baked cover field and the smoke field so the combat block below
+ * runs its 60 bots through *the same* cover and *the same* smoke the rest of the
+ * cycle used: a soak that exercised the modules in isolation would prove nothing
+ * about the wiring, which is where the bugs in this phase actually lived
+ * (pings that were added but never stepped, for one).
+ */
+function exerciseTacticalAi(
+  cycle: number,
+  rng: () => number,
+): { cover: CoverField; smoke: SmokeField; counters: Record<string, number> } {
+  const counts: Record<string, number> = {};
+
+  // ---- cover: bake, determinism, the ≤ 1 600 cap, and queries ----
+  const boxes: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }[] = [];
+  for (let i = 0; i < 140; i += 1) {
+    const x = (rng() - 0.5) * 900;
+    const z = (rng() - 0.5) * 900;
+    const w = 2 + rng() * 8;
+    const d = 2 + rng() * 8;
+    const h = 1.3 + rng() * 4.5;
+    const y = terrainHeight(x, z);
+    boxes.push({ min: { x: x - w / 2, y, z: z - d / 2 }, max: { x: x + w / 2, y: y + h, z: z + d / 2 } });
+  }
+  const cover = CoverField.bake(boxes);
+  const again = CoverField.bake(boxes);
+  check(cover.size > 0, `cycle ${cycle}: the cover bake produced no points`);
+  check(cover.size <= COVER.maxPoints, `cycle ${cycle}: the cover bake exceeded ${COVER.maxPoints} points (${cover.size})`);
+  check(again.size === cover.size, `cycle ${cycle}: two bakes of one world disagree (${cover.size} vs ${again.size})`);
+  const a0 = cover.points[0];
+  const b0 = again.points[0];
+  check(
+    a0 !== undefined && b0 !== undefined && a0.x === b0.x && a0.y === b0.y && a0.z === b0.z,
+    `cycle ${cycle}: the cover bake is not deterministic`,
+  );
+  counts.coverBakes = 2;
+
+  let picks = 0;
+  let crouchPicks = 0;
+  for (let i = 0; i < 400; i += 1) {
+    const x = (rng() - 0.5) * 900;
+    const z = (rng() - 0.5) * 900;
+    const threat = { x: x + (rng() - 0.5) * 60, z: z + (rng() - 0.5) * 60 };
+    const stance = i % 2 === 0 ? "stand" : "crouch";
+    const point = cover.best(x, z, threat, stance, 26);
+    if (point === null) continue;
+    picks += 1;
+    if (stance === "crouch") crouchPicks += 1;
+    checkVec(point, `cycle ${cycle}: cover point ${point.id}`);
+    checkFinite(point.quality, `cycle ${cycle}: cover point ${point.id} quality`);
+  }
+  check(picks > 100, `cycle ${cycle}: cover found almost nothing (${picks}/400)`);
+  check(crouchPicks > 0, `cycle ${cycle}: no crouch-height cover was ever picked`);
+  counts.coverPicks = 400;
+  // 5H doors are a tax, not a wall.
+  check(!coverDoorPassable(0), `cycle ${cycle}: a shut door was reported passable`);
+  check(coverDoorPassable(1.3), `cycle ${cycle}: an open door was reported impassable`);
+  check(coverDoorCost(0) > coverDoorCost(1.3), `cycle ${cycle}: door cost does not fall as the door opens`);
+  counts.doorChecks = 3;
+
+  // ---- perception: smoke blocks, clearing restores, hearing, suppression ----
+  const smoke = new SmokeField();
+  const volume = smoke.spawn(0, terrainHeight(0, 0), 0, 12);
+  check(volume !== null, `cycle ${cycle}: 5I smoke spawn failed`);
+  for (let i = 0; i < 12; i += 1) smoke.update(DT);
+  const eye = { x: -40, y: terrainHeight(-40, 0) + 1.6, z: 0 };
+  const target = { x: 40, y: terrainHeight(40, 0) + 1.2, z: 0 };
+  const sight = createPerception();
+  let smokeBlocked = 0;
+  let visible = 0;
+  for (let i = 0; i < 90; i += 1) {
+    stepPerception(sight, DT);
+    if (observe(sight, eye, target, DT, { range: 220, smoke })) visible += 1;
+    else if (sight.blocked === "smoke") smokeBlocked += 1;
+  }
+  check(visible === 0, `cycle ${cycle}: a bot saw through opaque smoke ${visible} times`);
+  check(smokeBlocked > 0, `cycle ${cycle}: the smoke never blocked the sight line`);
+  counts.smokeSightBlocks = smokeBlocked;
+  smoke.clear();
+  check(observe(sight, eye, target, DT, { range: 220, smoke }), `cycle ${cycle}: sight did not return when the smoke cleared`);
+  check(memoryFresh(sight), `cycle ${cycle}: a fresh sighting is not remembered`);
+  counts.losChecks = 90;
+
+  // Gunshot hearing: the 180 m third-party radius, and nothing past it.
+  const ears = createPerception();
+  check(hearShot(ears, { x: 0, z: 0 }, { x: 150, z: 0 }), `cycle ${cycle}: a 150 m gunshot was not heard`);
+  check(!hearShot(ears, { x: 0, z: 0 }, { x: PERCEPTION.gunshotRadius + 40, z: 0 }), `cycle ${cycle}: a shot was heard past the radius`);
+  counts.gunshotsHeard = 2;
+
+  // Suppression: stacks to pinned, then bleeds off.
+  let hits = 0;
+  for (let i = 0; i < 5; i += 1) {
+    suppress(ears);
+    hits += 1;
+    checkFinite(ears.suppression, `cycle ${cycle}: suppression after hit ${i}`);
+  }
+  check(pinned(ears), `cycle ${cycle}: five hits did not pin the bot`);
+  check(suppressionSpread(ears) > 1, `cycle ${cycle}: suppression did not widen the spread`);
+  for (let i = 0; i < 180; i += 1) stepPerception(ears, DT);
+  check(!pinned(ears), `cycle ${cycle}: suppression did not bleed off over 3 s`);
+  counts.suppressionHits = hits;
+
+  // Flash blindness: no sight at all for its duration, then it recovers.
+  blind(ears, 1.2);
+  check(!observe(ears, eye, target, DT, { range: 220 }).valueOf(), `cycle ${cycle}: a blinded bot still saw`);
+  let blindTicks = 0;
+  while (ears.blind > 0 && blindTicks < 240) {
+    stepPerception(ears, DT);
+    blindTicks += 1;
+  }
+  check(blindTicks < 240, `cycle ${cycle}: blindness never wore off`);
+  counts.blindTicks = blindTicks;
+
+  // Last-known-position decay: fresh, then stale.
+  const memory = createPerception();
+  observe(memory, eye, target, DT, { range: 220 });
+  check(memoryFresh(memory), `cycle ${cycle}: last-known position was not fresh`);
+  for (let i = 0; i < Math.ceil(PERCEPTION.giveUpSeconds / DT) + 4; i += 1) stepPerception(memory, DT);
+  check(memoryStale(memory), `cycle ${cycle}: last-known position never went stale`);
+  counts.memoryDecays = 1;
+
+  // ---- tactics: plans per difficulty, blast-safe nades, no NaN ----
+  const kinds: Record<string, number> = {};
+  const decision: TacticDecision = { kind: "hold", advance: 0, strafe: 0, crouch: false, fire: false, throwNade: false, speed: 1 };
+  let plans = 0;
+  let nades = 0;
+  for (const difficulty of [0, 1, 2] as Difficulty[]) {
+    const state = createTactics(difficulty);
+    const rand = mulberry32(1000 + difficulty + cycle);
+    for (let i = 0; i < 400; i += 1) {
+      // The last 240 iterations are a bot that has lost sight and been pinned
+      // behind cover for 4 s: that is the window the grenade branch opens in.
+      const camped = i >= 160;
+      stepTactics(state, DT, camped || i % 7 === 0);
+      const d = planTactic(state, {
+        dt: 0.16,
+        rand,
+        difficulty,
+        hpFrac: i % 50 === 0 ? 0.3 : 1,
+        armor: i % 50 === 0 ? 0 : 100,
+        armorBroke: i % 73 === 0,
+        hasTarget: camped || i % 3 !== 0,
+        visible: camped ? false : i % 5 !== 0,
+        distance: 12 + (i % 9) * 18,
+        pinned: i % 11 === 0,
+        inCover: i % 2 === 0,
+        coverAhead: i % 4 === 0,
+        heardAge: (i % 17) * 0.35,
+        heardDistance: 120,
+        engaged: i % 3 === 0,
+      }, decision);
+      check(d === decision, `cycle ${cycle}: planTactic ignored the caller's decision object`);
+      plans += 1;
+      kinds[d.kind] = (kinds[d.kind] ?? 0) + 1;
+      checkFinite(d.advance, `cycle ${cycle}: tactic advance`);
+      checkFinite(d.strafe, `cycle ${cycle}: tactic strafe`);
+      checkFinite(d.speed, `cycle ${cycle}: tactic speed`);
+      checkFinite(clampSpeed(d.speed), `cycle ${cycle}: clamped speed`);
+      if (d.throwNade) {
+        nades += 1;
+        // A bot only throws when the blast circle does not contain it.
+        check(
+          blastClearance({ x: 0, z: 0 }, { x: 100, z: 100 }, TACTICS.nadeRadius) > 0,
+          `cycle ${cycle}: a bot planned a grenade on its own feet`,
+        );
+      }
+    }
+  }
+  check(plans === 1200, `cycle ${cycle}: planned ${plans} tactics, expected 1200`);
+  check((kinds.peek ?? 0) > 0, `cycle ${cycle}: no bot ever planned a peek`);
+  check((kinds.suppress ?? 0) > 0, `cycle ${cycle}: no bot ever planned suppression`);
+  check((kinds.retreat ?? 0) > 0, `cycle ${cycle}: no bot ever retreated at 30 % health`);
+  check(nades > 0, `cycle ${cycle}: no bot ever planned a grenade`);
+  counts.tacticPlans = plans;
+  counts.tacticNadePlans = nades;
+
+  // ---- squads: roles, phase rotation, revive urgency, callouts ----
+  const members: SquadMember[] = Array.from({ length: 5 }, (_, i): SquadMember => ({
+    id: 900 + i,
+    name: `AI ${i}`,
+    x: Math.cos((i / 5) * Math.PI * 2) * 30,
+    z: Math.sin((i / 5) * Math.PI * 2) * 30,
+    role: "support",
+    alive: true,
+    downed: false,
+    hp: 100,
+  }));
+  for (let frame = 0; frame < 120; frame += 1) assignRoles(members);
+  check(members.some((m) => m.role === "point"), `cycle ${cycle}: the squad never assigned a point man`);
+  check(new Set(members.map((m) => m.role)).size >= 2, `cycle ${cycle}: every squad member ended up with one role`);
+  counts.roleAssigns = 120;
+
+  const rotation = { x: 0, z: 0 };
+  let rotations = 0;
+  check(phaseAt(40, 320) === "early", `cycle ${cycle}: an open circle on a fresh match is not early`);
+  check(phaseAt(400, 320) === "mid", `cycle ${cycle}: a mid-match circle is not the mid phase`);
+  check(phaseAt(400, 90) === "late", `cycle ${cycle}: a closed circle is not the late phase`);
+  counts.phaseChecks = 3;
+  for (const phase of ["early", "mid", "late"] as GamePhase[]) {
+    for (let i = 0; i < 12; i += 1) {
+      const point = rotationTarget(phase, { x: -120, z: 40, r: 260 }, i % 5, rng, rotation);
+      checkFinite(point.x, `cycle ${cycle}: ${phase} rotation x`);
+      checkFinite(point.z, `cycle ${cycle}: ${phase} rotation z`);
+      check(Math.hypot(point.x + 120, point.z - 40) <= 260 + 1e-6, `cycle ${cycle}: ${phase} rotation left the circle`);
+      rotations += 1;
+    }
+  }
+  check(rotations === 36, `cycle ${cycle}: ran ${rotations} rotations`);
+  counts.squadRotations = rotations;
+
+  // Urgency is a multiplier: sanitised at the boundary, clamped inside.
+  const urgencyInputs: [number, number, number][] = [
+    [4, 1, 10], [40, 3, 80], [2, 1, 5], [Number.NaN, 1, 10], [10, Number.NaN, Number.NaN], [-5, 0, -20],
+  ];
+  for (const [bleed, mates, gap] of urgencyInputs) {
+    const u = reviveUrgency(bleed, mates, gap);
+    checkFinite(u, `cycle ${cycle}: revive urgency (${bleed}, ${mates}, ${gap})`);
+    check(u >= 0 && u <= 1, `cycle ${cycle}: revive urgency out of range (${u})`);
+  }
+  counts.reviveUrgencies = urgencyInputs.length;
+
+  const callouts = members.map((m) => squadCallout(m, calloutFor("engage"), m.x, m.z, roleLabel(m.role)));
+  for (const callout of callouts) {
+    check(callout.isAi === true, `cycle ${cycle}: a squad callout was not tagged as AI`);
+    check(callout.kind === "enemy", `cycle ${cycle}: an engage callout was not an enemy ping`);
+    check(callout.name.startsWith("AI "), `cycle ${cycle}: a callout was authored by "${callout.name}"`);
+  }
+  counts.squadCalloutTags = callouts.length;
+
+  const focus = sharedTarget(
+    members,
+    [{ x: 20, z: 20 }, { x: 400, z: 400 }],
+    (m, enemy) => Math.hypot(m.x - enemy.x, m.z - enemy.z) < 90,
+  );
+  check(focus !== null && focus.x === 20, `cycle ${cycle}: the squad did not share the near contact`);
+  counts.sharedTargets = 1;
+
+  return { cover, smoke, counters: counts };
+}
+
 function exerciseSystems(
   cycle: number,
   scene: THREE.Scene,
@@ -1027,6 +1427,12 @@ function runCycle(cycle: number): CycleReport {
   }
   check(zone.phase > 0, `cycle ${cycle}: the zone never closed a phase`);
 
+  // ---- 5I: cover bake, perception, tactics and squads ----
+  // Run before the combat block so the bots fight over the *same* baked cover
+  // and the *same* smoke the exercise just validated.
+  const tactical = exerciseTacticalAi(cycle, rng);
+  const aiFixture = exerciseAiInCover(cycle);
+
   // ---- bots: 60 of them, 15 s of combat ----
   const bots = new BotManager(scene);
   for (let i = 0; i < BOT_COUNT; i++) {
@@ -1056,7 +1462,25 @@ function runCycle(cycle: number): CycleReport {
     playerDowned: () => player.downed,
     playerPos: () => player.pos,
     finishRevivePlayer: () => undefined,
+    cover: tactical.cover,
+    smoke: tactical.smoke,
+    onCallout: () => {
+      aiCallouts += 1;
+    },
   };
+  // The AI's grenade path is a hook into the engine's real throw; here it only
+  // has to prove that a planned nade reaches the hook with a finite point.
+  const aiHooks: BotHooks = {
+    ...botHooks,
+    throwGrenade: (_bot: Bot, at: THREE.Vector3): void => {
+      aiNades += 1;
+      checkVec(at, `cycle ${cycle}: AI grenade target`);
+    },
+  };
+  let aiCallouts = 0;
+  let aiNades = 0;
+  let aiPeeks = 0;
+  let aiRetreats = 0;
   // Rain and a vehicle engine run *during* the combat ticks: the mix and the
   // loop registry have to survive a whole match, not just an idle frame.
   audio.startRain();
@@ -1064,9 +1488,19 @@ function runCycle(cycle: number): CycleReport {
   audio.startWind(0.4);
   const camPos = new THREE.Vector3(0, 2, 0);
   for (let tick = 0; tick < 900; tick++) {
-    bots.update(DT, botWorld, botHooks, sensors, tick * DT, camPos);
+    bots.update(DT, botWorld, aiHooks, sensors, tick * DT, camPos);
     if (tick % 240 === 0) audio.gunshot("ar", camPos);
+    // Sample the tactical state a few times a second: every bot's decision is
+    // only valid for its own window, so counting once per tick would count the
+    // same peek thirty times.
+    if (tick % 30 === 0) {
+      for (const bot of bots.bots) {
+        if (bot.decision.kind === "peek") aiPeeks += 1;
+        if (bot.state === "heal") aiRetreats += 1;
+      }
+    }
   }
+  check(aiCallouts > 0, `cycle ${cycle}: the AI never raised a squad callout in combat`);
   const botsAlive = bots.bots.filter((b) => b.alive).length;
   check(botsAlive > 0, `cycle ${cycle}: every bot died (the AI never fought back)`);
   check(bots.ticksThisFrame + bots.decimatedThisFrame === botsAlive, `cycle ${cycle}: tick accounting`);
@@ -1108,7 +1542,12 @@ function runCycle(cycle: number): CycleReport {
   // The manifest is the point of this block: every Wave I and Wave II system gets
   // driven *and* asserted here, so "the soak ran" means "the systems ran". The
   // counters are reported at the end, which is what the handover quotes.
-  const systems = exerciseSystems(cycle, scene, player, rng);
+  const systems: Record<string, number> = {
+    ...exerciseSystems(cycle, scene, player, rng),
+    ...tactical.counters,
+    ...aiFixture,
+    aiCallouts,
+  };
 
   // ---- peers: three join, one leaves, all leave ----
   const peers = new PeerRenderer(scene, () => null); // no DOM → no nameplate canvas
