@@ -15,6 +15,13 @@
       "when": 1797485092718,
       "tag": "0001_clammy_excalibur",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797564422427,
+      "tag": "0002_quick_stingray",
+      "breakpoints": true
     }
   ]
 }

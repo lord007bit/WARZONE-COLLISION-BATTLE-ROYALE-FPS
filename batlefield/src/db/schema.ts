@@ -43,6 +43,14 @@ export const profiles = pgTable("profiles", {
   settings: jsonb("settings").$type<Record<string, unknown>>(),
   /** Chosen kits + active slot; validated by `parseLoadouts` before it is written. */
   loadouts: jsonb("loadouts").$type<Record<string, unknown>>(),
+  /**
+   * Medals, daily challenges, perks and the calling card (5L).
+   *
+   * Nullable and defaulted so a pre-5L row is valid as-is; the route validates
+   * with `parseCareerMeta` before writing and `sanitizeCareerMeta` on read, so
+   * the column can only ever hold the exact envelope `toCareerJson` builds.
+   */
+  career: jsonb("career").$type<Record<string, unknown>>(),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });

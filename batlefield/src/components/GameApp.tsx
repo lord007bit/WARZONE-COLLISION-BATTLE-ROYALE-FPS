@@ -25,6 +25,7 @@ import {
   rollUpCareer,
   sanitizeCareer,
   toMatchOutcome,
+  applyXp,
   xpForLevel,
   type CareerProfile,
   type MatchOutcome,
@@ -41,6 +42,24 @@ import {
   type QueuedMatch,
 } from "@/lib/matchQueue";
 import { sanitizeSettings, settingsEqual } from "@/lib/settings";
+import {
+  CAREER_STORAGE_KEY,
+  defaultCareerMeta,
+  parseCareerMeta,
+  sameCareerMeta,
+  sanitizeCareerMeta,
+  toCareerJson,
+  type CareerMeta,
+} from "@/lib/career-meta";
+import {
+  dayKey,
+  medalXp,
+  newlyEarned,
+  recordMatch,
+  type MedalDef,
+  type MedalMatch,
+} from "@/lib/medals";
+import MedalToast from "./MedalToast";
 import { paletteFor } from "@/lib/accessibility";
 import {
   DEFAULT_LOADOUTS,
@@ -89,6 +108,8 @@ export interface HistoryItem {
   kills: number;
   damage: number;
   headshots: number;
+  /** Shot accuracy in percent; 0 when the backend did not record shots. */
+  accuracy: number;
   durationSec: number;
   won: boolean;
   died: boolean;
@@ -110,6 +131,8 @@ const STORAGE = {
   loadouts: "wc_loadouts",
   /** Millisecond timestamp of the last loadouts write the server accepted. */
   loadoutsSyncedAt: "wc_loadouts_synced_at",
+  /** Millisecond timestamp of the last career write the server accepted. */
+  careerSyncedAt: "wc_career_synced_at",
 } as const;
 
 const HISTORY_LIMIT = 8;
@@ -143,6 +166,37 @@ function loadInitialSettings(): SettingsData {
   return sanitizeSettings(raw === null ? null : parseJson(raw));
 }
 
+/** The career blob, repaired from cache; a brand-new device gets today's defaults. */
+function loadInitialCareer(): CareerMeta {
+  const storage = safeStorage();
+  const raw = storage?.getItem(CAREER_STORAGE_KEY) ?? null;
+  return sanitizeCareerMeta(raw === null ? null : parseJson(raw));
+}
+
+/** One finished match in the shape the medal predicates read. */
+function medalMatchFrom(stats: MatchEndStats): MedalMatch {
+  return {
+    placement: stats.placement,
+    totalTeams: stats.totalTeams,
+    kills: stats.kills,
+    damage: stats.damage,
+    headshots: stats.headshots,
+    contracts: stats.contracts,
+    revives: stats.revives,
+    accuracy: stats.accuracy,
+    durationSec: stats.durationSec,
+    won: stats.won,
+    died: stats.died,
+    // The engine reports these three through events rather than the end stats;
+    // zero is the honest default, and the medals that need them stay locked
+    // until a future phase threads them through.
+    bestMultiKill: 0,
+    longestKill: 0,
+    revived: stats.revives > 0,
+    vehicleKill: false,
+  };
+}
+
 function loadInitialLoadouts(): Loadouts {
   const storage = safeStorage();
   const raw = storage?.getItem(STORAGE.loadouts) ?? null;
@@ -168,6 +222,7 @@ function historyItem(mode: string, outcome: MatchOutcome): HistoryItem {
     kills: outcome.kills,
     damage: outcome.damage,
     headshots: outcome.headshots,
+    accuracy: outcome.accuracy,
     durationSec: outcome.durationSec,
     won: outcome.won,
     died: outcome.died,
@@ -240,6 +295,11 @@ function GameShell() {
   const loadoutsRef = useRef<Loadouts>(loadouts);
   const [profile, setProfile] = useState<ProfileState | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  /** 5L career blob: medals, daily board, perks, calling card, unbanked XP. */
+  const [career, setCareer] = useState<CareerMeta>(() => loadInitialCareer());
+  const careerRef = useRef<CareerMeta>(career);
+  /** Medals earned by the match that just ended, for the toast + end screen. */
+  const [newMedals, setNewMedals] = useState<MedalDef[]>([]);
   const [lastMode, setLastMode] = useState<SquadMode>("solo");
   /**
    * Polling multiplayer client. One instance for the whole shell: the ONLINE
@@ -255,6 +315,10 @@ function GameShell() {
   useEffect(() => {
     loadoutsRef.current = loadouts;
   }, [loadouts]);
+
+  useEffect(() => {
+    careerRef.current = career;
+  }, [career]);
 
   // ---------------------------------------------------------------- settings
   /** Applies settings locally (state + cache + engine). Never talks to the API. */
@@ -365,6 +429,119 @@ function GameShell() {
     }
   }, []);
 
+  // ---------------------------------------------------------------- career (5L)
+  /** Applies a career blob locally: state, the refs and the offline cache. */
+  const applyCareer = useCallback((next: CareerMeta) => {
+    careerRef.current = next;
+    setCareer(next);
+    safeStorage()?.setItem(CAREER_STORAGE_KEY, JSON.stringify(toCareerJson(next)));
+  }, []);
+
+  /**
+   * Writes the blob to the profile. The sync stamp only advances when the
+   * server accepted it, so an offline session keeps its medals and its local
+   * copy stays authoritative until it is actually stored.
+   */
+  const pushCareer = useCallback(async (next: CareerMeta) => {
+    const id = profileRef.current?.id;
+    if (!id) return;
+    try {
+      const res = await fetch("/api/profile", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ id, career: toCareerJson(next) }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as ProfilePostResponse;
+      if (data.offline) return;
+      safeStorage()?.setItem(STORAGE.careerSyncedAt, String(Date.now()));
+    } catch {
+      // Offline: the cache stays authoritative and the next award retries.
+    }
+  }, []);
+
+  /**
+   * A career edit from anywhere in the UI (claim a daily, swap a perk, pick a
+   * card). Sanitised, applied, pushed — and any newly *pending* XP is shown on
+   * the local profile immediately so a claim feels paid; the next match banks
+   * it server-side, which is why the total never drifts.
+   */
+  const updateCareer = useCallback(
+    (next: CareerMeta) => {
+      const clean = sanitizeCareerMeta(toCareerJson(next));
+      const gained = Math.max(0, clean.pendingXp - careerRef.current.pendingXp);
+      if (gained > 0) {
+        setProfile((prev) => {
+          if (!prev) return prev;
+          const rolled = applyXp({ level: prev.level, xp: prev.xp }, gained);
+          return { ...prev, level: rolled.level, xp: rolled.xp, xpForLevel: xpForLevel(rolled.level) };
+        });
+      }
+      applyCareer(clean);
+      if (!sameCareerMeta(clean, careerRef.current)) void pushCareer(clean);
+    },
+    [applyCareer, pushCareer],
+  );
+
+  /**
+   * Reconciles the cached blob with the server's, exactly like loadouts: no
+   * cache → server; stale cache → server; newer local copy → local, pushed up.
+   */
+  const hydrateCareer = useCallback(
+    (serverCareer: Record<string, unknown> | null, updatedAt: string) => {
+      const storage = safeStorage();
+      const localRaw = storage?.getItem(CAREER_STORAGE_KEY) ?? null;
+      const local = localRaw === null ? null : sanitizeCareerMeta(parseJson(localRaw));
+      const syncedAt = Number(storage?.getItem(STORAGE.careerSyncedAt) ?? 0);
+      const server = serverCareer === null ? null : sanitizeCareerMeta(serverCareer);
+      const serverTime = Date.parse(updatedAt);
+      const serverIsNewer =
+        server !== null && (local === null || (Number.isFinite(serverTime) && syncedAt < serverTime));
+
+      const next = serverIsNewer && server !== null ? server : local ?? server ?? defaultCareerMeta();
+      applyCareer(next);
+      if (server === null || !sameCareerMeta(next, server)) void pushCareer(next);
+    },
+    [applyCareer, pushCareer],
+  );
+
+  /**
+   * Evaluates the medal table and the daily board against one finished match.
+   *
+   * Medals are *once ever*: `newlyEarned` filters against the blob, so a
+   * replayed match (offline queue, retry) pays nothing. Challenge progress is
+   * the best single match of the day (`recordMatch` takes a max), and the XP it
+   * unlocks is only paid when the player claims it in the career panel.
+   */
+  const awardCareer = useCallback(
+    (stats: MatchEndStats): { earned: MedalDef[]; bonusXp: number; next: CareerMeta } => {
+      const prev = careerRef.current;
+      const match = medalMatchFrom(stats);
+      const earned = newlyEarned(match, prev.medals);
+      const today = dayKey(Date.now());
+      const challenges = recordMatch(prev.challenges, today, match);
+      // Reward XP unbanked so far rides along with this match.
+      const bonusXp = medalXp(earned.map((medal) => medal.id)) + prev.pendingXp;
+      const next: CareerMeta = {
+        ...prev,
+        medals: [...prev.medals, ...earned.map((medal) => medal.id)],
+        challenges,
+        pendingXp: 0,
+      };
+      // A match that beat a previous best changes progress even without a
+      // medal, so compare the per-challenge maxima rather than object identity.
+      const progressChanged =
+        Object.keys(challenges.progress).length !== Object.keys(prev.challenges.progress).length ||
+        Object.entries(challenges.progress).some(([id, value]) => (prev.challenges.progress[id] ?? 0) < value);
+      if (earned.length > 0 || bonusXp > 0 || progressChanged) {
+        applyCareer(next);
+        void pushCareer(next);
+      }
+      return { earned, bonusXp, next };
+    },
+    [applyCareer, pushCareer],
+  );
+
   /** Player edit in the armory: apply locally, then push if it changed. */
   const updateLoadouts = useCallback(
     (next: Loadouts) => {
@@ -465,8 +642,25 @@ function GameShell() {
       if (!current || !game) return;
 
       const mode = game.mode;
-      const outcome = toMatchOutcome(stats);
-      const submission = buildMatchSubmission(current.id, mode, stats, uuid());
+      // Medals and the daily board are settled *before* the POST so the reward
+      // XP rides on this match: one XP path for server and client alike.
+      const award = awardCareer(stats);
+      const settled: MatchEndStats =
+        award.bonusXp > 0
+          ? {
+              ...stats,
+              totalXp: stats.totalXp + award.bonusXp,
+              xpBreakdown: [
+                ...stats.xpBreakdown,
+                { label: `${award.earned.length > 0 ? "MEDALS" : "REWARDS"}`, xp: award.bonusXp },
+              ],
+            }
+          : stats;
+      if (award.earned.length > 0) setNewMedals(award.earned);
+      if (settled !== stats) setEndStats(settled);
+
+      const outcome = toMatchOutcome(settled);
+      const submission = buildMatchSubmission(current.id, mode, settled, uuid());
 
       const settleLocally = (queue: boolean) => {
         applyOutcomeLocally(outcome, mode);
@@ -499,7 +693,7 @@ function GameShell() {
         settleLocally(true);
       }
     },
-    [applyOutcomeLocally, flushQueue],
+    [applyOutcomeLocally, awardCareer, flushQueue],
   );
 
   // ---------------------------------------------------------------- game events
@@ -653,6 +847,7 @@ function GameShell() {
           setHistory(data.history ?? []);
           hydrateSettings(data.profile.settings, data.profile.updatedAt);
           hydrateLoadouts(data.profile.loadouts, data.profile.updatedAt);
+          hydrateCareer(data.profile.career, data.profile.updatedAt);
           void flushQueue();
           return;
         }
@@ -660,11 +855,18 @@ function GameShell() {
         // First run: create the profile with whatever this device already has.
         const initial = loadInitialSettings();
         const initialLoadouts = loadInitialLoadouts();
+        const initialCareer = careerRef.current;
         try {
           await fetch("/api/profile", {
             method: "POST",
             headers: JSON_HEADERS,
-            body: JSON.stringify({ id, callsign, settings: initial, loadouts: initialLoadouts }),
+            body: JSON.stringify({
+              id,
+              callsign,
+              settings: initial,
+              loadouts: initialLoadouts,
+              career: toCareerJson(initialCareer),
+            }),
           });
         } catch {
           // Offline: the profile is created on the next successful contact.
@@ -685,7 +887,7 @@ function GameShell() {
     return () => {
       cancelled = true;
     };
-  }, [applyLoadouts, applySettings, flushQueue, hydrateLoadouts, hydrateSettings]);
+  }, [applyLoadouts, applySettings, flushQueue, hydrateCareer, hydrateLoadouts, hydrateSettings]);
 
   // Replay the queue as soon as the browser reports connectivity.
   useEffect(() => {
@@ -938,6 +1140,8 @@ function GameShell() {
           onChangeLoadouts={updateLoadouts}
           net={net}
           onDeployOnline={deployOnline}
+          career={career}
+          onCareer={updateCareer}
         />
       )}
 
@@ -1045,10 +1249,15 @@ function GameShell() {
         <EndScreen
           stats={endStats}
           profile={profile}
+          career={career}
+          medals={newMedals}
           onLobby={backToLobby}
           onAgain={() => { endOnlineSession(); deploy(lastMode); }}
         />
       )}
+
+      {/* 5L: medals land as toasts over the results, then the list stays there. */}
+      <MedalToast medals={newMedals} onExpire={() => setNewMedals([])} />
 
       {/* SETTINGS */}
       {settingsOpen && (

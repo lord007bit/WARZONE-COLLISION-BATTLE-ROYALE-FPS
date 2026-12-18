@@ -17,6 +17,9 @@ import { audio } from "@/game/audio";
 import Armory from "./Armory";
 import CareerPanel from "./CareerPanel";
 import OnlineLobby from "./OnlineLobby";
+import { CallingCardPlate } from "./CallingCard";
+import { callingCardById, dailyBoard, medalCompletion } from "@/lib/medals";
+import type { CareerMeta } from "@/lib/career-meta";
 
 interface Props {
   profile: ProfileState | null;
@@ -30,6 +33,9 @@ interface Props {
   net: MultiplayerClient;
   /** Deploys into an online room the ONLINE tab has joined. */
   onDeployOnline: (room: RoomWire) => void;
+  /** 5L career blob: medals, dailies, perks, calling card. */
+  career: CareerMeta | null;
+  onCareer: (next: CareerMeta) => void;
 }
 
 const MODES: { id: SquadMode; name: string; icon: typeof User; desc: string; count: string }[] = [
@@ -85,6 +91,8 @@ export default function Lobby({
   onChangeLoadouts,
   net,
   onDeployOnline,
+  career,
+  onCareer,
 }: Props) {
   const [tab, setTab] = useState<Tab>("deploy");
   const [mode, setMode] = useState<SquadMode>("squad");
@@ -98,6 +106,13 @@ export default function Lobby({
   const kitSecondary = WEAPONS[kit.secondary.defId];
   const xpPct = profile ? Math.min(100, Math.round((profile.xp / profile.xpForLevel) * 100)) : 0;
   const kd = profile && profile.deaths > 0 ? (profile.kills / profile.deaths).toFixed(2) : String(profile?.kills ?? 0);
+  // The blob's own day, not `Date.now()`: rendering must be pure, and the blob
+  // is already rolled over to today by `sanitizeCareerMeta` on load and by every
+  // finished match. `dailyBoard` is a pure read of that day's board.
+  const today = career?.challenges.day ?? "";
+  const orders = career ? dailyBoard(career.challenges, today) : [];
+  const completion = career ? medalCompletion(career.medals) : { earned: 0, total: 0, fraction: 0 };
+  const card = career ? callingCardById(career.callingCard) : null;
 
   const startEdit = () => {
     setNameDraft(profile?.callsign ?? "");
@@ -144,10 +159,21 @@ export default function Lobby({
         </div>
         <div className="flex-1 min-h-0">
           {tab === "armory" && (
-            <Armory loadouts={loadouts} level={lvl} onChange={onChangeLoadouts} />
+            <Armory
+              loadouts={loadouts}
+              level={lvl}
+              onChange={onChangeLoadouts}
+              perks={career?.perks ?? []}
+            />
           )}
           {tab === "barracks" && (
-            <CareerPanel profile={profile} history={history} viewerId={profile?.id ?? null} />
+            <CareerPanel
+              profile={profile}
+              history={history}
+              viewerId={profile?.id ?? null}
+              career={career}
+              onCareer={onCareer}
+            />
           )}
           {tab === "online" && (
             <OnlineLobby
@@ -335,6 +361,56 @@ export default function Lobby({
             </div>
           ))}
         </div>
+
+        {/* 5L: identity plate + today's three orders, so the deploy screen
+            answers "who am I and what pays today" without opening BARRACKS. */}
+        {card && career && (
+          <button
+            type="button"
+            onClick={() => { setTab("barracks"); audio.uiCue("click"); }}
+            className="text-left"
+            aria-label="Open career"
+          >
+            <CallingCardPlate
+              card={card}
+              callsign={profile?.callsign ?? "OPERATOR"}
+              rank={`${completion.earned}/${completion.total} MEDALS`}
+            />
+          </button>
+        )}
+
+        {career && (
+          <div className="panel clip-corner p-3">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[10px] tracking-[0.25em] text-white/40 font-semibold">TODAY&apos;S ORDERS</span>
+              <button
+                onClick={() => { setTab("barracks"); audio.uiCue("click"); }}
+                className="text-[9px] tracking-widest text-[var(--hazard)] hover:text-white transition"
+              >
+                CAREER ▸
+              </button>
+            </div>
+            <div className="flex flex-col gap-1">
+              {orders.map((entry) => {
+                const pct = Math.min(100, Math.round((entry.progress / entry.def.target) * 100));
+                return (
+                  <div key={entry.def.id} className="flex items-center gap-2">
+                    <span className="text-[10px] text-white/65 truncate flex-1">{entry.def.name}</span>
+                    <span className="w-16 h-1 bg-white/10 overflow-hidden">
+                      <span
+                        className={`block h-full ${entry.claimed ? "bg-[var(--good)]" : "bg-[var(--hazard)]"}`}
+                        style={{ width: `${entry.claimed ? 100 : pct}%` }}
+                      />
+                    </span>
+                    <span className="text-[9px] tabular-nums text-white/35 w-9 text-right">
+                      {entry.claimed ? "PAID" : `${Math.round(entry.progress)}/${entry.def.target}`}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* active loadout */}
         <button

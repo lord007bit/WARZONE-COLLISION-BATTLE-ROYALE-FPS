@@ -41,6 +41,7 @@ import "./suites/contracts2.test";
 import "./suites/zone-final.test";
 import "./suites/gasmask.test";
 import "./suites/accessibility.test";
+import "./suites/career.test";
 
 // ---- simulation (`src/game/*`) ----
 import "./suites/utils.test";

@@ -21,6 +21,20 @@ import {
 } from "lucide-react";
 import { CAMOS } from "@/game/weaponsData";
 import { camoUnlocked } from "@/lib/loadouts";
+import {
+  CALLING_CARDS,
+  MEDALS,
+  claimChallenges,
+  dailyBoard,
+  medalCompletion,
+  nextMedal,
+  type DailyBoardEntry,
+  type MedalDef,
+} from "@/lib/medals";
+import { PERK_BY_ID, perksByTier, perkStatRows, type PerkDef } from "@/lib/perks";
+import type { CareerMeta } from "@/lib/career-meta";
+import CareerCharts from "./CareerCharts";
+import CallingCard from "./CallingCard";
 import { rankInfo, xpForLevel, MAX_LEVEL } from "@/lib/progression";
 import {
   LEADERBOARD_LIMIT,
@@ -37,7 +51,28 @@ interface Props {
   history: HistoryItem[];
   /** Local operator id, used to highlight the viewer's leaderboard row. */
   viewerId: string | null;
+  /** 5L career blob: medals, dailies, perks, calling card. */
+  career: CareerMeta | null;
+  /** Persists a new blob (local first, then the profile route). */
+  onCareer: (next: CareerMeta) => void;
 }
+
+type CareerTab = "profile" | "medals" | "dailies" | "perks" | "graph";
+
+const TABS: { id: CareerTab; label: string }[] = [
+  { id: "profile", label: "DOSSIER" },
+  { id: "medals", label: "MEDALS" },
+  { id: "dailies", label: "DAILIES" },
+  { id: "perks", label: "PERKS" },
+  { id: "graph", label: "TRENDS" },
+];
+
+const RARITY_TONE: Record<MedalDef["rarity"], string> = {
+  common: "text-[var(--info)] border-[var(--info)]/40",
+  rare: "text-[var(--good)] border-[var(--good)]/40",
+  epic: "text-[var(--hazard)] border-[var(--hazard)]/40",
+  legendary: "text-[var(--danger)] border-[var(--danger)]/40",
+};
 
 /** Stat tiles, in reading order. Values are pre-formatted here, not in JSX. */
 function statTiles(profile: ProfileState | null) {
@@ -63,7 +98,227 @@ function duration(sec: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-export default function CareerPanel({ profile, history, viewerId }: Props) {
+
+// ------------------------------------------------------------ 5L sections
+
+/** MEDALS: every award, locked or held, plus the calling card it buys. */
+function MedalsSection({ career, onCareer }: { career: CareerMeta; onCareer: (next: CareerMeta) => void }) {
+  const held = new Set(career.medals);
+  const completion = medalCompletion(career.medals);
+  const upcoming = nextMedal(career.medals);
+  return (
+    <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1">
+      <div className="panel clip-corner p-3">
+        <div className="flex items-baseline justify-between mb-1.5">
+          <div className="text-[10px] tracking-[0.25em] text-white/40 font-semibold">SERVICE MEDALS</div>
+          <div className="text-[11px] text-white/60 tabular-nums">
+            {completion.earned}/{completion.total}
+          </div>
+        </div>
+        <div className="h-1.5 bg-white/10 overflow-hidden">
+          <div className="h-full bg-[var(--hazard)]" style={{ width: `${Math.round(completion.fraction * 100)}%` }} />
+        </div>
+        <div className="text-[10px] text-white/40 mt-1.5">
+          {upcoming ? `Next: ${upcoming.name} — ${upcoming.desc} (+${upcoming.xp} XP)` : "Every medal earned. Nothing left to prove."}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        {MEDALS.map((medal) => {
+          const owns = held.has(medal.id);
+          return (
+            <div
+              key={medal.id}
+              className={`panel clip-corner px-2.5 py-2 border ${owns ? RARITY_TONE[medal.rarity] : "border-white/5 opacity-55"}`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[9px] tracking-[0.2em] uppercase">{medal.rarity}</span>
+                <span className="text-[10px] tabular-nums text-white/60">+{medal.xp}</span>
+              </div>
+              <div className="font-display text-sm text-white/90 leading-tight mt-0.5">{medal.name}</div>
+              <div className="text-[10px] text-white/45 leading-tight">{medal.desc}</div>
+              <div className="text-[9px] tracking-[0.2em] mt-1 text-white/40">{owns ? "EARNED" : "LOCKED"}</div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="panel clip-corner p-3">
+        <CallingCard
+          medals={career.medals}
+          value={career.callingCard}
+          onChange={(id) => onCareer({ ...career, callingCard: id })}
+        />
+        <div className="text-[9px] text-white/25 mt-2">
+          {CALLING_CARDS.length} cards · unlocked by medals, shown next to your callsign in the lobby.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** DAILIES: today's three challenges, with a claim that pays exactly once. */
+function DailiesSection({ career, onCareer }: { career: CareerMeta; onCareer: (next: CareerMeta) => void }) {
+  // The blob carries the day its board belongs to; rendering reads that, never
+  // the clock (React purity). The clock is read *inside* the claim handler,
+  // where a day that turned over mid-session is detected and rolled over.
+  const today = career.challenges.day;
+  const board: DailyBoardEntry[] = dailyBoard(career.challenges, today);
+  const pending = board.filter((entry) => entry.complete && !entry.claimed).map((entry) => entry.def.id);
+  const claim = () => {
+    // Claims pay against the day the blob belongs to — never against a clock
+    // read during render. `sanitizeCareerMeta` rolls the board over on load and
+    // after every match, and `claimChallenges` refuses any other day, so this is
+    // a pure, double-pay-proof call.
+    const result = claimChallenges(career.challenges, today, pending);
+    if (result.xp <= 0) {
+      audio.uiCue("error");
+      return;
+    }
+    audio.uiCue("confirm");
+    // Claim XP is banked in `pendingXp`: the next match folds it into the
+    // server's `xpGained`, so offline claims are never lost and never paid twice.
+    onCareer({ ...career, challenges: result.state, pendingXp: career.pendingXp + result.xp });
+  };
+  return (
+    <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1">
+      <div className="panel clip-corner p-3">
+        <div className="flex items-baseline justify-between">
+          <div className="text-[10px] tracking-[0.25em] text-white/40 font-semibold">DAILY ORDERS</div>
+          <div className="text-[10px] text-white/35">{today} · resets 00:00 UTC</div>
+        </div>
+        <div className="text-[10px] text-white/40 mt-1">
+          Three objectives a day, drawn deterministically from {`24`} contracts. Progress is the best single
+          match of the day, not the sum — so one strong run beats five quiet ones.
+        </div>
+      </div>
+
+      {board.map((entry) => {
+        const pct = Math.min(100, Math.round((entry.progress / entry.def.target) * 100));
+        return (
+          <div key={entry.def.id} className="panel clip-corner p-3">
+            <div className="flex items-baseline justify-between">
+              <div className="font-display text-sm text-white/90">{entry.def.name}</div>
+              <div className="text-[10px] tracking-[0.2em] text-white/45 uppercase">{entry.def.metric}</div>
+            </div>
+            <div className="flex items-center gap-2 mt-1.5">
+              <div className="flex-1 h-1.5 bg-white/10 overflow-hidden">
+                <div
+                  className={`h-full ${entry.complete ? "bg-[var(--good)]" : "bg-[var(--hazard)]"}`}
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <div className="text-[10px] tabular-nums text-white/55 w-16 text-right">
+                {Math.round(entry.progress)}/{entry.def.target}
+              </div>
+            </div>
+            <div className="flex items-center justify-between mt-1.5">
+              <div className="text-[10px] text-white/40">+{entry.def.xp} XP</div>
+              <div className="text-[9px] tracking-[0.2em]">
+                {entry.claimed ? (
+                  <span className="text-[var(--good)]">CLAIMED</span>
+                ) : entry.complete ? (
+                  <span className="text-[var(--hazard)]">READY</span>
+                ) : (
+                  <span className="text-white/30">IN PROGRESS</span>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })}
+
+      <button
+        type="button"
+        onClick={claim}
+        disabled={pending.length === 0}
+        className="btn-ghost px-3 py-2 text-[10px] tracking-[0.2em] font-semibold disabled:opacity-40"
+      >
+        {pending.length === 0 ? "NOTHING TO CLAIM" : `CLAIM ${pending.length} ORDER${pending.length === 1 ? "" : "S"}`}
+      </button>
+      <div className="text-[10px] text-white/25">
+        Claims are refused for a finished objective you already claimed, for a challenge that is not on
+        today&apos;s board, and for a board from another day. Offline, the claim is stored on this device and
+        synced later — never paid twice.
+      </div>
+    </div>
+  );
+}
+
+/** PERKS: one pick per tier, and the exact numbers the pick moves. */
+function PerksSection({ career, onCareer }: { career: CareerMeta; onCareer: (next: CareerMeta) => void }) {
+  const equipped = new Set(career.perks);
+  const toggle = (perk: PerkDef) => {
+    audio.uiCue("click");
+    if (equipped.has(perk.id)) {
+      onCareer({ ...career, perks: career.perks.filter((id) => id !== perk.id) });
+      return;
+    }
+    // One perk per tier: choosing a second tier-2 perk replaces the first,
+    // which is exactly what `parsePerks` will accept back.
+    const withoutTier = career.perks.filter((id) => PERK_BY_ID[id]?.tier !== perk.tier);
+    onCareer({ ...career, perks: [...withoutTier, perk.id] });
+  };
+  const rows = perkStatRows(career.perks).filter((row) => row.percent === null || row.percent !== 0);
+  return (
+    <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1">
+      <div className="panel clip-corner p-3">
+        <div className="text-[10px] tracking-[0.25em] text-white/40 font-semibold">TACTICAL PERKS</div>
+        <div className="text-[10px] text-white/40 mt-1">
+          Three tiers, one perk from each. Every axis is capped at ±8 %: a loadout is a trade, never a
+          strictly better version of the same soldier.
+        </div>
+      </div>
+      {([1, 2, 3] as const).map((tier) => (
+        <div key={tier} className="flex flex-col gap-1.5">
+          <div className="text-[9px] tracking-[0.28em] text-white/30 font-semibold">TIER {tier}</div>
+          <div className="grid grid-cols-2 gap-2">
+            {perksByTier(tier).map((perk) => {
+              const on = equipped.has(perk.id);
+              return (
+                <button
+                  key={perk.id}
+                  type="button"
+                  onClick={() => toggle(perk)}
+                  aria-pressed={on}
+                  className={`panel clip-corner px-2.5 py-2 text-left transition ${
+                    on ? "border-[var(--hazard)] bg-[var(--hazard)]/10" : "border-white/10 hover:border-white/30"
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-display text-sm text-white/90">{perk.name}</span>
+                    <span className="text-[9px] tracking-[0.2em] text-white/35">{perk.axis}</span>
+                  </div>
+                  <div className="text-[10px] text-[var(--good)]/80 leading-tight">{perk.gain}</div>
+                  <div className="text-[10px] text-[var(--danger)]/70 leading-tight">{perk.cost}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+      <div className="panel clip-corner p-3">
+        <div className="text-[9px] tracking-[0.25em] text-white/40 font-semibold mb-1">YOUR NUMBERS</div>
+        {rows.length === 0 ? (
+          <div className="text-[10px] text-white/30">No perks equipped.</div>
+        ) : (
+          <div className="grid grid-cols-2 gap-x-4">
+            {rows.map((row) => (
+              <div key={row.label} className="flex justify-between text-[10px] py-0.5">
+                <span className="text-white/45 tracking-wider">{row.label}</span>
+                <span className="text-white/80 tabular-nums">
+                  {row.percent === null ? row.note : `${row.percent > 0 ? "+" : ""}${row.percent.toFixed(1)}%`}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function CareerPanel({ profile, history, viewerId, career, onCareer }: Props) {
   const [board, setBoard] = useState<LeaderboardResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -116,8 +371,47 @@ export default function CareerPanel({ profile, history, viewerId }: Props) {
     [board, viewerId],
   );
   const headline = leaderboardHeadline(board, viewerId);
+  const [tab, setTab] = useState<CareerTab>("profile");
+  const meta = career;
 
   return (
+    <div className="flex flex-col gap-2 h-full min-h-0">
+      {/* 5L tab strip: the dossier is one view of a career, not the whole of it. */}
+      <div className="flex items-center gap-1 shrink-0">
+        {TABS.map((entry) => (
+          <button
+            key={entry.id}
+            type="button"
+            onClick={() => {
+              audio.uiCue("click");
+              setTab(entry.id);
+            }}
+            aria-pressed={tab === entry.id}
+            className={[
+              "px-2.5 py-1 text-[9px] tracking-[0.25em] font-semibold border transition",
+              tab === entry.id
+                ? "border-[var(--hazard)] text-[var(--hazard)] bg-[var(--hazard)]/10"
+                : "border-white/10 text-white/45 hover:border-white/30",
+            ].join(" ")}
+          >
+            {entry.label}
+          </button>
+        ))}
+        <div className="ml-auto text-[9px] tracking-[0.2em] text-white/30">
+          {meta ? `${meta.medals.length} MEDALS · ${meta.perks.length} PERKS` : "LOCAL CAREER"}
+        </div>
+      </div>
+
+      {tab === "medals" && meta && <MedalsSection career={meta} onCareer={onCareer} />}
+      {tab === "dailies" && meta && <DailiesSection career={meta} onCareer={onCareer} />}
+      {tab === "perks" && meta && <PerksSection career={meta} onCareer={onCareer} />}
+      {tab === "graph" && (
+        <div className="min-h-0 overflow-y-auto pr-1">
+          <CareerCharts history={history} />
+        </div>
+      )}
+
+      {tab === "profile" && (
     <div className="grid grid-cols-[1fr_1fr] gap-4 h-full min-h-0">
       {/* ============================ LEFT: dossier ============================ */}
       <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1">
@@ -341,6 +635,8 @@ export default function CareerPanel({ profile, history, viewerId }: Props) {
           )}
         </div>
       </div>
+    </div>
+      )}
     </div>
   );
 }

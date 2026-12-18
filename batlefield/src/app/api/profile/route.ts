@@ -30,6 +30,7 @@ import type {
   ProfilePostResponse,
   ProfileWire,
 } from "@/lib/profile";
+import { parseCareerMeta, toCareerJson, type CareerMeta } from "@/lib/career-meta";
 import type { FieldIssue } from "@/lib/validation";
 
 /** Number of recent matches returned alongside the profile. */
@@ -59,6 +60,7 @@ function toWire(row: typeof profiles.$inferSelect): ProfileWire {
     callsign: row.callsign,
     settings: row.settings ?? null,
     loadouts: row.loadouts ?? null,
+    career: row.career ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -217,6 +219,18 @@ export async function POST(req: NextRequest) {
     if (!settingsPatch.ok) reader.add("settings", settingsPatch.error);
   }
 
+  // 5L: medals, dailies, perks and the calling card travel as one blob. Every
+  // field is checked (unknown perk, a claim that is not on that day's board, a
+  // calling card the medals do not unlock) and a bad one is a 400, never a
+  // silent reset of a player's progression.
+  const careerRaw = reader.object("career");
+  let careerPatch: CareerMeta | null = null;
+  if (careerRaw !== null) {
+    const parsed = parseCareerMeta(careerRaw);
+    if (parsed.ok) careerPatch = parsed.value;
+    else for (const issue of parsed.fields) reader.add(issue.field, issue.message);
+  }
+
   // Loadouts are validated as a whole kit: unknown weapons, mods that do not fit
   // the weapon class, unknown finishes and a bad active index are all reported.
   const loadoutsRaw = reader.object("loadouts");
@@ -256,6 +270,7 @@ export async function POST(req: NextRequest) {
         callsign: callsign ?? "OPERATOR",
         settings: toJson(initialSettings),
         loadouts: toLoadoutJson(loadoutsPatch ?? sanitizeLoadouts(DEFAULT_LOADOUTS)),
+        career: careerPatch !== null ? toCareerJson(careerPatch) : undefined,
       });
     } else {
       const current = existing[0];
@@ -269,6 +284,7 @@ export async function POST(req: NextRequest) {
           ...(callsign !== null ? { callsign } : {}),
           ...(mergedSettings !== undefined ? { settings: toJson(mergedSettings) } : {}),
           ...(loadoutsPatch !== null ? { loadouts: toLoadoutJson(loadoutsPatch) } : {}),
+          ...(careerPatch !== null ? { career: toCareerJson(careerPatch) } : {}),
           updatedAt: new Date(),
         })
         .where(eq(profiles.id, id));

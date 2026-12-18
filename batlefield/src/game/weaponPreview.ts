@@ -15,9 +15,22 @@
 //   - the loop runs only while a weapon is set and the document is visible.
 
 import * as THREE from "three";
-import type { WeaponInstance } from "./types";
+import type { AttachSlot, WeaponInstance } from "./types";
 import { WEAPONS } from "./weaponsData";
 import { ViewModel } from "./viewmodel";
+import { damp } from "./utils";
+
+/**
+ * Where the 5L focal zoom points for each mount: a small sideways nudge plus a
+ * zoom factor applied to the framed distance. Tuned against the view model's
+ * proportions (optic rides the top rail, the mag sits under the receiver).
+ */
+const SLOT_FOCUS: Record<AttachSlot, { x: number; y: number; zoom: number }> = {
+  optic: { x: 0, y: 0.06, zoom: 1.75 },
+  muzzle: { x: 0.05, y: 0.02, zoom: 1.55 },
+  mag: { x: 0, y: -0.07, zoom: 1.7 },
+  under: { x: -0.04, y: -0.03, zoom: 1.6 },
+};
 
 export class WeaponPreview {
   private readonly renderer: THREE.WebGLRenderer;
@@ -34,6 +47,14 @@ export class WeaponPreview {
   private pitch = 0.16;
   private autoRotate = true;
   private dragging = false;
+  /**
+   * Camera "dolly" state for the 5L focal zoom. `baseZ` is the framing distance
+   * `setWeapon` picks for the model; a slot focus divides it and nudges the
+   * camera sideways, then `tick` eases towards it so the transition never cuts.
+   */
+  private baseZ = 1.75;
+  private focus: AttachSlot | null = null;
+  private camTarget = { x: 0, y: 0, z: 1.75 };
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
@@ -104,14 +125,32 @@ export class WeaponPreview {
     // Frame from the model's own length: the camera pulls back with the barrel,
     // so the 1.45 m AWM and the 0.4 m P9 both fill the viewport.
     const length = this.vm.weaponLength || maxDim;
-    this.camera.position.z = 0.85 + length * 0.55;
+    this.baseZ = 0.85 + length * 0.55;
+    this.camera.position.z = this.baseZ;
     this.camera.updateProjectionMatrix();
+    // A new weapon re-frames at the same distance, so the dolly target has to
+    // be recomputed or the camera would ease back to the old gun's framing.
+    this.focusSlot(this.focus);
     const target = def?.cls === "pistol" ? 0.55 : 1.15;
     const scale = target / maxDim;
     // Scale to fill the frame, then move the scaled centre onto the pivot:
     // a child's position lives in parent space, so it scales with the model.
     this.vm.gun.scale.setScalar(scale);
     this.vm.gun.position.copy(center).multiplyScalar(-scale);
+  }
+
+  /**
+   * Pushes the camera in on one attachment mount, or back out with `null`.
+   *
+   * The offsets are deliberately small: the point is to *see* the optic or the
+   * magazine, not to lose the weapon. Everything eases in `tick`, so nudging a
+   * slot twice does not snap.
+   */
+  focusSlot(slot: AttachSlot | null): void {
+    if (this.disposed) return;
+    this.focus = slot;
+    const rig = slot ? SLOT_FOCUS[slot] : { x: 0, y: 0, zoom: 1 };
+    this.camTarget = { x: rig.x, y: rig.y, z: this.baseZ / rig.zoom };
   }
 
   setAutoRotate(on: boolean): void {
@@ -141,6 +180,11 @@ export class WeaponPreview {
     this.holder.rotation.order = "YXZ";
     this.holder.rotation.y = this.yaw;
     this.holder.rotation.x = this.pitch;
+    // Frame-rate independent ease towards the dolly target (5L focal zoom).
+    this.camera.position.x = damp(this.camera.position.x, this.camTarget.x, 9, dt);
+    this.camera.position.y = damp(this.camera.position.y, this.camTarget.y, 9, dt);
+    this.camera.position.z = damp(this.camera.position.z, this.camTarget.z, 9, dt);
+    this.camera.lookAt(0, 0, 0);
     this.renderer.render(this.scene, this.camera);
   };
 

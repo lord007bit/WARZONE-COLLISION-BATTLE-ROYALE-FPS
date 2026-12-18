@@ -55,6 +55,24 @@ import {
 } from "../src/game/weather";
 import { composerPlan } from "../src/game/pipeline";
 import {
+  CHALLENGES,
+  MEDALS,
+  claimChallenges,
+  dailyBoard,
+  dailyChallengeIds,
+  dayKey,
+  emptyChallengeState,
+  earnedMedals,
+  medalXp,
+  newlyEarned,
+  recordMatch,
+  type MedalMatch,
+} from "../src/lib/medals";
+import { DEFAULT_PERKS, PERK_CAPS, PERKS, parsePerks, perkEffects, perksByTier, sanitizePerks } from "../src/lib/perks";
+import { defaultCareerMeta, parseCareerMeta, sameCareerMeta, sanitizeCareerMeta, toCareerJson } from "../src/lib/career-meta";
+import { allSeries } from "../src/lib/career-charts";
+import { rangeShot, ttkCurve } from "../src/lib/range";
+import {
   GLASS,
   InteriorSet,
   chainDamage,
@@ -1425,6 +1443,8 @@ function runCycle(cycle: number): CycleReport {
   // ---- 5J: handling, stages, seats, the chase rig and the boats ----
   const vehicle2 = exerciseVehicles2(cycle, scene, vehicleWorld, audio, rng);
   const acoustics = exerciseAcoustics(cycle, audio, rng);
+  // ---- 5L: medals, the daily board, perks and the armory readout ----
+  const career = exerciseCareer(cycle);
 
   // ---- zone ----
   const zone = new Zone(scene, rng);
@@ -1558,6 +1578,7 @@ function runCycle(cycle: number): CycleReport {
     ...exerciseSystems(cycle, scene, player, rng),
     ...vehicle2,
     ...acoustics,
+    ...career,
     ...tactical.counters,
     ...aiFixture,
     aiCallouts,
@@ -1970,6 +1991,164 @@ function exerciseVehicles2(
     scene.children.length === sceneBefore,
     `${tag}: 5J kept ${scene.children.length - sceneBefore} objects in the scene after dispose`,
   );
+  return counts;
+}
+
+
+/**
+ * 5L fixtures: medals, the daily board, perks, the blob and the range.
+ *
+ * Every number here is derived from the seeded stream, so a cycle's medal set is
+ * the same on every run — which is what lets the report compare `careerMedals`
+ * across the five lifecycles. The block asserts the *rules*, not the totals:
+ * paid once, max-not-sum, capped effects, lossless blob, engine-equal ballistics.
+ */
+function exerciseCareer(cycle: number): Record<string, number> {
+  // Its own stream: drawing from the shared one would shift every later fixture
+  // (the AI callout block is sensitive to exactly that), and a soak must be a
+  // pure function of its seeds.
+  const rng = mulberry32(0x5c0de ^ (cycle * 0x9e3779b1));
+  const counts: Record<string, number> = {
+    careerMatches: 0,
+    careerMedals: 0,
+    careerClaims: 0,
+    careerPerkBuilds: 0,
+    careerBlobRoundTrips: 0,
+    careerRollovers: 0,
+    careerRangeChecks: 0,
+    careerChartPoints: 0,
+  };
+  const tag = `cycle ${cycle}`;
+  // A fixed clock per cycle: no `Date.now()` in a soak, ever.
+  const now = Date.UTC(2026, 11, 17 + cycle, 12, 0, 0);
+  const day = dayKey(now);
+
+  // ---- one full, deterministic match ----
+  const match: MedalMatch = {
+    placement: 1 + Math.floor(rng() * 4),
+    totalTeams: 15,
+    kills: 4 + Math.floor(rng() * 8),
+    damage: 600 + Math.floor(rng() * 1400),
+    headshots: Math.floor(rng() * 6),
+    contracts: Math.floor(rng() * 5),
+    revives: Math.floor(rng() * 4),
+    accuracy: 20 + Math.floor(rng() * 70),
+    durationSec: 240 + Math.floor(rng() * 800),
+    won: false,
+    died: rng() > 0.5,
+    bestMultiKill: Math.floor(rng() * 5),
+    longestKill: 20 + Math.floor(rng() * 160),
+    revived: rng() > 0.5,
+    vehicleKill: rng() > 0.5,
+  };
+  match.won = match.placement === 1;
+  checkFinite(match.kills, `${tag}: career match kills`);
+  counts.careerMatches += 1;
+
+  // ---- medals: earned, paid once, priced by rarity ----
+  const earned = earnedMedals(match);
+  counts.careerMedals += earned.length;
+  check(earned.length <= MEDALS.length, `${tag}: more medals than exist`);
+  for (const id of earned) {
+    check(MEDALS.some((m) => m.id === id), `${tag}: unknown medal ${id}`);
+  }
+  const xp = medalXp(earned);
+  checkFinite(xp, `${tag}: medal XP`);
+  check(newlyEarned(match, earned).length === 0, `${tag}: a replayed match paid ${newlyEarned(match, earned).length} medals`);
+  check(newlyEarned(match, earned.slice(0, Math.max(0, earned.length - 1))).length === 1, `${tag}: a partially held set did not pay exactly the missing medal`);
+
+  // ---- the daily board: deterministic, max-not-sum, claim-once ----
+  const board = dailyChallengeIds(day);
+  check(board.length === 3, `${tag}: the daily board has ${board.length} entries`);
+  check(board.join(",") === dailyChallengeIds(day).join(","), `${tag}: the daily board is not deterministic`);
+  let state = emptyChallengeState(day);
+  const strong: MedalMatch = { ...match, kills: 30, damage: 5000, headshots: 12, accuracy: 99, durationSec: 1800 };
+  state = recordMatch(state, day, strong);
+  const afterStrong = { ...state.progress };
+  state = recordMatch(state, day, { ...match, kills: 1, damage: 10, headshots: 0, accuracy: 1, durationSec: 30 });
+  for (const id of board) {
+    check((state.progress[id] ?? 0) >= (afterStrong[id] ?? 0), `${tag}: a weaker follow-up lowered ${id}`);
+    const def = CHALLENGES.find((c) => c.id === id);
+    if (def) check((state.progress[id] ?? 0) <= def.target, `${tag}: ${id} exceeded its target`);
+  }
+  const claimIds = dailyBoard(state, day).filter((entry) => entry.complete).map((entry) => entry.def.id);
+  const first = claimChallenges(state, day, claimIds);
+  const second = claimChallenges(first.state, day, claimIds);
+  check(second.xp === 0, `${tag}: a replayed claim paid ${second.xp} XP`);
+  checkFinite(first.xp, `${tag}: claim XP`);
+  counts.careerClaims += first.claimed.length;
+
+  // ---- perks: one per tier, every axis inside its cap ----
+  for (const tier of [1, 2, 3] as const) {
+    const options = perksByTier(tier);
+    check(options.length > 0, `${tag}: tier ${tier} is empty`);
+    const pick = options[Math.floor(rng() * options.length)];
+    check(parsePerks([pick.id]).ok, `${tag}: ${pick.id} failed its own parse`);
+  }
+  const spread = sanitizePerks([PERKS[0].id, PERKS[4].id, PERKS[8].id]);
+  const effects = perkEffects(spread);
+  for (const [axis, value] of Object.entries(effects)) {
+    if (typeof value !== "number") continue;
+    checkFinite(value, `${tag}: perk axis ${axis}`);
+    const cap = (PERK_CAPS as Record<string, { min: number; max: number }>)[axis];
+    if (cap) check(value >= cap.min - 1e-9 && value <= cap.max + 1e-9, `${tag}: ${axis} = ${value} escaped its cap`);
+  }
+  check(parsePerks([PERKS[0].id, PERKS[1].id]).ok === false, `${tag}: two perks from one tier were accepted`);
+  check(DEFAULT_PERKS.length === 3, `${tag}: the default loadout is not three perks`);
+  counts.careerPerkBuilds += spread.length;
+
+  // ---- the blob: strict in, lenient out, lossless through JSON ----
+  const meta = { ...defaultCareerMeta(now), medals: earned, challenges: first.state, perks: spread, pendingXp: 250 };
+  const json = toCareerJson(meta);
+  const parsed = parseCareerMeta(JSON.parse(JSON.stringify(json)), now);
+  check(parsed.ok, `${tag}: a valid blob was refused: ${JSON.stringify(parsed.fields)}`);
+  check(sameCareerMeta(parsed.value, meta), `${tag}: the blob did not survive a JSON round-trip`);
+  check(sanitizeCareerMeta(null, now).challenges.day === day, `${tag}: a NULL legacy row did not hydrate to today`);
+  counts.careerBlobRoundTrips += 1;
+
+  // ---- a stale board rolls over instead of paying yesterday ----
+  const stale = { ...json, challenges: { day: dayKey(now - 86_400_000), claimed: [], progress: {} } };
+  const rolled = sanitizeCareerMeta(stale, now);
+  check(rolled.challenges.day === day, `${tag}: a stale board did not roll over`);
+  check(rolled.challenges.claimed.length === 0, `${tag}: a rolled board kept yesterday's claims`);
+  counts.careerRollovers += 1;
+
+  // ---- the range readout equals the ballistics, at every sampled distance ----
+  const defIds = ["m4", "ak", "awm", "saiga", "vector"];
+  for (const defId of defIds) {
+    for (const distance of [10, 50, 120, 200]) {
+      const shot = rangeShot({ defId, distance, headshot: false });
+      checkFinite(shot.damage, `${tag}: ${defId} damage @ ${distance} m`);
+      checkFinite(shot.ttk, `${tag}: ${defId} ttk @ ${distance} m`);
+      check(shot.shotsToKill >= 1 && shot.ttk >= 0, `${tag}: ${defId} impossible readout @ ${distance} m`);
+      check(shot.falloff > 0 && shot.falloff <= 1.000001, `${tag}: ${defId} falloff ${shot.falloff}`);
+      counts.careerRangeChecks += 1;
+    }
+    check(ttkCurve(defId, false).every((p) => Number.isFinite(p.ttk)), `${tag}: ${defId} TTK curve has a NaN`);
+  }
+
+  // ---- charts: five matches of history, no NaN in any series ----
+  const history = [0, 1, 2, 3, 4].map((i) => ({
+    placement: 1 + ((cycle * 7 + i) % 15),
+    totalTeams: 15,
+    kills: (cycle + i) % 11,
+    damage: 100 * ((cycle + i) % 12),
+    headshots: (cycle + i) % 6,
+    accuracy: (cycle * 13 + i * 7) % 100,
+    won: (cycle + i) % 5 === 0,
+    died: (cycle + i) % 3 === 0,
+    durationSec: 120 + 60 * i,
+    createdAt: `2026-12-${String(10 + i).padStart(2, "0")}T10:00:00.000Z`,
+  }));
+  for (const series of allSeries(history)) {
+    for (const point of series.points) {
+      checkFinite(point.value, `${tag}: ${series.id} value`);
+      checkFinite(point.x, `${tag}: ${series.id} x`);
+      checkFinite(point.y, `${tag}: ${series.id} y`);
+      counts.careerChartPoints += 1;
+    }
+    check(!series.path.includes("NaN"), `${tag}: ${series.id} path contains NaN`);
+  }
   return counts;
 }
 

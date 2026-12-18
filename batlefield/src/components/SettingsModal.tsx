@@ -296,6 +296,23 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
               format={(v) => `${Math.round(v * 100)}%`}
               onChange={(v) => set("volumeAmbience", v)}
             />
+            {/* 5L: the synthesized UI kit is five sounds, and a player should be
+                able to hear all five through the same buses the menus use. */}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[10px] tracking-[0.2em] text-white/40">UI CUE KIT</span>
+              <div className="flex gap-1">
+                {(["hover", "click", "confirm", "back", "error"] as const).map((cue) => (
+                  <button
+                    key={cue}
+                    onClick={() => audio.uiCue(cue)}
+                    className="btn-ghost px-2 py-1 text-[9px] tracking-wider font-semibold uppercase"
+                    aria-label={`Play the ${cue} cue`}
+                  >
+                    {cue}
+                  </button>
+                ))}
+              </div>
+            </div>
           </Section>
 
           {/* ------------------------------------------------ accessibility */}

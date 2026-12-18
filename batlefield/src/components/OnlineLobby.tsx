@@ -46,6 +46,9 @@ const MODES: { id: SquadMode; label: string }[] = [
 ];
 
 const ROOM_POLL_MS = 1500;
+/** Drop countdown: three seconds, one tick a second (5L). */
+const COUNTDOWN_FROM = 3;
+const COUNTDOWN_TICK_MS = 1000;
 const LIST_REFRESH_MS = 6000;
 
 export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: Props) {
@@ -57,6 +60,9 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
   const [mode, setMode] = useState<SquadMode>("squad");
   const [copied, setCopied] = useState(false);
   const [loadingRooms, setLoadingRooms] = useState(true);
+  /** Host-side drop countdown, in seconds; `null` when idle. */
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const countdownTimer = useRef<number | null>(null);
   const deployed = useRef(false);
   const mounted = useRef(true);
 
@@ -170,7 +176,7 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
   }, [client, playerId, room]);
 
   const start = useCallback(async () => {
-    audio.uiClick();
+    audio.uiCue("confirm");
     setBusy("start");
     try {
       const started = await client.start();
@@ -190,12 +196,50 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code);
+      audio.uiCue("confirm");
       setCopied(true);
       setTimeout(() => { if (mounted.current) setCopied(false); }, 1600);
     } catch {
+      // Clipboard permission denied: the code is on screen and selectable.
+      audio.uiCue("error");
       setCopied(false);
     }
   }, [room]);
+
+  /**
+   * Host drop countdown (5L).
+   *
+   * Three audible ticks and then `start()` — the same three-second beat the
+   * offline deploy button uses, so the two paths feel like one game. Ticks are
+   * cleared on unmount and can never fire twice: the interval is owned here and
+   * `countdown !== null` is the latch.
+   */
+  const beginCountdown = useCallback(() => {
+    if (countdown !== null) return;
+    audio.uiCue("confirm");
+    let n = COUNTDOWN_FROM;
+    setCountdown(n);
+    countdownTimer.current = window.setInterval(() => {
+      n -= 1;
+      if (n > 0) {
+        audio.uiCue("click");
+        if (mounted.current) setCountdown(n);
+        return;
+      }
+      if (countdownTimer.current !== null) window.clearInterval(countdownTimer.current);
+      countdownTimer.current = null;
+      if (!mounted.current) return;
+      setCountdown(null);
+      void start();
+    }, COUNTDOWN_TICK_MS);
+  }, [countdown, start]);
+
+  useEffect(() => {
+    return () => {
+      if (countdownTimer.current !== null) window.clearInterval(countdownTimer.current);
+      countdownTimer.current = null;
+    };
+  }, []);
 
   /* ------------------------------- rendering ---------------------------- */
 
@@ -251,7 +295,8 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
           <div className="mt-3 flex items-center gap-2">
             <button
               onClick={() => void toggleReady()}
-              className={`clip-corner px-4 py-2 text-[11px] tracking-[0.2em] font-semibold flex items-center gap-2 ${
+              disabled={countdown !== null}
+              className={`clip-corner px-4 py-2 text-[11px] tracking-[0.2em] font-semibold flex items-center gap-2 disabled:opacity-60 ${
                 me?.ready ? "bg-[var(--good)] text-black" : "btn-ghost text-white/70"
               }`}
             >
@@ -259,11 +304,23 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
             </button>
             {isHost ? (
               <button
-                onClick={() => void start()}
-                disabled={!readiness.canStart || busy === "start"}
+                onClick={beginCountdown}
+                disabled={!readiness.canStart || busy === "start" || countdown !== null}
                 className="btn-deploy clip-corner px-5 py-2 text-sm flex items-center gap-2 disabled:opacity-40"
               >
-                {busy === "start" ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />} START MATCH
+                {busy === "start" ? (
+                  <>
+                    <Loader2 size={14} className="animate-spin" /> INSERTING
+                  </>
+                ) : countdown !== null ? (
+                  <>
+                    <Play size={14} /> DROP IN {countdown}
+                  </>
+                ) : (
+                  <>
+                    <Play size={14} /> START MATCH
+                  </>
+                )}
               </button>
             ) : (
               <div className="text-[10px] tracking-widest text-white/40">
@@ -271,6 +328,11 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
               </div>
             )}
           </div>
+          {countdown !== null && (
+            <div className="text-[10px] tracking-[0.25em] text-[var(--hazard)] mt-1.5">
+              DROP IMMINENT · {countdown}
+            </div>
+          )}
           {!readiness.canStart && isHost && (
             <div className="text-[10px] text-white/35 mt-1.5">
               Everyone in the room must READY up before the drop.
