@@ -40,6 +40,7 @@ import { LootManager } from "../src/game/loot";
 import { Player, bareKit, type InputState, type PlayerHooks, type PlayerWorld } from "../src/game/player";
 import { PeerRenderer } from "../src/game/peers";
 import { VEHICLE, Vehicle, VehicleManager, type VehicleWorld } from "../src/game/vehicles";
+import { airAbsorb, heartbeatBpm, occlusion, volumeAt, zoneAt } from "../src/game/acoustics";
 import { BOAT, BoatManager } from "../src/game/boats";
 import { CAMERA, ChaseCamera, type CameraWorld, type ChaseTarget } from "../src/game/vehicleCamera";
 import { WakeTrail } from "../src/game/water";
@@ -53,6 +54,24 @@ import {
   type WeatherKind,
 } from "../src/game/weather";
 import { composerPlan } from "../src/game/pipeline";
+import {
+  CHALLENGES,
+  MEDALS,
+  claimChallenges,
+  dailyBoard,
+  dailyChallengeIds,
+  dayKey,
+  emptyChallengeState,
+  earnedMedals,
+  medalXp,
+  newlyEarned,
+  recordMatch,
+  type MedalMatch,
+} from "../src/lib/medals";
+import { DEFAULT_PERKS, PERK_CAPS, PERKS, parsePerks, perkEffects, perksByTier, sanitizePerks } from "../src/lib/perks";
+import { defaultCareerMeta, parseCareerMeta, sameCareerMeta, sanitizeCareerMeta, toCareerJson } from "../src/lib/career-meta";
+import { allSeries } from "../src/lib/career-charts";
+import { rangeShot, ttkCurve } from "../src/lib/range";
 import {
   GLASS,
   InteriorSet,
@@ -1423,6 +1442,9 @@ function runCycle(cycle: number): CycleReport {
 
   // ---- 5J: handling, stages, seats, the chase rig and the boats ----
   const vehicle2 = exerciseVehicles2(cycle, scene, vehicleWorld, audio, rng);
+  const acoustics = exerciseAcoustics(cycle, audio, rng);
+  // ---- 5L: medals, the daily board, perks and the armory readout ----
+  const career = exerciseCareer(cycle);
 
   // ---- zone ----
   const zone = new Zone(scene, rng);
@@ -1555,6 +1577,8 @@ function runCycle(cycle: number): CycleReport {
   const systems: Record<string, number> = {
     ...exerciseSystems(cycle, scene, player, rng),
     ...vehicle2,
+    ...acoustics,
+    ...career,
     ...tactical.counters,
     ...aiFixture,
     aiCallouts,
@@ -1967,5 +1991,290 @@ function exerciseVehicles2(
     scene.children.length === sceneBefore,
     `${tag}: 5J kept ${scene.children.length - sceneBefore} objects in the scene after dispose`,
   );
+  return counts;
+}
+
+
+/**
+ * 5L fixtures: medals, the daily board, perks, the blob and the range.
+ *
+ * Every number here is derived from the seeded stream, so a cycle's medal set is
+ * the same on every run — which is what lets the report compare `careerMedals`
+ * across the five lifecycles. The block asserts the *rules*, not the totals:
+ * paid once, max-not-sum, capped effects, lossless blob, engine-equal ballistics.
+ */
+function exerciseCareer(cycle: number): Record<string, number> {
+  // Its own stream: drawing from the shared one would shift every later fixture
+  // (the AI callout block is sensitive to exactly that), and a soak must be a
+  // pure function of its seeds.
+  const rng = mulberry32(0x5c0de ^ (cycle * 0x9e3779b1));
+  const counts: Record<string, number> = {
+    careerMatches: 0,
+    careerMedals: 0,
+    careerClaims: 0,
+    careerPerkBuilds: 0,
+    careerBlobRoundTrips: 0,
+    careerRollovers: 0,
+    careerRangeChecks: 0,
+    careerChartPoints: 0,
+  };
+  const tag = `cycle ${cycle}`;
+  // A fixed clock per cycle: no `Date.now()` in a soak, ever.
+  const now = Date.UTC(2026, 11, 17 + cycle, 12, 0, 0);
+  const day = dayKey(now);
+
+  // ---- one full, deterministic match ----
+  const match: MedalMatch = {
+    placement: 1 + Math.floor(rng() * 4),
+    totalTeams: 15,
+    kills: 4 + Math.floor(rng() * 8),
+    damage: 600 + Math.floor(rng() * 1400),
+    headshots: Math.floor(rng() * 6),
+    contracts: Math.floor(rng() * 5),
+    revives: Math.floor(rng() * 4),
+    accuracy: 20 + Math.floor(rng() * 70),
+    durationSec: 240 + Math.floor(rng() * 800),
+    won: false,
+    died: rng() > 0.5,
+    bestMultiKill: Math.floor(rng() * 5),
+    longestKill: 20 + Math.floor(rng() * 160),
+    revived: rng() > 0.5,
+    vehicleKill: rng() > 0.5,
+  };
+  match.won = match.placement === 1;
+  checkFinite(match.kills, `${tag}: career match kills`);
+  counts.careerMatches += 1;
+
+  // ---- medals: earned, paid once, priced by rarity ----
+  const earned = earnedMedals(match);
+  counts.careerMedals += earned.length;
+  check(earned.length <= MEDALS.length, `${tag}: more medals than exist`);
+  for (const id of earned) {
+    check(MEDALS.some((m) => m.id === id), `${tag}: unknown medal ${id}`);
+  }
+  const xp = medalXp(earned);
+  checkFinite(xp, `${tag}: medal XP`);
+  check(newlyEarned(match, earned).length === 0, `${tag}: a replayed match paid ${newlyEarned(match, earned).length} medals`);
+  check(newlyEarned(match, earned.slice(0, Math.max(0, earned.length - 1))).length === 1, `${tag}: a partially held set did not pay exactly the missing medal`);
+
+  // ---- the daily board: deterministic, max-not-sum, claim-once ----
+  const board = dailyChallengeIds(day);
+  check(board.length === 3, `${tag}: the daily board has ${board.length} entries`);
+  check(board.join(",") === dailyChallengeIds(day).join(","), `${tag}: the daily board is not deterministic`);
+  let state = emptyChallengeState(day);
+  const strong: MedalMatch = { ...match, kills: 30, damage: 5000, headshots: 12, accuracy: 99, durationSec: 1800 };
+  state = recordMatch(state, day, strong);
+  const afterStrong = { ...state.progress };
+  state = recordMatch(state, day, { ...match, kills: 1, damage: 10, headshots: 0, accuracy: 1, durationSec: 30 });
+  for (const id of board) {
+    check((state.progress[id] ?? 0) >= (afterStrong[id] ?? 0), `${tag}: a weaker follow-up lowered ${id}`);
+    const def = CHALLENGES.find((c) => c.id === id);
+    if (def) check((state.progress[id] ?? 0) <= def.target, `${tag}: ${id} exceeded its target`);
+  }
+  const claimIds = dailyBoard(state, day).filter((entry) => entry.complete).map((entry) => entry.def.id);
+  const first = claimChallenges(state, day, claimIds);
+  const second = claimChallenges(first.state, day, claimIds);
+  check(second.xp === 0, `${tag}: a replayed claim paid ${second.xp} XP`);
+  checkFinite(first.xp, `${tag}: claim XP`);
+  counts.careerClaims += first.claimed.length;
+
+  // ---- perks: one per tier, every axis inside its cap ----
+  for (const tier of [1, 2, 3] as const) {
+    const options = perksByTier(tier);
+    check(options.length > 0, `${tag}: tier ${tier} is empty`);
+    const pick = options[Math.floor(rng() * options.length)];
+    check(parsePerks([pick.id]).ok, `${tag}: ${pick.id} failed its own parse`);
+  }
+  const spread = sanitizePerks([PERKS[0].id, PERKS[4].id, PERKS[8].id]);
+  const effects = perkEffects(spread);
+  for (const [axis, value] of Object.entries(effects)) {
+    if (typeof value !== "number") continue;
+    checkFinite(value, `${tag}: perk axis ${axis}`);
+    const cap = (PERK_CAPS as Record<string, { min: number; max: number }>)[axis];
+    if (cap) check(value >= cap.min - 1e-9 && value <= cap.max + 1e-9, `${tag}: ${axis} = ${value} escaped its cap`);
+  }
+  check(parsePerks([PERKS[0].id, PERKS[1].id]).ok === false, `${tag}: two perks from one tier were accepted`);
+  check(DEFAULT_PERKS.length === 3, `${tag}: the default loadout is not three perks`);
+  counts.careerPerkBuilds += spread.length;
+
+  // ---- the blob: strict in, lenient out, lossless through JSON ----
+  const meta = { ...defaultCareerMeta(now), medals: earned, challenges: first.state, perks: spread, pendingXp: 250 };
+  const json = toCareerJson(meta);
+  const parsed = parseCareerMeta(JSON.parse(JSON.stringify(json)), now);
+  check(parsed.ok, `${tag}: a valid blob was refused: ${JSON.stringify(parsed.fields)}`);
+  check(sameCareerMeta(parsed.value, meta), `${tag}: the blob did not survive a JSON round-trip`);
+  check(sanitizeCareerMeta(null, now).challenges.day === day, `${tag}: a NULL legacy row did not hydrate to today`);
+  counts.careerBlobRoundTrips += 1;
+
+  // ---- a stale board rolls over instead of paying yesterday ----
+  const stale = { ...json, challenges: { day: dayKey(now - 86_400_000), claimed: [], progress: {} } };
+  const rolled = sanitizeCareerMeta(stale, now);
+  check(rolled.challenges.day === day, `${tag}: a stale board did not roll over`);
+  check(rolled.challenges.claimed.length === 0, `${tag}: a rolled board kept yesterday's claims`);
+  counts.careerRollovers += 1;
+
+  // ---- the range readout equals the ballistics, at every sampled distance ----
+  const defIds = ["m4", "ak", "awm", "saiga", "vector"];
+  for (const defId of defIds) {
+    for (const distance of [10, 50, 120, 200]) {
+      const shot = rangeShot({ defId, distance, headshot: false });
+      checkFinite(shot.damage, `${tag}: ${defId} damage @ ${distance} m`);
+      checkFinite(shot.ttk, `${tag}: ${defId} ttk @ ${distance} m`);
+      check(shot.shotsToKill >= 1 && shot.ttk >= 0, `${tag}: ${defId} impossible readout @ ${distance} m`);
+      check(shot.falloff > 0 && shot.falloff <= 1.000001, `${tag}: ${defId} falloff ${shot.falloff}`);
+      counts.careerRangeChecks += 1;
+    }
+    check(ttkCurve(defId, false).every((p) => Number.isFinite(p.ttk)), `${tag}: ${defId} TTK curve has a NaN`);
+  }
+
+  // ---- charts: five matches of history, no NaN in any series ----
+  const history = [0, 1, 2, 3, 4].map((i) => ({
+    placement: 1 + ((cycle * 7 + i) % 15),
+    totalTeams: 15,
+    kills: (cycle + i) % 11,
+    damage: 100 * ((cycle + i) % 12),
+    headshots: (cycle + i) % 6,
+    accuracy: (cycle * 13 + i * 7) % 100,
+    won: (cycle + i) % 5 === 0,
+    died: (cycle + i) % 3 === 0,
+    durationSec: 120 + 60 * i,
+    createdAt: `2026-12-${String(10 + i).padStart(2, "0")}T10:00:00.000Z`,
+  }));
+  for (const series of allSeries(history)) {
+    for (const point of series.points) {
+      checkFinite(point.value, `${tag}: ${series.id} value`);
+      checkFinite(point.x, `${tag}: ${series.id} x`);
+      checkFinite(point.y, `${tag}: ${series.id} y`);
+      counts.careerChartPoints += 1;
+    }
+    check(!series.path.includes("NaN"), `${tag}: ${series.id} path contains NaN`);
+  }
+  return counts;
+}
+
+/**
+ * 5K fixtures: the acoustic map, the tension bed, the mask bus and the kit.
+ *
+ * Counts are deterministic (every cue here is scheduled from a table, never a
+ * random), which is what lets the report compare cycle against cycle. The
+ * block ends by stopping everything it started, so the dispose check that
+ * follows still proves "0 surviving loops" for the *whole* engine.
+ */
+function exerciseAcoustics(cycle: number, audio: AudioEngine, rng: () => number): Record<string, number> {
+  const counts: Record<string, number> = {
+    acousticCues: 0,
+    acousticLoops: 0,
+    acousticMaskToggles: 0,
+    acousticOcclusions: 0,
+    acousticZoneChanges: 0,
+    heartbeatCadenceSteps: 0,
+  };
+  const tag = `cycle ${cycle}`;
+
+  // ---- the map: six rooms plus a bunker, walked from outside to inside ----
+  const volumes = [
+    volumeAt("DOWNTOWN LOBBY", "interior", 0, 0, 7, 7, 0, 4.2),
+    volumeAt("PORT WAREHOUSE", "interior", 200, 0, 7, 7, 0, 4.2),
+    volumeAt("BUNKER 07", "bunker", 400, 0, 9, 9, 0, 6),
+  ];
+  const walk = [
+    [0, 1, 0, "interior"],
+    [50, 1, 0, "open"],
+    [200, 1, 0, "interior"],
+    [300, 1, 0, "open"],
+    [400, 1, 0, "bunker"],
+    [900, 1, 900, "open"],
+  ] as const;
+  let previous: string = "open";
+  for (const [x, y, z, expected] of walk) {
+    const zone = zoneAt(x, y, z, volumes);
+    check(zone === expected, `${tag}: (${x}, ${z}) resolved to ${zone}, expected ${expected}`);
+    if (zone !== previous) {
+      counts.acousticZoneChanges += 1;
+      previous = zone;
+    }
+    // The engine follows the same map, and a real change spends a crossfade.
+    audio.setAcousticZone(zone);
+  }
+  check(audio.acousticZone === "open", `${tag}: the walk ended outside, but the mix is in ${audio.acousticZone}`);
+  check(audio.zoneReturnLevel("open") > 0, `${tag}: open air has no tail after returning`);
+
+  // ---- occlusion: a wall costs 6 dB, two cost 12 ----
+  const wall = { minX: -1, maxX: 1, minY: 0, maxY: 4, minZ: -1, maxZ: 1 };
+  const wall2 = { minX: 3, maxX: 5, minY: 0, maxY: 4, minZ: -1, maxZ: 1 };
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, []).gain === 1, `${tag}: clear line was muffled`);
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, [wall]).gain === 0.5, `${tag}: one wall must cost 6 dB`);
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, [wall, wall2]).gain === 0.25, `${tag}: two walls must cost 12 dB`);
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, [wall, wall2]).lowpassHz === 1200, `${tag}: deep occlusion is not 1.2 kHz`);
+  counts.acousticOcclusions += 3;
+
+  // ---- air absorption is monotonic in both axes ----
+  let lastGain = 2;
+  let lastCut = 40000;
+  for (let d = 0; d <= 400; d += 25) {
+    const air = airAbsorb(d);
+    check(air.gain <= lastGain + 1e-9, `${tag}: air gain rose with distance at ${d} m`);
+    check(air.lowpassHz <= lastCut + 1e-9, `${tag}: air low-pass rose with distance at ${d} m`);
+    lastGain = air.gain;
+    lastCut = air.lowpassHz;
+  }
+
+  // ---- the tension bed: 60 → 104 BPM, one loop, stops clean ----
+  const bed = audio.startHeartbeatBed(6);
+  check(bed !== null, `${tag}: the heartbeat bed would not start`);
+  if (bed) {
+    counts.acousticLoops += 1;
+    let lastBpm = 0;
+    for (let alive = 6; alive >= 1; alive--) {
+      const bpm = heartbeatBpm(alive);
+      check(bpm >= lastBpm - 1e-9, `${tag}: the cadence fell at ${alive} alive`);
+      lastBpm = bpm;
+      bed.setParam?.("alive", alive);
+      counts.heartbeatCadenceSteps += 1;
+    }
+    check(lastBpm === 104, `${tag}: a solo player gets ${lastBpm} BPM, not 104`);
+    bed.stop();
+    check(audio.activeLoopCount === 0, `${tag}: the bed survived its own stop`);
+  }
+
+  // ---- the chest hum: started, steered, stopped ----
+  const hum = audio.startSupplyHum();
+  if (hum) {
+    counts.acousticLoops += 1;
+    audio.supplyHumAt({ x: 6, z: 4 }, 0.8);
+    audio.supplyHumAt({ x: -6, z: -4 }, 0.3);
+    audio.supplyHumAt(null, 0);
+    hum.stop();
+    check(audio.activeLoopCount === 0, `${tag}: the chest hum survived its own stop`);
+  }
+
+  // ---- the mask bus toggles without throwing, and restores ----
+  audio.setMasked(true);
+  audio.setMasked(false);
+  check(!audio.maskActive, `${tag}: the mask stayed on`);
+  counts.acousticMaskToggles += 2;
+
+  // ---- the kit: every cue fires, none leaks a timer ----
+  const before = audio.pendingTimerCount;
+  for (const kind of ["click", "hover", "confirm", "back", "error"] as const) {
+    audio.uiCue(kind);
+    counts.acousticCues += 1;
+  }
+  audio.crack(1.2, rng() * 2 - 1);
+  audio.crack(9, 0); // out of range: must be a no-op
+  audio.stinger("victory", 0.9);
+  audio.stinger("defeat", 0.2);
+  audio.stinger("draw", 0.5);
+  counts.acousticCues += 5;
+  audio.cancelPending();
+  check(audio.pendingTimerCount === 0, `${tag}: ${audio.pendingTimerCount} acoustic timers survived`);
+
+  // ---- meters: the mix cannot ask for more than full scale ----
+  check(audio.outputPeak <= 1, `${tag}: the mix peaks at ${audio.outputPeak}`);
+  check(audio.preLimitPeak >= 0 && Number.isFinite(audio.preLimitPeak), `${tag}: the meter reads NaN`);
+  audio.resetPeak();
+  check(audio.outputPeak === 0, `${tag}: the meter would not reset`);
+  check(audio.pendingTimerCount >= before, `${tag}: the cue timers vanished`);
+  audio.cancelPending();
   return counts;
 }

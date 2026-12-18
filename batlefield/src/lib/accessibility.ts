@@ -168,6 +168,11 @@ export const CALLOUT_KINDS = [
   "explosion",
   "insertion",
   "down",
+  // 5K: the diegetic cues that carry information (a mask, a heartbeat, a
+  // bullet's crack) each get a subtitle, so audio is never the only channel.
+  "mask",
+  "heartbeat",
+  "crack",
 ] as const;
 export type CalloutKind = (typeof CALLOUT_KINDS)[number];
 
@@ -179,6 +184,9 @@ export const CALLOUT_LABELS: Record<CalloutKind, string> = {
   explosion: "EXPLOSION",
   insertion: "INSERTION",
   down: "SQUADMATE DOWN",
+  mask: "GAS MASK ON",
+  heartbeat: "LAST FEW ALIVE",
+  crack: "ROUNDS INCOMING",
 };
 
 /** Maximum live callouts kept on the strip. */

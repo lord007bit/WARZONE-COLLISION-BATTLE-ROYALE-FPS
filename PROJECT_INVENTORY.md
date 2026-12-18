@@ -11,6 +11,46 @@ Line counts measured with `wc -l`; reachability measured with an import-graph sc
 
 ---
 
+## 0.8 Wave V-Core additions (5K, 5L, 5N — 2026-12-17)
+
+Three phases, three commits — **5K `f57b3f0`** (procedural audio), **5L `2219eba`** (progression +
+AAA UI), **5N** (hardening and ship). No new dependencies; one additive migration.
+
+### New modules
+
+| Path | Lines | Purpose | Phase |
+|---|---|---|---|
+| `batlefield/src/lib/medals.ts` | 404 | 18 medals over four rarities (150 / 350 / 650 / 1 200 XP, paid once ever), 24 daily challenges with a UTC-day-seeded draw (`FNV-1a` → `mulberry32` Fisher–Yates), max-not-sum progress, claim-once, 8 medal-gated calling cards | 5L |
+| `batlefield/src/lib/perks.ts` | 371 | 12 perks over 3 tiers, `PERK_CAPS` (±8 % per axis), additive-then-clamped `perkEffects`, strict `parsePerks`, `perkStatRows` | 5L |
+| `batlefield/src/lib/career-meta.ts` | 266 | `CareerMeta` = medals + board + perks + card + `pendingXp`; strict `parseCareerMeta` (400s), lenient `sanitizeCareerMeta` (rolls the board over), canonical `sameCareerMeta` (jsonb reorders keys), `warzone.career.v1` | 5L |
+| `batlefield/src/lib/career-charts.ts` | 170 | Placement (field-normalised, inverted), K/D and accuracy series for 0..N matches, with `summarize()` | 5L |
+| `batlefield/src/lib/range.ts` | 116 | The armory range's damage / headshot / TTK, computed with the shipped `weaponStats` and the engine's own falloff | 5L |
+| `batlefield/src/lib/highlights.ts` | 137 | `bestMoment` (rarest achievement first) and `nextUnlock` (claimable daily → nearest → next medal) | 5L |
+| `batlefield/src/game/acoustics.ts` | 356 | `zoneAt` / `volumeAt`, `occlusion` (−6 dB, 1.2 kHz), `airAbsorb`, `heartbeatBpm` (60 → 104) and the 4-convolver zone IR table | 5K |
+| `batlefield/src/components/ArmoryRange.tsx` | 188 | The `RANGE` tab: distance slider, head/plate toggles, live damage / shots / TTK, TTK curve — all pure reads, no second WebGL context | 5L |
+| `batlefield/src/components/CareerCharts.tsx` | 107 | Three SVG trend panels + a four-cell summary, with a real empty state | 5L |
+| `batlefield/src/components/MedalToast.tsx` | 81 | Top-right medal toast, three-deep, self-expiring, never a modal | 5L |
+| `batlefield/src/components/CallingCard.tsx` | 98 | The identity plate + the 8-card picker with requirements | 5L |
+| `batlefield/scripts/gate.ts` | 179 | The seven-step green board (`--list`, `--only`, `--skip`), `DATABASE_URL` scrubbed, one table, non-zero exit | 5N |
+| `batlefield/scripts/tests/suites/career.test.ts` | 569 | 24 checks: medals, dailies, perks, blob, charts, range, highlights | 5L |
+| `batlefield/scripts/tests/suites/budget.test.ts` | 156 | 6 checks: per-tier envelopes, ceiling, `budgetState`, and the real tree against the JS/asset/font/audio caps | 5N |
+| `batlefield/scripts/tests/suites/gate.test.ts` | 80 | 4 checks: `--list`, unknown ids, `--only`, `--skip`, run as a subprocess | 5N |
+| `batlefield/drizzle/0002_quick_stingray.sql` | 1 | `ALTER TABLE "profiles" ADD COLUMN "career" jsonb;` — additive and nullable | 5L |
+
+### Extended
+
+| Path | Phase | Change |
+|---|---|---|
+| `src/game/audio.ts` | 5K | Zone crossfades (0.35 s, click-free), occlusion filter, gas-mask bus, heartbeat bed, 3-D supply hum, `uiCue` kit, three stingers, `telemetry` getter |
+| `src/game/game.ts` | 5K / 5N | Acoustic wiring (zone tracking, occlusion per shot, tension bed, mask), then the auto-quality stepper + `audioTelemetry` |
+| `src/game/pipeline.ts` | 5N | `AUTO_QUALITY`, `QUALITY_ORDER`, `createQualityState`, `stepQuality` — a pure stepper |
+| `src/game/weaponPreview.ts` | 5L | `focusSlot()` — the eased per-mount camera zoom (still one context) |
+| `src/db/schema.ts` | 5L | `profiles.career` jsonb (nullable) |
+| `src/lib/profile.ts`, `src/app/api/{profile,matches}/route.ts` | 5L | `career` on the wire, `parseCareerMeta` on POST (400 + field errors), `toCareerJson` on write |
+| `src/components/{Armory,CareerPanel,EndScreen,Lobby,OnlineLobby,SettingsModal,PerfOverlay,GameApp}.tsx` | 5L / 5N | Range tab + slot zoom + perk read-out; five career tabs; medals/best-moment/next-unlock; calling-card plate + today's orders; 3-2-1 host countdown; UI cue kit + auto-quality toggle; audio telemetry rows; the whole career/blob/XP plumbing |
+| `scripts/{soak,bench,db-roundtrip,tests/run}.ts` | 5K–5N | 14 new soak counters (6 acoustic, 8 career), 4 new bench rows + budgets, the 5L career section (77 checks), and three new suites |
+| `src/game/types.ts`, `src/lib/settings.ts` | 5N | `autoQuality` setting + the `quality` UI event |
+
 ## 0.7 Wave IV additions (5I, 5J — 2026-12-17)
 
 Two phases, two commits, no new dependencies: **5I `7d6741e`** (tactical AI) and **5J `c8b824e`**

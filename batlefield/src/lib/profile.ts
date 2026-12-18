@@ -16,6 +16,13 @@ export interface ProfileWire extends CareerProfile {
   settings: Record<string, unknown> | null;
   /** Stored `{ loadouts, activeIndex }` blob; sanitised before use. */
   loadouts: Record<string, unknown> | null;
+  /**
+   * Stored `{ medals, challenges, perks, callingCard }` blob (5L).
+   *
+   * `null` for a pre-5L row — the client hydrates it with
+   * `sanitizeCareerMeta(null)`, which is what makes the column additive.
+   */
+  career: Record<string, unknown> | null;
   createdAt: string;
   updatedAt: string;
 }

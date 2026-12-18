@@ -176,11 +176,21 @@ Measured on the target sandbox with `npm run bench` (60 bots):
 
 | Path | Budget | Measured |
 |---|---|---|
-| 60-bot AI tick | ≪ 1 ms | ≈ 100–125 µs (no decimation) / ≈ 17–31 µs (decimated, nothing engaged) |
-| Target acquisition (per frame) | ≪ 100 µs | ≈ 15–18 µs — a linear scan of 59 distance tests; the hash measures ≈ 310–330 µs here and is deliberately **not** used |
-| Radius queries | ≪ 10 µs | ≈ 0.7 µs at 4 000 entities, ≈ 10–13x faster than the linear reference |
+| 60-bot AI tick | ≪ 1 ms | ≈ 85–110 µs (no decimation) / 18.3 µs (decimated, nothing engaged) |
+| Target acquisition (per frame) | ≪ 100 µs | 16.0 µs — a linear scan of 59 distance tests; the hash measures 349 µs here and is deliberately **not** used |
+| Radius queries | ≪ 10 µs | 731 ns at 4 000 entities, ≈ 11x faster than the linear reference |
 | AI per-frame allocation | 0 | ≈ 0 KiB/tick (measurements land at −12…−17 KiB/tick, i.e. GC noise) |
 | HUD React updates | ≤ 12 / s | one `setState` per `hud` event (`hudAcc > 0.08 s`) |
+
+**Auto-quality (5N).** `pipeline.ts` owns a pure stepper: the loop feeds it one frame time per
+rendered frame, and it moves at most one tier when frames are slow for long enough. The rules
+are deliberately asymmetric — **> 19 ms for 3 s** steps down, **< 12 ms for 12 s** steps up — with
+a **5 s cooldown** after every step so a machine sitting on a boundary cannot oscillate, and
+frames longer than 8× the threshold (a tab switch, a hitch) are ignored rather than treated as
+a verdict. `stepQuality` is a pure function of `(state, frameMs, dtMs)`, so `budget.test.ts`
+pins every transition without a renderer. When the player turns `AUTO-ADJUST QUALITY` off the
+stepper is *locked* (Settings is the authority), and every automatic step is announced in the
+HUD and emitted as a `quality` UI event — a resolution change is never silent.
 
 Rules: no allocation on the hot path (scratch vectors/pools), merged geometry and
 `InstancedMesh` for props, distance culling for loot glow and bot think rate, quality presets
@@ -207,8 +217,14 @@ localStorage ── (profile, settings, loadouts, wc_match_queue) ──▶ fetc
 ```
 
 - The client generates the profile id (anonymous UUID), so no account system is needed.
-- `settings` and `loadouts` are cached locally with a `*_synced_at` timestamp; on load the
-  newer of local/server wins and both are sanitised before use.
+- `settings`, `loadouts` and the **5L career blob** (`warzone.career.v1`) are cached locally
+  with a `*_synced_at` timestamp; on load the newer of local/server wins and all three are
+  sanitised before use. The career blob is one additive `jsonb` column (`profiles.career`),
+  strict at the API (`400` + field errors) and lenient at hydration — a `NULL` column is a
+  pre-5L row and hydrates to today's defaults.
+- Medals and daily claims never pay twice: medals are predicates over a match and are filtered
+  against the stored set, claims carry the `YYYY-MM-DD` board they belong to, and the XP they
+  unlock is banked in `pendingXp` until the next `POST /api/matches` folds it into `xpGained`.
 - A finished match is applied locally *immediately*, then queued. `matchQueue` retries on
   load, on `online`, and after each match; `POST /api/matches` deduplicates on
   `clientMatchId` inside a transaction, so retries are safe.
@@ -263,10 +279,13 @@ synth/recorded cue ──▶ bus gain (sfx | ambience | music | ui) ──▶ ma
 
 | Layer | How it is verified |
 |---|---|
-| Pure modules (`src/lib`, `src/game/{zone,weather,loot,weaponsData,inventory,contracts,placement,spatial,utils}`) | `npm test` — 199 checks, 21 suites, real modules |
+| Pure modules (`src/lib`, `src/game/{zone,weather,loot,weaponsData,inventory,contracts,placement,spatial,utils,pipeline}`) | `npm test` — 635 checks, 57 suites, real modules |
 | Engine interfaces (`Player`, `Bot`, `VehicleManager`, `PeerRenderer`, `AudioEngine`) | Driven head-lessly through their `*World` interfaces and fakes (`scripts/tests/fakes.ts`) |
-| Whole match | `npm run test:soak` — 5 lifecycles, 10 920 checks: counts, disposal, no NaN |
-| Performance | `npm run bench` — tick cost + spatial before/after |
+| Whole match | `npm run test:soak` — 5 lifecycles, **312 470** checks and 89 exercised-system counters (every one must be non-zero): counts, disposal, no NaN |
+| Performance | `npm run bench` — tick cost, spatial before/after, and 5N rows for recoil, smoke LOS, audio-cue synthesis and the auto-quality stepper, each with a budget that fails the run |
+| Delivery | `budget.test.ts` — per-tier draw/triangle envelopes, and the real tree measured against the JS/asset/font caps and **0 audio files** |
+| The gate itself | `gate.test.ts` — `--list`, `--only`, `--skip`, unknown ids and a non-zero exit, exercised as a subprocess |
+| Everything | `npm run gate` — the seven steps in one table, with `DATABASE_URL` scrubbed |
 | Browser journey | `npm run test:e2e` (Playwright; skips without Chromium) |
 | API + persistence | HTTP probes (`curl`) against `next dev` with PostgreSQL / unreachable DB / no DB |
 | Rendering, feel, mix | **human, in a browser** — unverified by automation, and reported as such |
@@ -291,6 +310,9 @@ and `AudioEngine` code.
 | an API field | `src/lib/validation.ts` reader call in the route, wire type in `src/lib/{profile,matches}.ts`, and a suite |
 | a database column | `src/db/schema.ts` → `npm run db:generate` → additive migration (see CONTRIBUTING §4) |
 | a test | `scripts/tests/suites/<area>.test.ts` + one line in `scripts/tests/run.ts` |
+| a medal or a daily | `src/lib/medals.ts` (`MEDALS` / `CHALLENGES` tables; both are data, the predicates are `MedalMatch` reads) — `career.test.ts` iterates the tables |
+| a perk | `src/lib/perks.ts` (`PERKS` + `PERK_CAPS`); a value outside its cap fails `career.test.ts` |
+| an acoustic zone | `src/game/acoustics.ts` (`ZONES` + `IR` table) and the same zone in `AudioEngine`; four convolvers is the hard ceiling |
 | a new simulation system | a module in `src/game/` with a `*World` interface for its inputs, wired from `game.ts`, disposed in `Game.dispose`, asserted in the soak |
 
 ---
@@ -536,6 +558,18 @@ through a bandpass on the music bus — no files, no streaming.
 * **AI that drives or mans hulls:** the seam is `game.ts`'s mount/dismount block — `BoatManager.nearest`
   and `VehicleManager.nearest` already return the hull and its seats, and `stepGun` is input-agnostic, so a
   bot can man a pintle without touching `boats.ts`.
+
+## 13.10 Wave V as built (5K · 5L · 5N)
+
+| Phase | What landed | Where |
+|---|---|---|
+| **5K** — cinema audio | zone RT60 (open 1.1 s / interior 0.55 s / bunker 2.4 s) with 0.35 s click-free crossfades through **4 shared convolvers**, occlusion (−6 dB, 1.2 kHz), air absorption, bullet cracks and whiz-bys, five material footsteps, armour crack vs flesh thud vs headshot chime, 3-D supply hum, gas-mask breath + muffled bus, a 60 → 104 BPM heartbeat bed with music ducking, three stingers, a five-sound UI kit, subtitles | `acoustics.ts`, `audio.ts`, `game.ts`, `accessibility.ts` |
+| **5L** — progression + UI | 18 medals, 24 date-seeded dailies, 12 perks over 3 tiers (±8 % caps), 8 calling cards, all in one additive `jsonb` blob; SVG career trends; the armory firing range on the existing preview renderer; medal toasts; host countdown; the `INSPECT`/`RANGE` zoom | `lib/{medals,perks,career-meta,career-charts,highlights,range}.ts`, `components/{CareerPanel,Armory,ArmoryRange,CareerCharts,MedalToast,CallingCard,EndScreen,Lobby,OnlineLobby,SettingsModal}.tsx`, `db/schema.ts`, `drizzle/0002_quick_stingray.sql` |
+| **5N** — hardening | `npm run gate` (7 steps, one table, non-zero exit), the auto-quality stepper, F1 telemetry (frame graph + heap + audio loops/timers/convolvers/zone/peak), four new bench rows with budgets, `budget.test.ts` + `gate.test.ts` | `scripts/gate.ts`, `game/pipeline.ts`, `game/game.ts`, `components/PerfOverlay.tsx`, `scripts/bench.ts`, `scripts/tests/suites/{budget,gate}.test.ts` |
+
+**`5M` (online 2.0 prediction) is deliberately deferred.** The online path is unchanged: HTTP
+polling, client-authoritative movement, victim-authoritative damage, no rollback and no server
+authority (section 8). Nothing in the build implies otherwise.
 
 ## 14. Quarantine (v2)
 

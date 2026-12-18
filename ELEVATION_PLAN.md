@@ -1468,3 +1468,100 @@ breach, so "the tick got slower" is a red gate rather than a footnote.
 **Deferred to later waves, as planned:** the AI's use of vehicle-mounted guns and drivers as targets (5K
 scoring), career/armoury UI for the new hulls (5L), radio station ownership and squad voice (5K/5M), and
 controller bindings for the driving keys (5K). The playtest after 5J is the gate for Wave V.
+
+### 13.10 Wave V-Core as built (record): 5K, 5L, 5N — and 5M deferred
+
+Wave V-Core is complete: **5K `f57b3f0`**, **5L `2219eba`**, **5N** (the commit that adds this
+section). Each phase ran the full gate (§13.4) to 100 % green before its own commit, and the wave
+ends with `npm run gate` — the seven-step board that replaces a CI workflow in this repository.
+
+| Phase | `tsc` | `eslint` | tests | soak | bench | db | build |
+|---|---|---|---|---|---|---|---|
+| 5K | 0 | 0/0 | **599 checks, 54 suites** | **311 504**, 5 lifecycles, 81 counters | PASS | — | exit 0, 7 routes |
+| 5L | 0 | 0/0 | **624 checks, 55 suites** (`career` 24) | **312 470**, 5 lifecycles, **89 counters** | PASS | **77/77** | exit 0, 7 routes |
+| 5N | 0 | 0/0 | **635 checks, 57 suites** (`budget` 6, `gate` 4) | **312 470**, 5 lifecycles, 89 counters, 0 leaks, 0 NaN | PASS, every row under budget | **77/77** | exit 0, 7 routes, **1 859 KB** JS |
+
+`npm run gate` from `rm -rf .next`: **GATE GREEN — 7 of 7 steps in 71.7 s** (TypeScript 12.1 s,
+ESLint 13.7 s, suites 13.4 s, soak 3.1 s, bench 4.7 s, db round-trip 2.8 s, build 21.9 s).
+
+#### 13.10.1 What the phases added
+
+| Phase | Player-visible |
+|---|---|
+| 5K | Rooms: open air / interior / bunker reverb (RT60 **1.1 / 0.55 / 2.4 s**) crossfading in **0.35 s** with no click, through **4 shared convolvers**. Walls cost **−6 dB and 1.2 kHz** per surface; distance adds air absorption. Supersonic cracks and whiz-bys, five material footsteps (grass / hard / sand / wood / metal), armour crack vs flesh thud vs headshot chime, a 3-D supply-chest hum, gas-mask breath over its own muffled bus, and a heartbeat that climbs **60 → 104 BPM** with the top three alive, ducking the music. Victory / defeat / draw stingers, a five-sound UI kit, and subtitles for every gameplay cue |
+| 5L | **18 medals** (four rarities, 150 / 350 / 650 / 1 200 XP, once ever), **24 daily orders** (3 a day, deterministic per UTC day, claim-once), **12 perks** over three tiers with every axis capped at **±8 %**, **8 calling cards** unlocked by medals. A career panel with five tabs and three lifetime trend graphs; an **armory firing range** whose damage / headshot / TTK readouts are the shipped ballistics; medal toasts; best-moment and next-unlock on the end screen; the calling-card plate and today's orders on the deploy screen; a 3-2-1 host countdown in online rooms |
+| 5N | `npm run gate` (seven steps, one table, non-zero exit, `DATABASE_URL` scrubbed); an **auto-quality stepper** (sustained > 19 ms for 3 s steps down, sustained < 12 ms for 12 s steps up, 5 s hysteresis, Settings lock, every step announced); F1 telemetry with a frame graph, heap and **audio** rows (loops, timers, convolvers, zone, peak, mask); four new bench rows with budgets; delivery budgets measured against the real tree |
+
+#### 13.10.2 5K as built — deviations that matter
+
+* **Four convolvers, not one per zone per sound.** The zone IRs are pre-rendered once and shared;
+  `activeLoopCount` and `telemetry.convolvers` are both asserted in the soak, so a future "just one
+  more reverb" cannot ship silently.
+* **Crossfades are ramp, not crossfade-and-pray.** `setAcousticZone` ramps the outgoing return down
+  and the incoming up over 0.35 s with `setTargetAtTime`, so zones change under sustained fire
+  without a click — the acoustic suite asserts the last scheduled event time, not a fake `currentTime`.
+* **The heartbeat is a bed with an explicit timer set.** `startHeartbeatBed(alive)` keeps a `Set` of
+  timers and stops every one of them, which is why "0 surviving loops / timers" is provable after a
+  match rather than hopeful.
+* **A missed crack is signed.** `crack(volume, pan)` must not `Math.abs()` its pan: a bullet that
+  passes on the left and one that passes on the right are the same sound, and the pan is what makes
+  them different.
+* **`stinger()` synthesizes its root synchronously.** A draw/defeat phrase that waits for a timer
+  arrives after the screen has already changed; the root lands on the call, the tail decays after.
+
+#### 13.10.3 5L as built — deviations that matter
+
+* **"Once per match" is really "once ever".** `newlyEarned(match, held)` filters against the stored
+  set, so a retried `POST /api/matches` (the offline queue does exactly that) pays nothing the second
+  time. The soak asserts the replay is empty on every lifecycle.
+* **The daily board is a pure function of the day.** `dayKey(UTC)` → FNV-1a → `mulberry32` →
+  Fisher–Yates; an offline client and a connected one draw the same three, and re-opening the game an
+  hour later shows the same three. Progress is the **max** of the day's matches, not the sum, and
+  `claimChallenges` refuses a wrong day, an off-board id and a repeat — all three are tested.
+* **Claims are paid through `pendingXp`.** Paying XP at claim time would need a second write path and
+  would drift from the server's `xpGained` rollup; instead the claim banks the XP in the blob and the
+  next `POST /api/matches` folds it in. A claim cannot be lost offline and cannot be paid twice.
+* **The career blob is one nullable jsonb, strict at the door and lenient at hydration.** The route
+  answers `400` with field errors for 19 malformed shapes (unknown perk, two perks from one tier, a
+  claim that is not on the day's board, a negative `pendingXp`, …), and `sanitizeCareerMeta` repairs a
+  `NULL` column, a partial blob or a hand-edited one — rolling the board over when the day changed.
+* **`sameCareerMeta` compares canonically.** `jsonb` does not preserve key order, so the first
+  `JSON.stringify` comparison reported a change after every database round-trip and would have
+  re-POSTed forever. It now sorts keys before comparing; the round-trip suite caught it.
+* **The armory range reuses the preview renderer.** `INSPECT` / `RANGE` are two panels on one canvas
+  and one `WeaponPreview`; the range adds **zero** WebGL contexts, and its numbers come from
+  `weaponStats` + the engine's falloff, so the dummy and a bot at the same distance take the same
+  damage (asserted for every weapon at eight distances).
+* **End screen and lobby are additive, not rewritten.** `EndScreen` gained best-moment, a medal strip
+  and next-unlock; `Lobby` gained the plate and today's orders. `Barracks.tsx` stays quarantined and
+  was not resurrected — the career work lives in `CareerPanel.tsx`, as §13.1 requires.
+
+#### 13.10.4 5N as built — deviations that matter
+
+* **The gate is a script, not a workflow.** Seven steps, one table, a non-zero exit on any red step,
+  and `DATABASE_URL` scrubbed before every step so a passing build can never be a connected database
+  in disguise. `gate.test.ts` runs it as a subprocess (`--list`, unknown ids, `--only`, `--skip`), so
+  the gate cannot go green while running nothing.
+* **The stepper is pure and asymmetric.** `stepQuality(state, frameMs, dtMs)` holds every rule in
+  data (`AUTO_QUALITY`): drop at > 19 ms sustained for 3 s, climb at < 12 ms sustained for 12 s, a 5 s
+  cooldown after any step, and frames longer than 8× the threshold ignored as hitches. `budget.test.ts`
+  pins every transition without a renderer, and `Settings → AUTO-ADJUST QUALITY` locks it.
+* **Every automatic step is announced.** The engine emits a `quality` UI event and the HUD says
+  "QUALITY → MEDIUM · AUTO-ADJUST". A silent resolution change reads as a bug; an announced one reads
+  as a feature.
+* **Telemetry covers the audio thread, not just the GPU.** The F1 overlay shows live loops, pending
+  timers, shared convolver count, the current acoustic zone, the output peak and the mask state —
+  the four promises 5K made, visible while a match runs.
+* **Budgets are measured, not asserted.** `budget.test.ts` walks `public/` itself: 0 audio files,
+  ≤ 16 MB of assets, ≤ 240 KB of fonts, and ≤ 4 800 KB of built JS (1 859 KB measured).
+
+#### 13.10.5 Deferred on purpose: 5M (Online 2.0 prediction)
+
+**`5M` was deliberately not executed in this wave, and nothing in this build implies it was.**
+Server-authoritative movement with client prediction and rollback is a rewrite of the netcode, the
+room model and the hit path; the plan's cadence rule (§13.4) says the human playtest decides whether
+the co-op prototype is worth that. The online model is unchanged from 5J: **HTTP polling at 8 Hz,
+client-authoritative movement, victim-authoritative damage, no rollback, no anti-cheat, rooms in
+process memory.** `README.md`, `docs/ARCHITECTURE.md` §8 and `COMPLETION_TRACKER.md` §0.8 all say so.
+
+**Next step: the human end-to-end playtest.** No further phase starts until that playtest reports.

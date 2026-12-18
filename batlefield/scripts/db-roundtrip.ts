@@ -25,6 +25,15 @@
 import { PGlite } from "@electric-sql/pglite";
 import { DEFAULT_SETTINGS } from "../src/game/types";
 import { applySettingsPatch, parseSettingsPatch, sanitizeSettings } from "../src/lib/settings";
+import {
+  defaultCareerMeta,
+  parseCareerMeta,
+  sanitizeCareerMeta,
+  toCareerJson,
+  sameCareerMeta,
+  CAREER_STORAGE_KEY,
+} from "../src/lib/career-meta";
+import { claimChallenges, dailyChallengeIds, dayKey, emptyChallengeState, recordMatch, type MedalMatch } from "../src/lib/medals";
 import { DEFAULT_KEYBINDS } from "../src/lib/keybinds";
 
 let checks = 0;
@@ -61,6 +70,7 @@ const PROFILES_DDL = `
     best_placement integer,
     settings jsonb,
     loadouts jsonb,
+    career jsonb,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
   )
@@ -90,6 +100,27 @@ async function main(): Promise<void> {
       }
     }
     return raw;
+  };
+  const readCareer = async (id: string): Promise<unknown> => {
+    const res = await db.query<{ career: unknown }>("select career from profiles where id = $1", [id]);
+    const row = res.rows[0];
+    if (!row) return null;
+    const raw = row.career;
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw) as unknown;
+      } catch {
+        return null;
+      }
+    }
+    return raw;
+  };
+  const writeCareer = async (id: string, career: Record<string, unknown>): Promise<void> => {
+    await db.query(
+      `insert into profiles (id, career) values ($1, $2::jsonb)
+       on conflict (id) do update set career = excluded.career, updated_at = now()`,
+      [id, JSON.stringify(career)],
+    );
   };
   const writeSettings = async (id: string, settings: Record<string, unknown>): Promise<void> => {
     await db.query(
@@ -232,6 +263,86 @@ async function main(): Promise<void> {
   await db.query("insert into profiles (id) values ($1)", [empty]);
   checkEqual(sanitizeSettings(await readSettings(empty)), DEFAULT_SETTINGS, "a NULL settings row did not hydrate");
 
+  // ---------------------------------------------------------------- 5L career blob
+  const veteran = "55555555-5555-4555-8555-555555555555";
+  const today = dayKey(Date.now());
+  const sampleMatch: MedalMatch = {
+    placement: 2,
+    totalTeams: 25,
+    kills: 6,
+    damage: 1_340,
+    headshots: 3,
+    contracts: 3,
+    revives: 1,
+    accuracy: 62,
+    durationSec: 812,
+    won: false,
+    died: true,
+    bestMultiKill: 2,
+    longestKill: 128,
+    revived: false,
+    vehicleKill: true,
+  };
+  const earned = ["podium", "gunslinger", "marksman"];
+  const board = dailyChallengeIds(today);
+  const meta = {
+    ...defaultCareerMeta(),
+    medals: earned,
+    perks: ["lightweight", "cold-blooded", "field-medic"],
+    callingCard: "marksman",
+    challenges: {
+      day: today,
+      claimed: [board[0]],
+      progress: { [board[0]]: 99, [board[1]]: 4 },
+    },
+  };
+  const parsedCareer = parseCareerMeta(toCareerJson(meta));
+  check(parsedCareer.ok, `a valid career blob was rejected: ${parsedCareer.fields.map((f) => f.field).join(", ")}`);
+  await writeCareer(veteran, toCareerJson(parsedCareer.value));
+  const storedCareer = sanitizeCareerMeta(await readCareer(veteran));
+  check(sameCareerMeta(storedCareer, parsedCareer.value), "the career blob did not survive the round-trip");
+  checkEqual(storedCareer.medals.length, 3, "medals were lost in the database");
+  checkEqual(storedCareer.perks.length, 3, "perks were lost in the database");
+  checkEqual(storedCareer.callingCard, "marksman", "the calling card was lost in the database");
+  checkEqual(storedCareer.challenges.claimed.length, 1, "a claimed challenge was lost");
+
+  // Additive: a row written before 5L has `career = null` and must hydrate.
+  const legacy5L = "66666666-6666-4666-8666-666666666666";
+  await db.query("insert into profiles (id, callsign) values ($1, 'OLD DOG')", [legacy5L]);
+  const legacyCareer = sanitizeCareerMeta(await readCareer(legacy5L));
+  checkEqual(legacyCareer.medals, [], "a legacy row invented medals");
+  checkEqual(legacyCareer.challenges.day, today, "a legacy row's daily board is not today's");
+  check(legacyCareer.perks.length > 0, "a legacy row has no default perks");
+
+  // Strict: every one of these is a 400, not a silent repair.
+  const badCareers: unknown[] = [
+    { medals: "champion" },
+    { perks: ["lightweight", "lightweight"] },
+    { perks: ["lightweight", "cold-blooded", "field-medic", "tracker"] },
+    { perks: ["infinite-ammo"] },
+    { challenges: { day: "yesterday", claimed: [], progress: {} } },
+    { challenges: { day: today, claimed: [board[0], board[1], board[2], "kills-3"], progress: {} } },
+    { challenges: { day: today, claimed: ["kills-99"], progress: {} } },
+    { challenges: { day: today, claimed: [], progress: { "nope-1": 3 } } },
+    { challenges: { day: today, claimed: [], progress: { [board[0]]: -5 } } },
+    { callingCard: 42 },
+    { callingCard: "x".repeat(200) },
+  ];
+  for (const bad of badCareers) check(!parseCareerMeta(bad).ok, `a malformed career blob was accepted: ${JSON.stringify(bad)}`);
+
+  // Claim-once: the same day and id cannot pay twice, and a new day resets.
+  const boardDay = dailyChallengeIds(today)[0];
+  const started = recordMatch(emptyChallengeState(today), today, sampleMatch);
+  const first = claimChallenges(started, today, [boardDay]);
+  const second = claimChallenges(first.state, today, [boardDay]);
+  checkEqual(second.xp, 0, "a challenge paid twice");
+  const tomorrow = dayKey(Date.now() + 86_400_000);
+  checkEqual(claimChallenges(first.state, tomorrow, [boardDay]).xp, 0, "yesterday's challenge paid today");
+  const rolled = sanitizeCareerMeta({ ...toCareerJson({ ...meta, challenges: first.state }) }, Date.now() + 86_400_000);
+  checkEqual(rolled.challenges.claimed.length, 0, "the daily board did not roll over");
+  checkEqual(rolled.challenges.day, tomorrow, "the rolled board kept the old day");
+  check(CAREER_STORAGE_KEY.startsWith("warzone.career"), "the offline key is not namespaced");
+
   // ---------------------------------------------------------------- report
   const totalRows = await countRows();
   await db.close();
@@ -243,6 +354,8 @@ async function main(): Promise<void> {
   console.log(`  Wave III ping keybind KeyX → KeyV → KeyX → persisted (allow-listed action)`);
   console.log(`  malformed payloads rejected: ${malformed.length} (each would answer 400)`);
   console.log(`  legacy rows hydrated: pre-3.5, unknown keys, NULL settings`);
+  console.log(`  5L career  3 medals · 3 perks · calling card · 1 claim → persisted (${badCareers.length} malformed → 400)`);
+  console.log(`  5L additive career = NULL on a legacy row → hydrates to today's defaults`);
   console.log(`${"-".repeat(58)}`);
   if (failures.length > 0) {
     console.log(`${failures.length} of ${checks} round-trip checks failed`);

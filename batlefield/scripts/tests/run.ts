@@ -41,6 +41,9 @@ import "./suites/contracts2.test";
 import "./suites/zone-final.test";
 import "./suites/gasmask.test";
 import "./suites/accessibility.test";
+import "./suites/career.test";
+import "./suites/budget.test";
+import "./suites/gate.test";
 
 // ---- simulation (`src/game/*`) ----
 import "./suites/utils.test";
@@ -49,6 +52,7 @@ import "./suites/zone.test";
 import "./suites/weapons.test";
 import "./suites/loot.test";
 import "./suites/audio.test";
+import "./suites/acoustics.test";
 import "./suites/world-visual.test";
 import "./suites/structures.test";
 import "./suites/lighting.test";

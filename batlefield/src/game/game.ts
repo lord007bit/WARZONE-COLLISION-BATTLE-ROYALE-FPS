@@ -5,7 +5,8 @@ import * as THREE from "three";
 import { MAP_SIZE, World, terrainHeight, POIS, ISLAND_R, WATER_Y } from "./world";
 import { SkyEnv } from "./sky";
 import { AmbientDirector } from "./ambient";
-import { chainDamage, planChain, stepLadder, type LadderState } from "./interiors";
+import { chainDamage, INTERIOR_SITES, planChain, stepLadder, type LadderState } from "./interiors";
+import { landmarkById } from "./landmarks";
 import { createWetness, stepWetness, type WetnessState } from "./wetness";
 import {
   PING,
@@ -26,7 +27,7 @@ import { CoverField } from "./ai/cover";
 import { PERCEPTION, suppressionSpread, suppress } from "./ai/perception";
 import { SQUAD, type SquadCallout } from "./ai/squads";
 import { contourLines, footprintsFrom, subAreaAt, visibleSubAreas, type ContourLine, type Footprint } from "./cartography";
-import { RenderPipeline, skyKindFor } from "./pipeline";
+import { AUTO_QUALITY, RenderPipeline, createQualityState, skyKindFor, stepQuality, type QualityStepState } from "./pipeline";
 import {
   WEATHERS,
   buildWeatherTimeline,
@@ -141,6 +142,16 @@ import {
 import { PeerRenderer } from "./peers";
 import { DEFAULT_KEYBINDS, bindingHint, held, pressed, type Keybinds } from "@/lib/keybinds";
 import { CALLOUT_LABELS, CALLOUT_LIMIT, CALLOUT_TTL, type CalloutKind } from "@/lib/accessibility";
+import {
+  ACOUSTICS,
+  type AcousticVolume,
+  type AcousticZone,
+  airAbsorb,
+  heartbeatBpm,
+  occlusion,
+  volumeAt,
+  zoneAt,
+} from "./acoustics";
 import type {
   LocalStateWire, NetEventType, NetEventWire, PeerWire,
 } from "@/lib/netcode";
@@ -286,6 +297,18 @@ export class Game {
   perfVisible = false;
   /** Called by the F1 overlay toggle so React can re-render its HUD layer. */
   onPerfToggle: ((visible: boolean) => void) | null = null;
+  /** Audio-thread telemetry, surfaced by the F1 overlay (5N). */
+  get audioTelemetry() {
+    return audio.telemetry;
+  }
+  /**
+   * The 5N auto-quality stepper. It sees every frame, moves at most one tier
+   * per cooldown and never touches the lighting rig — `applyQuality` does the
+   * work and it is the same path a player's Settings change takes.
+   */
+  private qualityState: QualityStepState = createQualityState("high");
+  /** Last automatic step, for the overlay ("AUTO → MEDIUM"). */
+  autoQualityNotice: { quality: string; at: number } | null = null;
   /** What the optic overlay should draw this frame (published to the HUD). */
   opticFx: { spec: OpticSpec; ads: number; scale: number } | null = null;
   /** Scratch Euler for aiming a throw without allocating (task 5C). */
@@ -451,6 +474,9 @@ export class Game {
     this.canvas = canvas;
     this.emit = emit;
     this.settings = settings;
+    // Seed the stepper at the tier the profile ships with, locked if the player
+    // has auto-adjust off.
+    this.qualityState = createQualityState(settings.quality, !settings.autoQuality);
     this.controls = new PointerControl(canvas, {
       onLook: (dx, dy) => this.applyLook(dx, dy),
       onModeChange: (mode) => this.onLookModeChange(mode),
@@ -511,6 +537,11 @@ export class Game {
   init() {
     this.applyQuality();
     this.world.build(this.settings.quality);
+    // 5K: the acoustic map only exists once the world's colliders do.
+    this.acousticVolumes = this.buildAcousticMap();
+    this.acousticZone = "open";
+    audio.setAcousticZone("open");
+    this.blockerCache = null;
     this.scene.add(this.world.group);
     // bunker interior light
     const bl = new THREE.PointLight(0xffd9a0, 14, 26, 1.8);
@@ -561,6 +592,12 @@ export class Game {
     this.dropWindLoop = null;
     this.maskLoop?.stop();
     this.maskLoop = null;
+    // 5K loops: the tension bed and the chest hum are the two that outlive a
+    // single frame, so they are stopped by handle as well as by `stopAllLoops`.
+    this.heartBed?.stop();
+    this.heartBed = null;
+    this.supplyHum?.stop();
+    this.supplyHum = null;
     this.aircraft?.dispose();
     this.aircraft = null;
     // Economy props own merged geometry, an instanced mesh and two materials.
@@ -606,6 +643,12 @@ export class Game {
 
   setSettings(s: SettingsData) {
     this.settings = s;
+    // A manual tier choice re-seeds the stepper at that tier: the player's
+    // choice is the new baseline, and an unlock clears the accumulated drift.
+    if (this.qualityState.quality !== s.quality) {
+      this.qualityState = { ...createQualityState(s.quality, !s.autoQuality), steps: this.qualityState.steps };
+    }
+    this.qualityState.locked = !s.autoQuality;
     this.applyQuality();
     if (this.phase === "menu") this.camera.fov = s.fov;
     this.camera.updateProjectionMatrix();
@@ -1453,7 +1496,11 @@ export class Game {
     // A boot ducking the ambience is what makes a footstep audible in a firefight
     // and, from the top three onward, what makes it *tense* (task 5F).
     footstep: (surf, vol) => {
-      audio.footstep(surf, vol);
+      // 5K: indoors the floor is a floor, not terrain. A bunker rings, a room
+      // creaks, and either way the material is picked from the zone the player
+      // is standing in rather than from the ground height.
+      const material = this.acousticZone === "bunker" ? "metal" : this.acousticZone === "interior" ? "wood" : surf;
+      audio.footstepMaterial(material, vol);
       audio.duckAmbience(vol > 1 ? 0.45 : 0.3);
     },
     healSound: (k) => (k === "plate" ? audio.plate() : audio.heal()),
@@ -1471,7 +1518,7 @@ export class Game {
     // Phase 5F: the self-revive channel finished. The kit is already spent.
     selfRevived: () => {
       audio.contractDone();
-      audio.stinger(true);
+      audio.stinger("victory");
       this.announce("BACK UP", "Self-revive complete — move", "good");
       this.camShake = Math.min(0.6, this.camShake + 0.2);
     },
@@ -1682,7 +1729,15 @@ export class Game {
       const miss = distanceToRay(eye, origin, dir);
       if (isNearMiss(miss, eye.distanceTo(origin))) {
         const bearing = Math.atan2(origin.x - eye.x, origin.z - eye.z);
-        audio.whizBy(nearMissPan(bearing, this.player.yaw));
+        const pan = nearMissPan(bearing, this.player.yaw);
+        audio.whizBy(pan);
+        // 5K: inside 4 m the round also *cracks* — a transient the mix uses to
+        // tell "somebody is shooting near you" from "somebody is shooting".
+        audio.crack(miss, pan);
+        if (miss <= 4 && this.time - this.lastCrackCallout > 6) {
+          this.lastCrackCallout = this.time;
+          this.callout("crack", `${miss.toFixed(1)} m past your head`);
+        }
         this.emit({ type: "nearMiss", angle: bearing });
       }
     }
@@ -2291,7 +2346,7 @@ export class Game {
       this.maskLoop?.stop();
       this.maskLoop = null;
       this.announce("YOU ARE DOWN", "A squadmate is coming — stay alive", "warn");
-      audio.stinger(false);
+      audio.stinger("defeat");
       return;
     }
     this.killPlayer(cause);
@@ -2321,7 +2376,7 @@ export class Game {
     this.grenadeArc?.hide();
     const info = this.buildDeathInfo(cause);
     this.deathInfo = info;
-    audio.stinger(false);
+    audio.stinger("defeat");
     this.emitKillfeed(cause.killer, this.callsign, info.weapon, cause.headshot, cause.isAi === false);
     this.controls.release();
     // The card is interactive: the cursor belongs to it until it is dismissed.
@@ -2409,7 +2464,7 @@ export class Game {
       xpBefore: this.xpAtDeploy,
     };
     this.setPhase(won ? "victory" : "defeat");
-    audio.stinger(won);
+    audio.stinger(won ? "victory" : "defeat");
     this.controls.release();
     this.emit({ type: "matchEnd", stats });
     this.onMatchEnd?.(stats);
@@ -2746,6 +2801,136 @@ export class Game {
    * the red-shift. Putting the mask on and taking it off are announced once each,
    * which is why `putOn`/`putOff` come back from the pure step.
    */
+  /**
+   * The acoustic map (5K): the six interior sites and Bunker 07, as boxes.
+   *
+   * Built once from `INTERIOR_SITES` rather than hand-typed, so moving a lobby
+   * moves its reverb with it. `zoneAt` is a linear scan over eight boxes, which
+   * is cheaper than the frame it runs in.
+   */
+  private buildAcousticMap(): AcousticVolume[] {
+    const volumes: AcousticVolume[] = [];
+    for (const site of INTERIOR_SITES) {
+      const floor = terrainHeight(site.x, site.z);
+      // The sites are single rooms with a doorway; 7 m each way is the shell.
+      volumes.push(volumeAt(site.name, "interior", site.x, site.z, 7, 7, floor, 4.2));
+    }
+    // Bunker 07 is its own zone: a concrete box under the military base.
+    const bunker = landmarkById("bunker");
+    const bx = bunker.x;
+    const bz = bunker.z;
+    volumes.push(volumeAt("BUNKER 07", "bunker", bx, bz, 9, 9, terrainHeight(bx, bz), 6));
+    return volumes;
+  }
+
+  /** Moves the mix into the zone the player is standing in (5K). */
+  private updateAcoustics(dt: number): void {
+    const p = this.player.pos;
+    const zone = zoneAt(p.x, p.y, p.z, this.acousticVolumes);
+    if (zone !== this.acousticZone) {
+      const from = this.acousticZone;
+      this.acousticZone = zone;
+      audio.setAcousticZone(zone);
+      this.acousticTransitions += 1;
+      // A zone change is information: the player should hear that they are
+      // indoors before they see it, and (with subtitles on) read it too.
+      if (zone === "bunker") this.announce("BUNKER 07", "Concrete and a long tail", "info");
+      else if (zone !== "open" && from === "open") this.announce("INDOORS", "The tail tightens", "info");
+    }
+
+    // The hum is one loop for the whole match: started lazily (the audio graph
+    // only exists after the first user gesture) and steered, never re-created.
+    if (!this.supplyHum && audio.ctx) this.supplyHum = audio.startSupplyHum();
+
+    // ---- occlusion: the nearest chest's hum is muffled by walls ----
+    const chest = this.nearestChest();
+    if (chest && this.supplyHum) {
+      const occ = occlusion(p.x, p.y + 1.4, p.z, chest.x, chest.y, chest.z, this.acousticBlockers());
+      const dist = Math.hypot(chest.x - p.x, chest.z - p.z);
+      const air = airAbsorb(dist);
+      const level = clamp(1 - dist / 18, 0, 1) * occ.gain * air.gain;
+      this.supplyHumAt(chest, level);
+      if (level > 0.02) this.acousticOcclusions += 1;
+    } else if (this.supplyHum) {
+      this.supplyHumAt(null, 0);
+    }
+
+    // ---- the tension bed ----
+    const alive = this.aliveCount();
+    const tense = alive <= 3 && this.phase === "combat" && !this.player.dead;
+    if (tense && !this.heartBed) {
+      this.heartBed = audio.startHeartbeatBed(alive);
+      this.heartBedStart += 1;
+    } else if (!tense && this.heartBed) {
+      this.heartBed.stop();
+      this.heartBed = null;
+      this.heartBedStop += 1;
+    }
+    this.heartBed?.setParam?.("alive", alive);
+    this.heartBpm = tense ? heartbeatBpm(alive) : 0;
+    // The bed is meant to read as *your* pulse, so the world ducks under it —
+    // and it re-ducks every couple of seconds rather than every frame, because
+    // a duck per frame is a filter sweep, not tension.
+    if (tense) {
+      this.heartDuckT -= dt;
+      if (this.heartDuckT <= 0) {
+        this.heartDuckT = 2.2;
+        audio.duckAmbience(ACOUSTICS.heartbeat.duck);
+      }
+    } else {
+      this.heartDuckT = 0;
+    }
+  }
+
+  /** Closest chest to the player, or `null` when none is in hum range. */
+  private nearestChest(): { x: number; y: number; z: number } | null {
+    let best: { x: number; y: number; z: number } | null = null;
+    let bd = 18;
+    for (const c of this.loot.crates) {
+      const d = Math.hypot(c.pos.x - this.player.pos.x, c.pos.z - this.player.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = { x: c.pos.x, y: c.pos.y, z: c.pos.z };
+      }
+    }
+    return best;
+  }
+
+  /** Collider boxes the occlusion test needs (thin, cached view). */
+  private acousticBlockers(): { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number }[] {
+    if (this.blockerCache !== null) return this.blockerCache;
+    const boxes = this.world.colliders.map((c) => ({
+      minX: c.min.x,
+      maxX: c.max.x,
+      minY: c.min.y,
+      maxY: c.max.y,
+      minZ: c.min.z,
+      maxZ: c.max.z,
+    }));
+    this.blockerCache = boxes;
+    return boxes;
+  }
+
+  private supplyHumAt(pos: { x: number; z: number } | null, level: number): void {
+    audio.supplyHumAt(pos, level);
+    this.supplyHumLevel = level;
+  }
+
+  // ---- 5K acoustic state (declared here so the wiring below reads in order) ----
+  private acousticVolumes: AcousticVolume[] = [];
+  private acousticZone: AcousticZone = "open";
+  private acousticTransitions = 0;
+  private acousticOcclusions = 0;
+  private heartBed: ReturnType<typeof audio.startHeartbeatBed> = null;
+  private heartBedStart = 0;
+  private heartBedStop = 0;
+  private heartBpm = 0;
+  private heartDuckT = 0;
+  private supplyHum: ReturnType<typeof audio.startSupplyHum> = null;
+  private supplyHumLevel = 0;
+  private blockerCache: { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number }[] | null = null;
+  private lastCrackCallout = -99;
+
   private updateGasMask(dt: number): void {
     const p = this.player;
     const phase = this.zone.phase + 1;
@@ -2766,6 +2951,9 @@ export class Game {
         this.announce("FILTER SPENT", "The mask is dry — get out of the gas", "warn");
       }
     }
+
+    // 5K: the mask is a bus, not a cue — the whole world goes dull with it on.
+    audio.setMasked(p.maskOn);
 
     // Exposure drives the grade: full red in the gas without a filter, a softer
     // shift with one on, nothing at all inside the circle.
@@ -2794,6 +2982,8 @@ export class Game {
       alive <= 1 ? 1 : 1 - (alive - 1) / 6,
       finalPhase ? 0.5 + 0.5 * (this.zone.phase / this.zone.phaseCount) : 0,
     );
+    // 5K: the bed carries the cadence (60 → 104 BPM from the pure curve) and
+    // the discrete thump is the accent on top of it. Both stop together.
     const interval = 1.05 - 0.42 * Math.min(1, pressure);
     this.heartbeatT -= dt;
     if (this.heartbeatT <= 0) {
@@ -3411,6 +3601,10 @@ export class Game {
       this.perf.countersFrom(this.renderer.info);
     }
 
+    // 5N: one frame-time sample per rendered frame. `dt` is clamped to 50 ms
+    // for the simulation, so the raw measurement is passed separately.
+    this.autoQualityStep(dt);
+
     // HUD at ~12Hz
     this.hudAcc += dt;
     if (this.hudAcc > 0.08) {
@@ -3424,6 +3618,31 @@ export class Game {
     this.input.lookDY = 0;
     this.input.justPressed.clear();
   };
+
+  /**
+   * Feeds the stepper one frame and applies a tier change.
+   *
+   * Locked while the player has auto-adjust off, while paused, and in the menu:
+   * a menu frame is not representative of a match and stepping there would
+   * silently change the preset a player picked.
+   */
+  private autoQualityStep(dt: number): void {
+    if (!this.settings.autoQuality) return;
+    if (this.paused || this.phase === "menu") return;
+    // What this frame actually took: CPU work measured so far plus the gap we
+    // already waited for. The GPU cost lands in the same wall clock gap, so the
+    // frame time is the honest number.
+    const frameMs = dt * 1000;
+    // The stepper is fed the *frame* time; `dt` is already clamped to 50 ms by
+    // the loop, which is exactly the hitch guard the stepper wants.
+    const result = stepQuality(this.qualityState, frameMs, Math.min(frameMs, AUTO_QUALITY.slowForMs));
+    this.qualityState = result.state;
+    if (!result.changed) return;
+    this.settings = { ...this.settings, quality: result.state.quality };
+    this.applyQuality();
+    this.autoQualityNotice = { quality: result.state.quality, at: this.time };
+    this.emit({ type: "quality", quality: result.state.quality, reason: "auto" });
+  }
 
   private updateMenu(dt: number) {
     this.menuAngle += dt * 0.03;
@@ -3611,6 +3830,7 @@ export class Game {
     this.updateGrenades(dt);
     this.updateZone(dt);
     this.updateGasMask(dt);
+    this.updateAcoustics(dt);
     this.updateFinalCircle(dt);
     this.updateSupply(dt);
     this.updateSkirmish(dt);

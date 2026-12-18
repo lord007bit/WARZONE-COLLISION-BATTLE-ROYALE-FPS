@@ -30,6 +30,7 @@ import {
   cloneLoadouts,
   toggleAttachment,
   weaponBars,
+  LOADOUT_RARITY,
   weaponStats,
   weaponsByClass,
   withWeapon,
@@ -38,19 +39,30 @@ import {
 } from "@/lib/loadouts";
 import { WeaponPreview } from "@/game/weaponPreview";
 import { audio } from "@/game/audio";
+import ArmoryRange from "./ArmoryRange";
+import { perkStatRows } from "@/lib/perks";
 
 interface Props {
   loadouts: Loadouts;
   /** Career level; drives which finishes are unlocked. */
   level: number;
   onChange: (next: Loadouts) => void;
+  /** Equipped tactical perks (5L); the read-out shows what they move. */
+  perks?: readonly string[];
 }
 
-export default function Armory({ loadouts, level, onChange }: Props) {
+export default function Armory({ loadouts, level, onChange, perks = [] }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const previewRef = useRef<WeaponPreview | null>(null);
   /** Which of the two weapon slots the middle column is editing. */
   const [slotKind, setSlotKind] = useState<"primary" | "secondary">("primary");
+  /**
+   * INSPECT is the preview; RANGE is the same canvas with a dummy beside it.
+   * One renderer either way — the range never creates a second context.
+   */
+  const [tab, setTab] = useState<"inspect" | "range">("inspect");
+  /** Which attachment slot the camera is zoomed on (null = whole weapon). */
+  const [zoomSlot, setZoomSlot] = useState<AttachSlot | null>(null);
   const dragging = useRef(false);
   const lastPointer = useRef({ x: 0, y: 0 });
 
@@ -61,6 +73,24 @@ export default function Armory({ loadouts, level, onChange }: Props) {
   const stats = useMemo(() => weaponStats(cfg.defId, cfg.attachments), [cfg]);
   const baseStats = useMemo(() => weaponStats(cfg.defId, {}), [cfg.defId]);
   const bars = useMemo(() => weaponBars(cfg.defId, stats), [cfg.defId, stats]);
+  /**
+   * Only the axes the equipped perks actually move: a list of twelve rows where
+   * ten say "+0%" is noise. "Better" depends on the axis — less reload is good,
+   * more speed is good — so the sign is judged per label.
+   */
+  const perkRows = useMemo(() => {
+    const lowerIsBetter = new Set(["RELOAD", "ADS", "RECOIL", "SWAY", "FOOTSTEP"]);
+    return perkStatRows(perks).flatMap((row) => {
+      if (row.percent === null) return [{ label: row.label, text: row.note ?? "—", better: true }];
+      if (row.percent === 0) return [];
+      const positive = row.percent > 0;
+      return [{
+        label: row.label,
+        text: `${positive ? "+" : ""}${row.percent.toFixed(1)}%`,
+        better: lowerIsBetter.has(row.label) ? !positive : positive,
+      }];
+    });
+  }, [perks]);
 
   /** The exact instance the view model should build (same code path as in game). */
   const previewWeapon = useMemo<WeaponInstance>(
@@ -96,6 +126,13 @@ export default function Armory({ loadouts, level, onChange }: Props) {
     previewRef.current?.setWeapon(previewWeapon);
   }, [previewWeapon]);
 
+  // 5L: focusing an attachment slot pushes the preview camera in on it, and
+  // leaving the tab (or clearing the slot) pulls it back out. `focusSlot` is a
+  // no-op without WebGL, so an armory on a fallback renderer still works.
+  useEffect(() => {
+    previewRef.current?.focusSlot?.(tab === "inspect" ? zoomSlot : null);
+  }, [zoomSlot, tab]);
+
   const updateWeapon = (patch: Partial<LoadoutWeapon>) => {
     audio.uiClick();
     const next = cloneLoadouts(loadouts);
@@ -113,6 +150,7 @@ export default function Armory({ loadouts, level, onChange }: Props) {
   };
 
   const onAttachment = (slot: AttachSlot, id: string) => {
+    setZoomSlot(id ? slot : null);
     audio.uiClick();
     const next = cloneLoadouts(loadouts);
     const target = next.loadouts[next.activeIndex] ?? next.loadouts[0];
@@ -246,7 +284,21 @@ export default function Armory({ loadouts, level, onChange }: Props) {
             return (
               <div key={slot} className="panel px-2.5 py-2">
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[9px] tracking-[0.25em] text-white/40">{label}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      audio.uiCue("hover");
+                      setTab("inspect");
+                      setZoomSlot((current) => (current === slot ? null : slot));
+                    }}
+                    className={[
+                      "text-[9px] tracking-[0.25em] transition",
+                      zoomSlot === slot ? "text-[var(--hazard)]" : "text-white/40 hover:text-white/75",
+                    ].join(" ")}
+                    title="Zoom the preview on this mount"
+                  >
+                    {label} {zoomSlot === slot ? "◉" : "◎"}
+                  </button>
                   {mounted ? (
                     <button
                       onClick={() => onAttachment(slot, mounted)}
@@ -326,8 +378,31 @@ export default function Armory({ loadouts, level, onChange }: Props) {
 
       {/* ---------------- preview + stats ---------------- */}
       <div className="col-span-4 flex flex-col gap-2 min-h-0">
-        <div className="text-[10px] tracking-[0.3em] text-white/40 font-semibold flex items-center gap-1.5">
-          <Crosshair size={10} /> LIVE PREVIEW
+        <div className="flex items-center justify-between">
+          <div className="flex gap-1">
+            {(["inspect", "range"] as const).map((id) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  audio.uiCue("click");
+                  setTab(id);
+                }}
+                className={[
+                  "px-2.5 py-1 rounded-sm border text-[9px] tracking-[0.25em] transition",
+                  tab === id
+                    ? "border-[var(--hazard)] text-[var(--hazard)] bg-[var(--hazard)]/10"
+                    : "border-white/10 text-white/45 hover:border-white/30",
+                ].join(" ")}
+                aria-pressed={tab === id}
+              >
+                {id === "inspect" ? "INSPECT" : "RANGE"}
+              </button>
+            ))}
+          </div>
+          <div className="text-[9px] tracking-[0.25em] text-white/30 flex items-center gap-1">
+            <Crosshair size={9} /> {tab === "inspect" ? "LIVE PREVIEW" : "BALLISTIC TEST"}
+          </div>
         </div>
         <div className="panel clip-corner relative h-[190px] shrink-0 overflow-hidden">
           <canvas
@@ -362,7 +437,18 @@ export default function Armory({ loadouts, level, onChange }: Props) {
           )}
         </div>
 
-        <div className="panel clip-corner p-2.5 flex-1 min-h-0 overflow-y-auto">
+        {tab === "range" && (
+          <div className="panel clip-corner p-2.5 flex-1 min-h-0 overflow-y-auto">
+            <ArmoryRange defId={cfg.defId} attachments={cfg.attachments} rarity={LOADOUT_RARITY} />
+          </div>
+        )}
+
+        <div
+          className={[
+            "panel clip-corner p-2.5 flex-1 min-h-0 overflow-y-auto",
+            tab === "range" ? "hidden" : "",
+          ].join(" ")}
+        >
           <div className="text-[9px] tracking-[0.25em] text-white/40 font-semibold mb-1.5">BALLISTICS</div>
           <div className="flex flex-col gap-1">
             {STAT_ROWS.map((row) => {
@@ -411,6 +497,26 @@ export default function Armory({ loadouts, level, onChange }: Props) {
                 </div>
               </div>
             ))}
+          </div>
+
+          {/* 5L: what the equipped perks actually move, so a perk choice is a
+              number the player can check in the armory rather than a promise. */}
+          <div className="mt-2.5 border-t border-white/10 pt-2">
+            <div className="text-[9px] tracking-[0.25em] text-white/40 font-semibold mb-1">TACTICAL PERKS</div>
+            {perkRows.length === 0 ? (
+              <div className="text-[10px] text-white/30">No perk effects. Equip three in the career panel.</div>
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {perkRows.map((row) => (
+                  <div key={row.label} className="flex items-center justify-between text-[10px]">
+                    <span className="text-white/45 tracking-wider">{row.label}</span>
+                    <span className={row.better ? "text-[var(--good)] tabular-nums" : "text-[var(--danger)] tabular-nums"}>
+                      {row.text}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>

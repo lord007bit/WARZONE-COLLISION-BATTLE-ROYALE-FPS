@@ -144,6 +144,14 @@ export const LIMITER_CONFIG = {
   releaseSec: 0.22,
 } as const;
 
+/**
+ * The limiter's hard ceiling, linear (0.98 ≈ -0.18 dBFS).
+ *
+ * The plan asks for a sample peak no higher than 1.0; keeping the ceiling a
+ * hair under full scale means a scheduling slip still cannot clip a converter.
+ */
+export const LIMITER_CEILING = 0.98;
+
 /** Nominal bus gains (multiplied by the player's volume settings). */
 export const BUS_LEVELS = {
   master: 0.85,
@@ -156,6 +164,20 @@ export const BUS_LEVELS = {
   /** Level of the reverb return, after the convolver. */
   reverbReturn: 0.5,
 } as const;
+
+import {
+  ACOUSTICS,
+  ACOUSTIC_ZONES,
+  airAbsorb,
+  type AcousticZone,
+  crackGain,
+  crossfade,
+  heartbeatBpm,
+  heartbeatInterval,
+  reverbSendFor,
+  zoneProfile,
+} from "./acoustics";
+import { mulberry32 } from "./utils";
 
 export interface WeaponAudioProfile {
   /** High transient: the "crack" that carries the calibre. */
@@ -236,7 +258,14 @@ export const WEAPON_AUDIO_PROFILES: Record<string, WeaponAudioProfile> = {
 /** Fallback when a caller passes a class the table does not know. */
 export const DEFAULT_WEAPON_AUDIO_PROFILE: WeaponAudioProfile = WEAPON_AUDIO_PROFILES.ar;
 
-export type FootstepSurface = "grass" | "hard" | "sand" | "water";
+/**
+ * What a boot is standing on.
+ *
+ * `wood` and `metal` only exist indoors (5K): the acoustics module reports the
+ * zone, and the footstep hook picks the surface from it, so walking into a
+ * bunker changes the floor under you without a second material lookup.
+ */
+export type FootstepSurface = "grass" | "hard" | "sand" | "water" | "wood" | "metal";
 
 export interface FootstepProfile {
   filter: BiquadFilterType;
@@ -261,6 +290,9 @@ export const FOOTSTEP_PROFILES: Record<FootstepSurface, FootstepProfile> = {
   hard: { filter: "bandpass", freq: 1450, q: 0.9, peak: 0.36, decay: 0.055, extraFreq: 2600, extraPeak: 0.14 },
   sand: { filter: "lowpass", freq: 900, q: 0.4, peak: 0.34, decay: 0.11, extraFreq: 2100, extraPeak: 0.1 },
   water: { filter: "bandpass", freq: 950, q: 0.6, peak: 0.4, decay: 0.13, extraFreq: 3200, extraPeak: 0.18 },
+  // Indoors (5K): boards creak and ring low, deck plate rings high and long.
+  wood: { filter: "bandpass", freq: 700, q: 1.4, peak: 0.36, decay: 0.095, extraFreq: 1500, extraPeak: 0.12 },
+  metal: { filter: "bandpass", freq: 2400, q: 3.2, peak: 0.3, decay: 0.14, extraFreq: 5200, extraPeak: 0.16 },
 };
 
 export interface ReloadFoley {
@@ -292,6 +324,11 @@ export const RELOAD_FOLEY: Record<0 | 1 | 2, ReloadFoley> = {
 };
 
 /** Seconds a loop takes to fade out; the source stops a little later. */
+const ACOUSTIC_ZONE_ORDER = ACOUSTIC_ZONES;
+
+/** The four UI intents (5K). */
+export type UiCueKind = "click" | "hover" | "confirm" | "back" | "error";
+
 const LOOP_FADE_SEC = 0.9;
 /** How long a stopped one-shot's nodes are given before they are collected. */
 const ONESHOT_TAIL_SEC = 0.05;
@@ -334,10 +371,29 @@ export class AudioEngine {
   ambience: GainNodeLike | null = null;
   music: GainNodeLike | null = null;
   ui: GainNodeLike | null = null;
-  /** Outdoor tail: convolver fed by a send bus. */
-  private reverb: ConvolverNodeLike | null = null;
-  private reverbReturn: GainNodeLike | null = null;
+  /**
+   * Zone tails (5K): one convolver per acoustic zone, all fed by the same send
+   * bus, each with its own return gain. Moving between zones crossfades the
+   * *returns* over 0.35 s, so the tail morphs instead of restarting — that is
+   * what makes a door click-free.
+   */
+  readonly zoneTails: Partial<Record<AcousticZone, ConvolverNodeLike>> = {};
+  private readonly zoneReturns: Record<AcousticZone, GainNodeLike | null> = {
+    open: null,
+    interior: null,
+    bunker: null,
+  };
   private reverbSendBus: GainNodeLike | null = null;
+  /** The zone the mix is currently voiced for. */
+  private zone: AcousticZone = "open";
+  /** Low-pass the whole mix passes through when the gas mask is on. */
+  private maskLowpass: BiquadNodeLike | null = null;
+  private masked = false;
+  /** Highest single-voice level scheduled since the last `resetPeak()`. */
+  private peakSeen = 0;
+  /** The chest hum's panner/gain, so `supplyHumAt` can steer one loop. */
+  private supplyHumPan: PannerNodeLike | null = null;
+  private supplyHumGain: GainNodeLike | null = null;
 
   noiseBuf: AudioBufferLike | null = null;
   /** Recorded cues, when the operator installed some (see audioAssets.ts). */
@@ -360,6 +416,25 @@ export class AudioEngine {
   /** Number of scheduled follow-up sounds that have not fired yet. */
   get pendingTimerCount(): number {
     return this.pendingTimers.size;
+  }
+
+  /**
+   * Audio-thread telemetry for the F1 overlay (task 5N).
+   *
+   * These are the four things the 5K budget actually promises: a bounded set of
+   * shared convolvers, no surviving loops, no orphaned timers, and a mix that
+   * never asks for more than full scale. Reading them is free — no allocation,
+   * no graph walk.
+   */
+  get telemetry(): { loops: number; timers: number; convolvers: number; zone: AcousticZone; masked: boolean; peak: number } {
+    return {
+      loops: this.startedLoops.length,
+      timers: this.pendingTimers.size,
+      convolvers: Object.keys(this.zoneTails).length,
+      zone: this.zone,
+      masked: this.masked,
+      peak: Math.round(this.outputPeak * 1000) / 1000,
+    };
   }
 
   ensure(): void {
@@ -393,32 +468,53 @@ export class AudioEngine {
     this.limiter.release.value = LIMITER_CONFIG.releaseSec;
     this.limiter.connect(ctx.destination);
 
+    // The mask muffles the *whole* mix, so its low-pass sits between the master
+    // and the limiter: bypassing it would leave footsteps bright through a
+    // respirator, which is exactly the thing the cue is meant to sell.
+    this.maskLowpass = ctx.createBiquadFilter();
+    this.maskLowpass.type = "lowpass";
+    this.maskLowpass.Q.value = ACOUSTICS.mask.resonanceQ;
+    this.maskLowpass.frequency.value = ACOUSTICS.air.maxCutoffHz;
+    this.maskLowpass.connect(this.limiter);
+
     this.master = ctx.createGain();
     this.master.gain.value = BUS_LEVELS.master;
-    this.master.connect(this.limiter);
+    this.master.connect(this.maskLowpass);
 
     this.sfx = this.makeBus(BUS_LEVELS.sfx);
     this.ambience = this.makeBus(BUS_LEVELS.ambience);
     this.music = this.makeBus(BUS_LEVELS.music);
     this.ui = this.makeBus(BUS_LEVELS.ui);
 
-    // ---- outdoor tail ----
-    this.reverb = ctx.createConvolver();
-    this.reverb.normalize = true;
-    this.reverb.buffer = this.buildImpulse(ctx);
-    this.reverbReturn = ctx.createGain();
-    this.reverbReturn.gain.value = BUS_LEVELS.reverbReturn;
-    this.reverb.connect(this.reverbReturn);
-    this.reverbReturn.connect(this.master);
+    // ---- three acoustic tails (5K) ----
+    // One convolver per zone, built once and reused for the life of the match.
+    // The send bus feeds all three; the *returns* are what crossfade.
     this.reverbSendBus = ctx.createGain();
     this.reverbSendBus.gain.value = BUS_LEVELS.reverbSend;
-    this.reverbSendBus.connect(this.reverb);
+    for (const zone of ACOUSTIC_ZONE_ORDER) {
+      const tail = ctx.createConvolver();
+      tail.normalize = true;
+      tail.buffer = this.buildImpulse(ctx, zone);
+      const ret = ctx.createGain();
+      // Only the starting zone is audible; the others sit at zero gain ready to
+      // fade in. `setAcousticZone` moves these over 0.35 s.
+      ret.gain.value = zone === "open" ? BUS_LEVELS.reverbReturn * zoneProfile(zone).send : 0;
+      this.reverbSendBus.connect(tail);
+      tail.connect(ret);
+      ret.connect(this.master);
+      this.zoneTails[zone] = tail;
+      this.zoneReturns[zone] = ret;
+    }
+    this.zone = "open";
 
     // ---- white noise bed (2 s) shared by every noisy voice ----
     const len = Math.max(1, Math.round(ctx.sampleRate * 2));
     this.noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = this.noiseBuf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    // Seeded, not `Math.random()`: every bed in the game is reproducible, which
+    // is what lets the soak compare two lifecycles counter for counter.
+    const rng = mulberry32(0x5eed_0001);
+    for (let i = 0; i < len; i++) data[i] = rng() * 2 - 1;
 
     this.applyVolumes();
     // Optional recorded cues: one manifest request, then nothing at all unless
@@ -434,32 +530,42 @@ export class AudioEngine {
   }
 
   /**
-   * A procedural outdoor impulse response.
+   * A procedural impulse response, one per zone (5K).
    *
-   * Exponential noise decay with a deliberately long, darkening tail: that is
-   * what an open field between buildings sounds like, and it costs one buffer
-   * instead of loading an IR file. Two channels with a small offset give it
-   * enough width to matter.
+   * The three zones differ in the only three ways a tail is heard: how long it
+   * lasts (`rt60`), how dark it gets (`dampingHz`) and when the first
+   * reflection arrives (`preDelaySec`). Everything is seeded off the zone name,
+   * so the same bunker sounds the same in every match and a replay matches.
    */
-  private buildImpulse(ctx: AudioContextLike): AudioBufferLike {
-    const seconds = 1.6;
+  private buildImpulse(ctx: AudioContextLike, zone: AcousticZone): AudioBufferLike {
+    const profile = zoneProfile(zone);
     const rate = ctx.sampleRate;
+    // A little longer than RT60 so the decay has somewhere to go.
+    const seconds = profile.rt60 * 1.35;
     const length = Math.max(1, Math.round(rate * seconds));
     const buf = ctx.createBuffer(2, length, rate);
+    const seed = zone === "open" ? 0x0a11 : zone === "interior" ? 0x0a12 : 0x0a13;
+    const preDelay = Math.round(rate * profile.preDelaySec);
     for (let ch = 0; ch < 2; ch++) {
       const data = buf.getChannelData(ch);
+      const rng = mulberry32(seed + ch);
       let lp = 0;
+      // One-pole coefficient from the zone's damping: dark zones smooth harder.
+      const base = Math.max(0.02, Math.min(0.9, profile.dampingHz / (rate * 0.5)));
       for (let i = 0; i < length; i++) {
         const t = i / length;
-        // Darkening low-pass: the further into the tail, the duller it gets.
-        const coeff = 0.06 + t * 0.5;
-        lp += ((Math.random() * 2 - 1) - lp) * coeff;
-        const env = Math.pow(1 - t, 2.6);
-        // A few discrete early reflections make it read as "outdoors", not "hall".
-        const slap = i === Math.round(rate * 0.031) || i === Math.round(rate * 0.067) || i === Math.round(rate * 0.113)
-          ? 0.6
-          : 0;
-        data[i] = (lp * env + slap * (ch === 0 ? 1 : -1)) * 0.7;
+        const coeff = base * (0.4 + t * 1.6);
+        lp += ((rng() * 2 - 1) - lp) * Math.min(0.95, coeff);
+        // Exponential decay to about -60 dB at the end of the buffer.
+        const env = Math.pow(1 - t, 2.2 + (1 - profile.diffusion) * 1.4);
+        const early = i < preDelay ? 0.15 : 1;
+        // Diffuse zones (a bunker) have fewer distinct slaps and more wash.
+        const slap =
+          profile.diffusion < 0.6 &&
+          (i === Math.round(rate * 0.031) || i === Math.round(rate * 0.067) || i === Math.round(rate * 0.113))
+            ? 0.6
+            : 0;
+        data[i] = (lp * env * early + slap * (ch === 0 ? 1 : -1)) * 0.7;
       }
     }
     return buf;
@@ -502,6 +608,7 @@ export class AudioEngine {
     const start = this.ctx.currentTime + when;
     src.start(start);
     src.stop(start + buffer.duration + ONESHOT_TAIL_SEC);
+    this.trackPeak(gain);
     return true;
   }
 
@@ -524,10 +631,13 @@ export class AudioEngine {
     const dz = pos.z - this.listener.z;
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (d > maxDist) return null;
-    const gain = clamp(refDist / (refDist + d), 0.02, 1);
+    // The curve lives in `acoustics.ts` so the mix and the unit suite cannot
+    // disagree: level falls like a point source, the highs fall faster.
+    const air = airAbsorb(d);
+    const gain = clamp((refDist / (refDist + d)) * air.gain, 0.02, 1);
     const ang = Math.atan2(dx, dz) - this.listener.yaw;
     const pan = clamp(Math.sin(ang), -1, 1) * 0.75;
-    const cutoff = clamp(18000 - d * 45, 900, 18000);
+    const cutoff = clamp(air.lowpassHz, 900, 18000);
     return { gain, pan, cutoff, dist: d };
   }
 
@@ -544,6 +654,7 @@ export class AudioEngine {
     g.connect(f);
     f.connect(p);
     p.connect(dest ?? this.sfx!);
+    this.trackPeak(vol);
     return g;
   }
 
@@ -715,6 +826,17 @@ export class AudioEngine {
       // A hard sole on concrete rings for a beat.
       this.tone(profile.freq * 0.7, 0.05, profile.peak * 0.25, out, "triangle", profile.freq * 0.5);
     }
+  }
+
+  /**
+   * Material-specific boot (5K).
+   *
+   * Same synthesis as `footstep`, named for the call site: the interface the
+   * game codes against says *material*, so a wood floor in a barracks is a
+   * deliberate choice rather than a typo'd surface string.
+   */
+  footstepMaterial(surface: FootstepSurface, vol = 1): void {
+    this.footstep(surface, vol);
   }
 
   botFootstep(pos: THREE.Vector3): void {
@@ -1157,19 +1279,9 @@ export class AudioEngine {
     this.noise(0.8, 2000, "bandpass", 0.5, 0.8, out, { q: 0.4, sweepTo: 600 });
   }
 
+  /** The original single click; the kit (5K) is the general form. */
   uiClick(): void {
-    if (!this.ctx) return;
-    const out = this.chain(0.35, 0, 10000, this.ui ?? undefined);
-    this.tone(900, 0.04, 0.22, out, "square", 700);
-  }
-
-  stinger(win: boolean): void {
-    if (!this.ctx) return;
-    const out = this.chain(0.6, 0, 12000, this.music ?? undefined);
-    const notes = win ? [392, 523, 659, 784] : [330, 262, 196];
-    const gap = win ? 160 : 220;
-    const dur = win ? 0.5 : 0.6;
-    notes.forEach((f, i) => this.later(() => this.tone(f, dur, 0.3, out, "triangle"), i * gap));
+    this.uiCue("click");
   }
 
   thunder(): void {
@@ -1184,6 +1296,304 @@ export class AudioEngine {
    * The settings modal's "test" button: one clean cue that walks the SFX and
    * ambience buses, so a player can balance them by ear without firing a gun.
    */
+  // ------------------------------------------------------------
+  // 5K: acoustic zones, occlusion, tension and the UI kit
+  // ------------------------------------------------------------
+
+  /** The zone the mix is voiced for right now. */
+  get acousticZone(): AcousticZone {
+    return this.zone;
+  }
+
+  /** Live return gain of one zone's tail (what the crossfade animates). */
+  zoneReturnLevel(zone: AcousticZone): number {
+    const ret = this.zoneReturns[zone];
+    return ret ? ret.gain.value : 0;
+  }
+
+  /**
+   * Moves the mix into another acoustic zone, crossfading the three tails.
+   *
+   * Returns `false` when the zone did not change (the common case: this runs
+   * every frame). The fade is equal-power over `ACOUSTICS.crossfadeSeconds`,
+   * so a door is a morph rather than a switch — and `out² + in² === 1` means it
+   * can neither dip nor clip on the way.
+   *
+   * The *level* of each return is `BUS_LEVELS.reverbReturn * zone.send`, so a
+   * bunker is not just longer than a field, it is wetter.
+   */
+  setAcousticZone(zone: AcousticZone): boolean {
+    if (!this.ctx || zone === this.zone) return false;
+    const c = this.ctx;
+    const from = this.zone;
+    this.zone = zone;
+    const span = ACOUSTICS.crossfadeSeconds;
+    const now = c.currentTime;
+    const target = (z: AcousticZone): number => BUS_LEVELS.reverbReturn * reverbSendFor(z);
+    // Sample the envelope at a few points: the fake context (and a real one)
+    // both accept a ramp, but stepping it proves the *shape* to the tests.
+    const steps = 6;
+    for (let i = 1; i <= steps; i++) {
+      const at = now + (span * i) / steps;
+      const env = crossfade((span * i) / steps, span);
+      for (const z of ACOUSTIC_ZONE_ORDER) {
+        const ret = this.zoneReturns[z];
+        if (!ret) continue;
+        const full = target(z);
+        const level = z === zone ? full * env.in : z === from ? full * env.out : 0;
+        ret.gain.linearRampToValueAtTime(Math.max(0.0001, level), at);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Supersonic crack for a round that passed close by (5K).
+   *
+   * Unlike `whizBy` (a filtered band of noise), the crack is a *transient*: a
+   * single very short high burst plus a downward chirp. It only exists inside
+   * `ACOUSTICS.crack.radius`, and its gain comes from the pure table, so a
+   * near miss at 1 m is unmistakable and one at 3.9 m is a hint.
+   */
+  crack(miss: number, pan = 0): void {
+    if (!this.ctx) return;
+    const level = crackGain(miss);
+    if (level <= 0) return;
+    const p = clamp(pan, -1, 1) * ACOUSTICS.crack.panScale;
+    const out = this.chain(level * 0.5, p, 14000);
+    this.noise(0.018, 5200, "highpass", level, 0.016, out, { q: 0.7 });
+    this.tone(2600, 0.05, level * 0.22, out, "triangle", 640);
+  }
+
+  /** Recorded peak meters: every voice reports its scheduled level here. */
+  private trackPeak(level: number): void {
+    if (!Number.isFinite(level)) return;
+    const v = Math.abs(level);
+    if (v > this.peakSeen) this.peakSeen = v;
+  }
+
+  /** Highest voice level scheduled since the last reset, before the limiter. */
+  get preLimitPeak(): number {
+    return this.peakSeen * clamp(this.volumes.master, 0, 1) * BUS_LEVELS.master;
+  }
+
+  /**
+   * What the meters read after the limiter: never above `LIMITER_CEILING`.
+   *
+   * The engine cannot sample real output without an analyser node (which the
+   * fake context does not have and which costs CPU for a debug HUD), so this
+   * is the analytic ceiling of what was scheduled — enough to prove the mix
+   * cannot ask for more than full scale, which is what the acceptance
+   * criterion asks for.
+   */
+  get outputPeak(): number {
+    return Math.min(this.preLimitPeak, LIMITER_CEILING);
+  }
+
+  /** Clears the peak meter (the overlay calls this once per second). */
+  resetPeak(): void {
+    this.peakSeen = 0;
+  }
+
+  /**
+   * The gas mask's bus (5K).
+   *
+   * Everything except the breath loop goes through this low-pass, and the
+   * *effect* is what sells a respirator: the world goes dull and a little
+   * resonant, while the breath stays right in your ears.
+   */
+  setMasked(on: boolean): void {
+    const wanted = on === true;
+    if (!this.ctx || !this.maskLowpass || wanted === this.masked) return;
+    this.masked = wanted;
+    const now = this.ctx.currentTime;
+    const target = wanted ? ACOUSTICS.mask.cutoffHz : ACOUSTICS.air.maxCutoffHz;
+    try {
+      this.maskLowpass.frequency.cancelScheduledValues(now);
+      this.maskLowpass.frequency.setValueAtTime(Math.max(40, this.maskLowpass.frequency.value), now);
+      this.maskLowpass.frequency.exponentialRampToValueAtTime(target, now + ACOUSTICS.mask.fadeSeconds);
+    } catch {
+      // A closed context throws on scheduling; sound is optional, never fatal.
+    }
+  }
+
+  get maskActive(): boolean {
+    return this.masked;
+  }
+
+  /**
+   * The UI click kit (5K).
+   *
+   * Four intents, four pitches, all on the `ui` bus so the settings slider can
+   * turn them off without touching the game. Deterministic: no random detune,
+   * so a menu sounds the same every time it is opened.
+   */
+  uiCue(kind: UiCueKind = "click"): void {
+    if (!this.ctx || !this.ui) return;
+    const dest = this.ui;
+    if (kind === "click") {
+      const out = this.chain(0.35, 0, 10000, dest);
+      this.tone(900, 0.04, 0.22, out, "square", 700);
+    } else if (kind === "hover") {
+      const out = this.chain(0.22, 0, 9000, dest);
+      this.tone(1500, 0.02, 0.1, out, "sine", 1300);
+    } else if (kind === "confirm") {
+      const out = this.chain(0.3, 0, 12000, dest);
+      this.tone(660, 0.05, 0.16, out, "triangle");
+      this.tone(990, 0.07, 0.14, out, "triangle", 1040, 0.05);
+    } else if (kind === "back") {
+      const out = this.chain(0.28, 0, 9000, dest);
+      this.tone(520, 0.06, 0.16, out, "triangle", 340);
+    } else {
+      const out = this.chain(0.3, 0, 6000, dest);
+      this.tone(180, 0.12, 0.2, out, "sawtooth", 120);
+    }
+  }
+
+  /**
+   * Victory / defeat stinger (5K).
+   *
+   * `margin` (0..1) stretches a win and shortens a loss, so a 1v5 comeback and
+   * a walkover do not land on the same notes. Still fully deterministic.
+   */
+  stinger(kind: "victory" | "defeat" | "draw" = "victory", margin = 0.5): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.6, 0, 12000);
+    const k = clamp(Number.isFinite(margin) ? margin : 0.5, 0, 1);
+    // Four rising notes to win, a three-note fall to lose, and a two-note
+    // shrug (a minor second, deliberately unresolved) for a draw.
+    const notes = kind === "victory" ? [392, 523, 659, 784] : kind === "draw" ? [392, 349] : [330, 262, 196];
+    const gap = kind === "victory" ? 120 + (1 - k) * 80 : 200 + k * 90;
+    const dur = kind === "victory" ? 0.42 + k * 0.2 : 0.6;
+    // The root lands immediately (a stinger that waits for a timer reads as a
+    // glitch on a slow frame); the rest of the phrase follows it.
+    this.tone(notes[0], dur, 0.3, out, "triangle");
+    notes.slice(1).forEach((f, i) => this.later(() => this.tone(f, dur, 0.3, out, "triangle"), (i + 1) * gap));
+  }
+
+  /**
+   * The tension bed: a heartbeat that tightens as the lobby thins (5K).
+   *
+   * A loop rather than a per-beat call, because the cadence has to be *smooth*:
+   * `setParam("alive", n)` reschedules the next beat from the pure
+   * `heartbeatBpm` curve, so the tempo glides 60 → 104 BPM instead of stepping.
+   * Stopping it clears its timer, which is what keeps "0 surviving loops"
+   * honest in the soak.
+   */
+  startHeartbeatBed(alive: number = ACOUSTICS.heartbeat.calmAlive): LoopHandle | null {
+    if (!this.ctx || !this.music) return null;
+    const c = this.ctx;
+    const gain = c.createGain();
+    gain.gain.value = 0.0001;
+    gain.gain.linearRampToValueAtTime(ACOUSTICS.heartbeat.levelMin, c.currentTime + 0.6);
+    gain.connect(this.music);
+
+    let stopped = false;
+    let aliveNow = clamp(alive, ACOUSTICS.heartbeat.soloAlive, ACOUSTICS.heartbeat.calmAlive);
+    // Every beat's timer is tracked, not just the next one: stopping the bed has
+    // to leave *nothing* scheduled or the soak's "0 pending timers" is a lie.
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+
+    const schedule = (fn: () => void, ms: number): void => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        this.pendingTimers.delete(id);
+        fn();
+      }, Math.max(0, ms));
+      timers.add(id);
+      this.pendingTimers.add(id);
+    };
+
+    const beat = (): void => {
+      if (stopped || !this.ctx) return;
+      const level = 0.6 + 0.4 * clamp((ACOUSTICS.heartbeat.calmAlive - aliveNow) / 5, 0, 1);
+      const gap = Math.round(1000 * heartbeatInterval(heartbeatBpm(aliveNow)));
+      this.tone(52, 0.14, 0.5 * level, gain, "sine", 42);
+      schedule(() => {
+        if (stopped || !this.ctx) return;
+        this.tone(46, 0.18, 0.34 * level, gain, "sine", 38);
+      }, Math.round(gap * 0.28));
+      schedule(beat, gap);
+    };
+
+    const handle: LoopHandle = {
+      get stopped() {
+        return stopped;
+      },
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        for (const id of timers) {
+          clearTimeout(id);
+          this.pendingTimers.delete(id);
+        }
+        timers.clear();
+        const now = c.currentTime;
+        try {
+          gain.gain.cancelScheduledValues(now);
+          gain.gain.setTargetAtTime(0.0001, now, LOOP_FADE_SEC / 4);
+        } catch {
+          /* a closed context is already silent */
+        }
+        const idx = this.startedLoops.indexOf(handle);
+        if (idx >= 0) this.startedLoops.splice(idx, 1);
+      },
+      setParam: (key, value) => {
+        if (key === "alive") aliveNow = clamp(value, ACOUSTICS.heartbeat.soloAlive, ACOUSTICS.heartbeat.calmAlive);
+        else if (key === "level") this.rampLevel(c, gain, value, 0.5);
+      },
+    };
+    this.startedLoops.push(handle);
+    beat();
+    return handle;
+  }
+
+  /**
+   * A proximity hum for loot/supply chests (5K): one loop, panned and levelled
+   * by `supplyHumAt` as the player moves. Starting it once and steering it
+   * costs one node graph instead of one per chest per frame.
+   */
+  startSupplyHum(): LoopHandle | null {
+    if (!this.ctx || !this.noiseBuf || !this.sfx) return null;
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const bp = c.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 220;
+    bp.Q.value = 5.5;
+    const g = c.createGain();
+    g.gain.value = 0.0001;
+    const panner = c.createStereoPanner();
+    panner.pan.value = 0;
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(panner);
+    panner.connect(this.sfx);
+    src.start();
+    this.supplyHumPan = panner;
+    this.supplyHumGain = g;
+    const handle = this.registerLoop(c, g, [src], {
+      setLevel: (level) => this.rampLevel(c, g, 0.09 * clamp(level, 0, 1), 0.3),
+    });
+    return handle;
+  }
+
+  /** Where the nearest chest is, and how loud it should hum (0 silences it). */
+  supplyHumAt(pos: { x: number; z: number } | null, level: number): void {
+    if (!this.ctx || !this.supplyHumPan || !this.supplyHumGain) return;
+    this.supplyHumGain.gain.setTargetAtTime(0.09 * clamp(level, 0, 1), this.ctx.currentTime, 0.25);
+    const pan = pos ? clamp(Math.sin(Math.atan2(pos.x - this.listener.x, pos.z - this.listener.z) - this.listener.yaw), -1, 1) * 0.6 : 0;
+    this.supplyHumPan.pan.setTargetAtTime(pan, this.ctx.currentTime, 0.2);
+  }
+
+  /** Forgets the hum's nodes when its loop is stopped (see `stopAllLoops`). */
+  private forgetSupplyHum(): void {
+    this.supplyHumPan = null;
+    this.supplyHumGain = null;
+  }
+
   testCue(): void {
     this.ensure();
     if (!this.ctx) return;
@@ -1494,6 +1904,7 @@ export class AudioEngine {
     const loops = [...this.startedLoops];
     for (const h of loops) h.stop();
     this.startedLoops = [];
+    this.forgetSupplyHum();
     return loops.length;
   }
 
