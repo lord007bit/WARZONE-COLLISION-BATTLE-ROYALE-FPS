@@ -40,6 +40,7 @@ import { LootManager } from "../src/game/loot";
 import { Player, bareKit, type InputState, type PlayerHooks, type PlayerWorld } from "../src/game/player";
 import { PeerRenderer } from "../src/game/peers";
 import { VEHICLE, Vehicle, VehicleManager, type VehicleWorld } from "../src/game/vehicles";
+import { airAbsorb, heartbeatBpm, occlusion, volumeAt, zoneAt } from "../src/game/acoustics";
 import { BOAT, BoatManager } from "../src/game/boats";
 import { CAMERA, ChaseCamera, type CameraWorld, type ChaseTarget } from "../src/game/vehicleCamera";
 import { WakeTrail } from "../src/game/water";
@@ -1423,6 +1424,7 @@ function runCycle(cycle: number): CycleReport {
 
   // ---- 5J: handling, stages, seats, the chase rig and the boats ----
   const vehicle2 = exerciseVehicles2(cycle, scene, vehicleWorld, audio, rng);
+  const acoustics = exerciseAcoustics(cycle, audio, rng);
 
   // ---- zone ----
   const zone = new Zone(scene, rng);
@@ -1555,6 +1557,7 @@ function runCycle(cycle: number): CycleReport {
   const systems: Record<string, number> = {
     ...exerciseSystems(cycle, scene, player, rng),
     ...vehicle2,
+    ...acoustics,
     ...tactical.counters,
     ...aiFixture,
     aiCallouts,
@@ -1967,5 +1970,132 @@ function exerciseVehicles2(
     scene.children.length === sceneBefore,
     `${tag}: 5J kept ${scene.children.length - sceneBefore} objects in the scene after dispose`,
   );
+  return counts;
+}
+
+/**
+ * 5K fixtures: the acoustic map, the tension bed, the mask bus and the kit.
+ *
+ * Counts are deterministic (every cue here is scheduled from a table, never a
+ * random), which is what lets the report compare cycle against cycle. The
+ * block ends by stopping everything it started, so the dispose check that
+ * follows still proves "0 surviving loops" for the *whole* engine.
+ */
+function exerciseAcoustics(cycle: number, audio: AudioEngine, rng: () => number): Record<string, number> {
+  const counts: Record<string, number> = {
+    acousticCues: 0,
+    acousticLoops: 0,
+    acousticMaskToggles: 0,
+    acousticOcclusions: 0,
+    acousticZoneChanges: 0,
+    heartbeatCadenceSteps: 0,
+  };
+  const tag = `cycle ${cycle}`;
+
+  // ---- the map: six rooms plus a bunker, walked from outside to inside ----
+  const volumes = [
+    volumeAt("DOWNTOWN LOBBY", "interior", 0, 0, 7, 7, 0, 4.2),
+    volumeAt("PORT WAREHOUSE", "interior", 200, 0, 7, 7, 0, 4.2),
+    volumeAt("BUNKER 07", "bunker", 400, 0, 9, 9, 0, 6),
+  ];
+  const walk = [
+    [0, 1, 0, "interior"],
+    [50, 1, 0, "open"],
+    [200, 1, 0, "interior"],
+    [300, 1, 0, "open"],
+    [400, 1, 0, "bunker"],
+    [900, 1, 900, "open"],
+  ] as const;
+  let previous: string = "open";
+  for (const [x, y, z, expected] of walk) {
+    const zone = zoneAt(x, y, z, volumes);
+    check(zone === expected, `${tag}: (${x}, ${z}) resolved to ${zone}, expected ${expected}`);
+    if (zone !== previous) {
+      counts.acousticZoneChanges += 1;
+      previous = zone;
+    }
+    // The engine follows the same map, and a real change spends a crossfade.
+    audio.setAcousticZone(zone);
+  }
+  check(audio.acousticZone === "open", `${tag}: the walk ended outside, but the mix is in ${audio.acousticZone}`);
+  check(audio.zoneReturnLevel("open") > 0, `${tag}: open air has no tail after returning`);
+
+  // ---- occlusion: a wall costs 6 dB, two cost 12 ----
+  const wall = { minX: -1, maxX: 1, minY: 0, maxY: 4, minZ: -1, maxZ: 1 };
+  const wall2 = { minX: 3, maxX: 5, minY: 0, maxY: 4, minZ: -1, maxZ: 1 };
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, []).gain === 1, `${tag}: clear line was muffled`);
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, [wall]).gain === 0.5, `${tag}: one wall must cost 6 dB`);
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, [wall, wall2]).gain === 0.25, `${tag}: two walls must cost 12 dB`);
+  check(occlusion(-8, 1.5, 0, 8, 1.5, 0, [wall, wall2]).lowpassHz === 1200, `${tag}: deep occlusion is not 1.2 kHz`);
+  counts.acousticOcclusions += 3;
+
+  // ---- air absorption is monotonic in both axes ----
+  let lastGain = 2;
+  let lastCut = 40000;
+  for (let d = 0; d <= 400; d += 25) {
+    const air = airAbsorb(d);
+    check(air.gain <= lastGain + 1e-9, `${tag}: air gain rose with distance at ${d} m`);
+    check(air.lowpassHz <= lastCut + 1e-9, `${tag}: air low-pass rose with distance at ${d} m`);
+    lastGain = air.gain;
+    lastCut = air.lowpassHz;
+  }
+
+  // ---- the tension bed: 60 → 104 BPM, one loop, stops clean ----
+  const bed = audio.startHeartbeatBed(6);
+  check(bed !== null, `${tag}: the heartbeat bed would not start`);
+  if (bed) {
+    counts.acousticLoops += 1;
+    let lastBpm = 0;
+    for (let alive = 6; alive >= 1; alive--) {
+      const bpm = heartbeatBpm(alive);
+      check(bpm >= lastBpm - 1e-9, `${tag}: the cadence fell at ${alive} alive`);
+      lastBpm = bpm;
+      bed.setParam?.("alive", alive);
+      counts.heartbeatCadenceSteps += 1;
+    }
+    check(lastBpm === 104, `${tag}: a solo player gets ${lastBpm} BPM, not 104`);
+    bed.stop();
+    check(audio.activeLoopCount === 0, `${tag}: the bed survived its own stop`);
+  }
+
+  // ---- the chest hum: started, steered, stopped ----
+  const hum = audio.startSupplyHum();
+  if (hum) {
+    counts.acousticLoops += 1;
+    audio.supplyHumAt({ x: 6, z: 4 }, 0.8);
+    audio.supplyHumAt({ x: -6, z: -4 }, 0.3);
+    audio.supplyHumAt(null, 0);
+    hum.stop();
+    check(audio.activeLoopCount === 0, `${tag}: the chest hum survived its own stop`);
+  }
+
+  // ---- the mask bus toggles without throwing, and restores ----
+  audio.setMasked(true);
+  audio.setMasked(false);
+  check(!audio.maskActive, `${tag}: the mask stayed on`);
+  counts.acousticMaskToggles += 2;
+
+  // ---- the kit: every cue fires, none leaks a timer ----
+  const before = audio.pendingTimerCount;
+  for (const kind of ["click", "hover", "confirm", "back", "error"] as const) {
+    audio.uiCue(kind);
+    counts.acousticCues += 1;
+  }
+  audio.crack(1.2, rng() * 2 - 1);
+  audio.crack(9, 0); // out of range: must be a no-op
+  audio.stinger("victory", 0.9);
+  audio.stinger("defeat", 0.2);
+  audio.stinger("draw", 0.5);
+  counts.acousticCues += 5;
+  audio.cancelPending();
+  check(audio.pendingTimerCount === 0, `${tag}: ${audio.pendingTimerCount} acoustic timers survived`);
+
+  // ---- meters: the mix cannot ask for more than full scale ----
+  check(audio.outputPeak <= 1, `${tag}: the mix peaks at ${audio.outputPeak}`);
+  check(audio.preLimitPeak >= 0 && Number.isFinite(audio.preLimitPeak), `${tag}: the meter reads NaN`);
+  audio.resetPeak();
+  check(audio.outputPeak === 0, `${tag}: the meter would not reset`);
+  check(audio.pendingTimerCount >= before, `${tag}: the cue timers vanished`);
+  audio.cancelPending();
   return counts;
 }

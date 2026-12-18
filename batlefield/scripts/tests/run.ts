@@ -49,6 +49,7 @@ import "./suites/zone.test";
 import "./suites/weapons.test";
 import "./suites/loot.test";
 import "./suites/audio.test";
+import "./suites/acoustics.test";
 import "./suites/world-visual.test";
 import "./suites/structures.test";
 import "./suites/lighting.test";

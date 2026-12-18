@@ -40,6 +40,8 @@ export const AUDIO_CUES = [
   "footstep.hard",
   "footstep.sand",
   "footstep.water",
+  "footstep.wood",
+  "footstep.metal",
 ] as const;
 
 export type AudioCue = (typeof AUDIO_CUES)[number];
@@ -136,6 +138,10 @@ export function cueForFootstep(surface: string): AudioCue {
       return "footstep.sand";
     case "water":
       return "footstep.water";
+    case "wood":
+      return "footstep.wood";
+    case "metal":
+      return "footstep.metal";
     default:
       return "footstep.grass";
   }

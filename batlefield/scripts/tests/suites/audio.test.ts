@@ -15,6 +15,7 @@ import {
   FOOTSTEP_PROFILES,
   LIMITER_CONFIG,
   RELOAD_FOLEY,
+  LIMITER_CEILING,
   WEAPON_AUDIO_PROFILES,
   type FootstepSurface,
 } from "../../../src/game/audio";
@@ -33,7 +34,7 @@ import { suite, section, test } from "../harness";
 
 suite("audio");
 
-const SURFACES: FootstepSurface[] = ["grass", "hard", "sand", "water"];
+const SURFACES: FootstepSurface[] = ["grass", "hard", "sand", "water", "wood", "metal"];
 
 function engineWithFakeCtx(): { audio: AudioEngine; ctx: FakeAudioContext } {
   const ctx = new FakeAudioContext();
@@ -134,7 +135,11 @@ test("buses feed the master, the master feeds the limiter, the limiter feeds the
   assert.ok(audio.limiter === limiter);
 
   assert.ok(audio.master && audio.sfx && audio.ambience && audio.music && audio.ui);
-  assert.ok((audio.master as FakeGain).targets.includes(limiter), "master must feed the limiter");
+  // 5K put the gas mask's low-pass between the master and the limiter, so the
+  // master reaches the limiter *through* it rather than directly.
+  assert.ok((audio.master as FakeGain).reaches(limiter), "master must reach the limiter");
+  const maskFilters = ctx.biquads.filter((b) => b.type === "lowpass" && b.reaches(limiter));
+  assert.ok(maskFilters.length >= 1, "the mask bus must be a low-pass on the master path");
   for (const bus of [audio.sfx, audio.ambience, audio.music, audio.ui] as FakeGain[]) {
     assert.ok(bus.targets.includes(audio.master as FakeGain), "every bus must feed the master");
     assert.ok(!bus.targets.includes(limiter), "nothing may bypass the master");
@@ -152,15 +157,27 @@ test("the limiter is configured from LIMITER_CONFIG", () => {
   assert.equal(limiter.release.value, LIMITER_CONFIG.releaseSec);
 });
 
-test("the outdoor tail is a convolver fed by a send bus into the master", () => {
+test("each acoustic zone owns a tail, fed by one send bus", () => {
   const { audio, ctx } = engineWithFakeCtx();
-  assert.equal(ctx.convolvers.length, 1);
-  const convolver = ctx.convolvers[0];
-  assert.ok(convolver.buffer, "the impulse response must be generated");
-  assert.ok(convolver.normalize, "the IR must be normalised so it cannot run hot");
-  assert.ok(convolver.buffer && convolver.buffer.duration > 0.5, "the tail must be long enough to hear");
-  assert.ok(convolver.reaches(ctx.destination), "the tail must reach the speakers through the limiter");
-  assert.ok(audio.master && convolver.reaches(audio.master), "the tail returns through the master");
+  // 5K: open / interior / bunker, one convolver each, built once and reused.
+  assert.equal(ctx.convolvers.length, 3, "one tail per zone");
+  const tails = ctx.convolvers;
+  for (const [index, zone] of (["open", "interior", "bunker"] as const).entries()) {
+    assert.equal(audio.zoneTails[zone], tails[index], `${zone} owns convolver ${index}`);
+    const tail = tails[index];
+    assert.ok(tail, `${zone} has no tail`);
+    assert.ok(tail.buffer, `${zone}: the impulse response must be generated`);
+    assert.ok(tail.normalize, `${zone}: the IR must be normalised so it cannot run hot`);
+    assert.ok(tail.reaches(ctx.destination), `${zone}: the tail must reach the speakers through the limiter`);
+    assert.ok(audio.master && tail.reaches(audio.master), `${zone}: the tail returns through the master`);
+  }
+  const durations = tails.map((t) => t.buffer!.duration);
+  assert.ok(durations[2] > durations[0] && durations[0] > durations[1], `RT60 ordering is wrong: ${durations.join(" / ")}`);
+  assert.ok(durations[2] > 2.4 * 1.3, "a bunker tail must last its 2.4 s RT60");
+  // Only the starting zone is audible; the rest wait at zero.
+  assert.ok(audio.zoneReturnLevel("open") > 0);
+  assert.equal(audio.zoneReturnLevel("interior"), 0);
+  assert.equal(audio.zoneReturnLevel("bunker"), 0);
 });
 
 test("volume changes are ramped, not switched", () => {
@@ -312,7 +329,7 @@ test("stopping twice is harmless and cannot double-free", () => {
 
 test("scheduled follow-ups are cancelled instead of firing after a match", () => {
   const { audio } = engineWithFakeCtx();
-  audio.stinger(true);
+  audio.stinger("victory");
   assert.ok(audio.pendingTimerCount > 0, "the stinger schedules its follow-up notes");
   const cancelled = audio.cancelPending();
   assert.ok(cancelled > 0);
@@ -446,4 +463,185 @@ test("the asset layer never logs or throws on a bad payload", async () => {
   const notOk: typeof fetch = async () => new Response("", { status: 404 });
   const missing = await audio.assets.load(new FakeAudioContext(), "/audio/", notOk);
   assert.equal(missing.manifest, false);
+});
+
+// ------------------------------------------------------------
+// 5K — zones, the kit, the tension bed and the meters
+// ------------------------------------------------------------
+
+section("5K: acoustic zones");
+
+test("moving into a zone crossfades the tails instead of switching them", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  assert.equal(audio.acousticZone, "open");
+  assert.equal(audio.setAcousticZone("open"), false, "a no-op change must not spend a fade");
+
+  const interior = audio.master && ctx.gains.length;
+  assert.ok(typeof interior === "number");
+  const started = audio.setAcousticZone("interior");
+  assert.equal(started, true);
+  assert.equal(audio.acousticZone, "interior");
+
+  // Every return moves on a ramp, never a jump, and the fade is the plan's 0.35 s.
+  const events = ctx.gains
+    .flatMap((g) => g.gain.events)
+    .filter((e) => e.kind === "linear");
+  assert.ok(events.length >= 6, "the crossfade must be sampled, not a single jump");
+  const last = Math.max(...events.map((e) => e.time));
+  assert.ok(last > 0.3 && last < 0.4, `the crossfade ends at +${last.toFixed(2)} s, expected about 0.35`);
+
+  // The new zone is wetter than open air was.
+  assert.ok(audio.zoneReturnLevel("interior") > 0.0001);
+  assert.equal(audio.setAcousticZone("interior"), false, "staying put is free");
+  audio.setAcousticZone("bunker");
+  assert.equal(audio.acousticZone, "bunker");
+  assert.ok(audio.zoneReturnLevel("bunker") > 0);
+});
+
+test("a supersonic crack is a transient that only exists inside 4 m", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  const before = ctx.sources.length;
+  audio.crack(5);
+  assert.equal(ctx.sources.length, before, "a round 5 m away has no crack");
+  const firstGain = ctx.gains.length;
+  audio.crack(1);
+  assert.ok(ctx.sources.length > before, "a round 1 m away must crack");
+  const quiet = ctx.gains[firstGain].gain.value;
+  const secondGain = ctx.gains.length;
+  audio.crack(0.2);
+  assert.ok(ctx.gains[secondGain].gain.value > quiet, "closer must be louder");
+});
+
+test("the gas mask muffles the whole mix, not just one voice", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  assert.equal(audio.maskActive, false);
+  audio.setMasked(true);
+  assert.equal(audio.maskActive, true);
+  // The low-pass on the master path is the mask bus; it ramps to 900 Hz.
+  const mask = ctx.biquads.find((b) => b.type === "lowpass" && b.reaches(ctx.compressors[0]));
+  assert.ok(mask, "the mask bus must sit between the master and the limiter");
+  const ramps = mask.frequency.events.filter((e) => e.kind === "exponential");
+  assert.ok(ramps.length >= 1, "the mask must fade, not click");
+  assert.ok(Math.abs(ramps.at(-1)!.value - 900) < 1e-9, "the mask low-pass belongs at 900 Hz");
+  audio.setMasked(true);
+  assert.equal(mask.frequency.events.filter((e) => e.kind === "exponential").length, ramps.length, "re-setting is free");
+  audio.setMasked(false);
+  assert.equal(audio.maskActive, false);
+  assert.ok(Math.abs(mask.frequency.events.filter((e) => e.kind === "exponential").at(-1)!.value - 18000) < 1e-9);
+});
+
+section("5K: the tension bed");
+
+test("the heartbeat bed is one loop whose tempo follows the lobby", () => {
+  const { audio } = engineWithFakeCtx();
+  const bed = audio.startHeartbeatBed(6);
+  assert.ok(bed, "the bed must start");
+  assert.equal(audio.activeLoopCount, 1);
+  const handle = bed!;
+  assert.ok(handle.setParam);
+  handle.setParam!("alive", 3);
+  const afterTempoChange = audio.activeLoopCount;
+  handle.setParam!("alive", 1);
+  assert.equal(audio.activeLoopCount, afterTempoChange, "changing the cadence must not spawn a second loop");
+
+  handle.stop();
+  assert.equal(audio.activeLoopCount, 0, "stopping the bed must unregister it");
+  assert.equal(audio.pendingTimerCount, 0, "and it must not leave a beat scheduled");
+  handle.stop();
+  assert.equal(audio.activeLoopCount, 0);
+});
+
+test("the chest hum is one steerable loop, and stopping it forgets its nodes", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  const hum = audio.startSupplyHum();
+  assert.ok(hum);
+  audio.setListener(new THREE.Vector3(0, 0, 0), 0);
+  audio.supplyHumAt({ x: 10, z: 0 }, 0.8);
+  const panners = ctx.panners ?? [];
+  assert.ok(panners.length >= 1, "the hum needs its own panner to move with the chest");
+  const pan = panners.at(-1)!.pan;
+  assert.ok(pan.events.length > 0, "pan must be steered, not fixed");
+  hum!.stop();
+  assert.equal(audio.activeLoopCount, 0);
+  // After a match, the next hum must start from a clean slate.
+  const again = audio.startSupplyHum();
+  assert.ok(again);
+  again!.stop();
+});
+
+test("mixing again after a match cannot resurrect a stopped bed", () => {
+  const { audio } = engineWithFakeCtx();
+  audio.startHeartbeatBed(2);
+  audio.startSupplyHum();
+  const stopped = audio.stopAllLoops();
+  assert.ok(stopped >= 2, `stopAllLoops stopped ${stopped}`);
+  assert.equal(audio.activeLoopCount, 0);
+  assert.equal(audio.pendingTimerCount, 0);
+  assert.equal(audio.stopAllLoops(), 0);
+});
+
+section("5K: the kit and the meters");
+
+test("the UI click kit has five distinct intents on the UI bus", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  const uiBus = audio.ui as FakeGain;
+  const kinds = ["click", "hover", "confirm", "back", "error"] as const;
+  const sourcesPerKind: number[] = [];
+  for (const kind of kinds) {
+    const before = ctx.gains.length;
+    audio.uiCue(kind);
+    const created = ctx.gains.slice(before);
+    assert.ok(created.length > 0, `${kind} made no sound`);
+    assert.ok(created.some((g) => g.reaches(uiBus)), `${kind} bypassed the UI bus`);
+    sourcesPerKind.push(ctx.oscillators.length + ctx.sources.length);
+  }
+  // Confirm is two-tone, so it is audibly not a click.
+  const confirm = sourcesPerKind[2] - sourcesPerKind[1];
+  const hover = sourcesPerKind[1] - sourcesPerKind[0];
+  assert.ok(confirm > hover, "confirm must be a bigger gesture than hover");
+  audio.uiClick();
+  assert.ok(ctx.gains.length > 0);
+});
+
+test("every footstep surface, including the two indoor ones, is its own voice", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  for (const surface of SURFACES) {
+    assert.ok(FOOTSTEP_PROFILES[surface], `${surface} has no profile`);
+    const before = ctx.sources.length;
+    audio.footstepMaterial(surface, 1);
+    assert.ok(ctx.sources.length > before, `${surface} made no sound`);
+  }
+  // Metal is the bright one and wood sits between hard ground and metal.
+  assert.ok(FOOTSTEP_PROFILES.metal.freq > FOOTSTEP_PROFILES.wood.freq);
+  assert.ok(FOOTSTEP_PROFILES.wood.freq > FOOTSTEP_PROFILES.grass.freq);
+});
+
+test("stingers land differently for a win, a loss and a draw", () => {
+  const { audio, ctx } = engineWithFakeCtx();
+  const later: number[] = [];
+  for (const kind of ["victory", "defeat", "draw"] as const) {
+    const before = ctx.oscillators.length;
+    audio.stinger(kind, 0.8);
+    // The root note is immediate; the phrase is what follows it.
+    assert.equal(ctx.oscillators.length - before, 1, `${kind} must land its root note at once`);
+    later.push(audio.pendingTimerCount);
+    audio.cancelPending();
+  }
+  assert.ok(later[0] > 0 && later[1] > 0 && later[2] > 0);
+  assert.notEqual(later[0], later[1], "a win and a loss must not share a phrase");
+  assert.notEqual(later[1], later[2], "a draw must not borrow the defeat phrase");
+});
+
+test("the limiter's ceiling is metered and never above full scale", () => {
+  const { audio } = engineWithFakeCtx();
+  audio.resetPeak();
+  assert.equal(audio.preLimitPeak, 0);
+  audio.explosion();
+  audio.gunshot("sniper");
+  assert.ok(audio.preLimitPeak > 0, "the meter must see the loudest voice");
+  assert.ok(audio.outputPeak <= 1, `output peak ${audio.outputPeak} exceeds full scale`);
+  assert.ok(audio.outputPeak <= LIMITER_CEILING + 1e-9);
+  assert.ok(LIMITER_CEILING <= 1);
+  audio.resetPeak();
+  assert.equal(audio.preLimitPeak, 0, "the overlay resets the meter once a second");
 });

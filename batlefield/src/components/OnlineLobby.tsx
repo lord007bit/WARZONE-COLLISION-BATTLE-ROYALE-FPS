@@ -119,7 +119,10 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
     try {
       const next = await fn();
       if (!mounted.current) return null;
-      if (!next) setError("That did not work — check the code and try again.");
+      if (!next) {
+        setError("That did not work — check the code and try again.");
+        audio.uiCue("error");
+      }
       else setRoom(next);
       return next;
     } finally {
@@ -148,7 +151,7 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
   }, [client, run]);
 
   const leave = useCallback(async () => {
-    audio.uiClick();
+    audio.uiCue("back");
     deployed.current = false;
     await client.leave();
     if (!mounted.current) return;
@@ -162,7 +165,7 @@ export default function OnlineLobby({ client, playerId, onDeploy, onLeftRoom }: 
   const toggleReady = useCallback(async () => {
     const me = room?.players.find((p) => p.id === playerId);
     if (!me) return;
-    audio.uiClick();
+    audio.uiCue("confirm");
     await client.setReady(!me.ready);
   }, [client, playerId, room]);
 
