@@ -59,6 +59,21 @@ export const KEY_ACTIONS = [
    * suite asserts the shipped map has no conflicts at all.
    */
   "ping",
+  // ---- Phase 5J: driving context ----
+  /**
+   * Handbrake. Shares `Space` with jump because the two never coexist: on foot
+   * Space jumps, at the wheel it locks the rears. `SHARED_KEY_GROUPS` says so,
+   * which keeps `findConflicts` empty for the shipped map.
+   */
+  "handbrake",
+  /** Boost. Shares `Shift` with sprint/hold-breath for the same reason. */
+  "boost",
+  /** Horn — one short blast per press. */
+  "horn",
+  /** Cycle the occupied seat (driver → passenger → gunner → driver). */
+  "swapSeat",
+  /** Cycle the radio: off → station 1 → station 2 → off. */
+  "radio",
 ] as const;
 
 export type KeyAction = (typeof KEY_ACTIONS)[number];
@@ -94,6 +109,11 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   grenadeCycle: "KeyV",
   skipCinematic: "Backspace",
   ping: "KeyX",
+  handbrake: "Space",
+  boost: "ShiftLeft",
+  horn: "KeyH",
+  swapSeat: "KeyN",
+  radio: "KeyJ",
 };
 
 /** Human labels for the settings rows. */
@@ -123,6 +143,11 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   grenadeCycle: "CYCLE THROWABLE",
   skipCinematic: "SKIP CINEMATIC",
   ping: "SQUAD PING",
+  handbrake: "HANDBRAKE",
+  boost: "NITRO BOOST",
+  horn: "HORN",
+  swapSeat: "SWAP SEAT",
+  radio: "RADIO",
 };
 
 /** Display grouping in the settings modal. */
@@ -131,6 +156,7 @@ export const KEY_GROUPS: readonly { title: string; actions: readonly KeyAction[]
   { title: "COMBAT", actions: ["reload", "fireMode", "grenade", "grenadeCycle", "interact", "use", "holdBreath"] },
   { title: "GEAR", actions: ["armorPlate", "heal", "medkit", "slot1", "slot2", "slot3"] },
   { title: "INTERFACE", actions: ["map", "inventory", "inspect", "skipCinematic", "ping"] },
+  { title: "DRIVING", actions: ["handbrake", "boost", "horn", "swapSeat", "radio"] },
 ];
 
 /** Codes the UI and the browser own; rebinding them would break the modal. */
@@ -175,7 +201,8 @@ export function describeKey(code: KeyCode): string {
  * shared code only when the actions on it do not belong to one group.
  */
 export const SHARED_KEY_GROUPS: readonly (readonly KeyAction[])[] = [
-  ["sprint", "holdBreath"],
+  ["sprint", "holdBreath", "boost"],
+  ["jump", "handbrake"],
 ];
 
 /** True when every action in `actions` belongs to one shared-bind group. */

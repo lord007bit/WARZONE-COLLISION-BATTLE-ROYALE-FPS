@@ -217,3 +217,155 @@ export function createWater(options: WaterOptions): WaterSurface {
     },
   };
 }
+
+/* ---------------------------------------------------------------- the wake */
+
+/** One point of a boat's wake: where the stern was and when it was there. */
+interface WakeSample {
+  x: number;
+  z: number;
+  /** Unit heading at the time the sample was laid down. */
+  hx: number;
+  hz: number;
+  /** Seconds since the sample was laid. */
+  age: number;
+  /** Speed at the time (the ribbon width follows it). */
+  speed: number;
+}
+
+/**
+ * The ribbon a boat leaves behind it (task 5J).
+ *
+ * A fixed-length ring of stern samples becomes a triangle strip in world space:
+ * two vertices per sample, a triangle pair per pair of samples. Width and
+ * brightness both fade with age, which reads as foam settling behind the hull,
+ * and the whole thing is exactly one draw call with no per-frame allocation —
+ * the attribute arrays are sized once and rewritten in place.
+ *
+ * This is the only part of `water.ts` the head-less soak builds (no canvas, no
+ * textures, no DOM), which is why it lives in this file rather than in the
+ * renderer.
+ */
+export class WakeTrail {
+  readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  /** Seconds a sample survives before it fades out. */
+  readonly life = 2.6;
+  private readonly maxPoints: number;
+  private readonly width: number;
+  private readonly samples: WakeSample[] = [];
+  private readonly positions: Float32Array;
+  private readonly colors: Float32Array;
+  private readonly geometry: THREE.BufferGeometry;
+  private readonly material: THREE.MeshBasicMaterial;
+  private laid = 0;
+
+  constructor(maxPoints = 36, width = 2.8) {
+    this.maxPoints = Math.max(4, Math.round(maxPoints));
+    this.width = width;
+    this.positions = new Float32Array(this.maxPoints * 2 * 3);
+    this.colors = new Float32Array(this.maxPoints * 2 * 3);
+    const index: number[] = [];
+    for (let i = 0; i < this.maxPoints - 1; i += 1) {
+      const a = i * 2;
+      index.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    this.geometry = new THREE.BufferGeometry();
+    this.geometry.setAttribute("position", new THREE.BufferAttribute(this.positions, 3));
+    this.geometry.setAttribute("color", new THREE.BufferAttribute(this.colors, 3));
+    this.geometry.setIndex(index);
+    this.geometry.setDrawRange(0, 0);
+    this.material = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.55,
+      // Additive so "faded" is genuinely invisible against the sea.
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.mesh = new THREE.Mesh(this.geometry, this.material);
+    this.mesh.name = "wake";
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 2;
+  }
+
+  /** Samples a stern position. Called once per frame while the hull is moving. */
+  push(x: number, z: number, heading: number, speed: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(heading)) return;
+    if (!Number.isFinite(speed) || speed < 0.6) return;
+    this.samples.push({
+      x,
+      z,
+      hx: Math.sin(heading),
+      hz: Math.cos(heading),
+      age: 0,
+      speed: Math.min(24, speed),
+    });
+    this.laid += 1;
+    while (this.samples.length > this.maxPoints) this.samples.shift();
+  }
+
+  /** Ages the samples and rewrites the strip. */
+  update(dt: number): void {
+    const step = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 0;
+    for (let i = this.samples.length - 1; i >= 0; i -= 1) {
+      const s = this.samples[i];
+      s.age += step;
+      if (s.age >= this.life) this.samples.splice(i, 1);
+    }
+    const n = this.samples.length;
+    if (n < 2) {
+      this.geometry.setDrawRange(0, 0);
+      return;
+    }
+    for (let i = 0; i < n; i += 1) {
+      const s = this.samples[i];
+      const fade = 1 - s.age / this.life;
+      const half = (this.width * (0.25 + s.speed / 20) * (0.35 + fade * 0.65)) / 2;
+      // Perpendicular to the heading the stern had when the sample was laid.
+      const px = s.hz * half;
+      const pz = -s.hx * half;
+      const o = i * 6;
+      this.positions[o] = s.x + px;
+      this.positions[o + 1] = 0.04 + fade * 0.03;
+      this.positions[o + 2] = s.z + pz;
+      this.positions[o + 3] = s.x - px;
+      this.positions[o + 4] = 0.04 + fade * 0.03;
+      this.positions[o + 5] = s.z - pz;
+      const shade = 0.15 + fade * 0.85;
+      this.colors[o] = shade;
+      this.colors[o + 1] = shade;
+      this.colors[o + 2] = shade;
+      this.colors[o + 3] = shade;
+      this.colors[o + 4] = shade;
+      this.colors[o + 5] = shade;
+    }
+    const posAttr = this.geometry.getAttribute("position") as THREE.BufferAttribute;
+    const colAttr = this.geometry.getAttribute("color") as THREE.BufferAttribute;
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    this.geometry.setDrawRange(0, (n - 1) * 6);
+  }
+
+  /** Samples currently in the ribbon (the soak counts these). */
+  get size(): number {
+    return this.samples.length;
+  }
+
+  /** Samples laid down since construction (the soak counts these). */
+  get laidTotal(): number {
+    return this.laid;
+  }
+
+  clear(): void {
+    this.samples.length = 0;
+    this.geometry.setDrawRange(0, 0);
+  }
+
+  dispose(): void {
+    this.clear();
+    this.mesh.removeFromParent();
+    this.geometry.dispose();
+    this.material.dispose();
+  }
+}

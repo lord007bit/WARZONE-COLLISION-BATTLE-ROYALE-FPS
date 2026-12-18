@@ -23,7 +23,12 @@ import * as THREE from "three";
 import { Bot, BotManager, type BotHooks, type BotSensors, type BotWorld, type TargetInfo } from "../src/game/bots";
 import { terrainHeight } from "../src/game/world";
 import { SpatialHash, linearQueryRadius } from "../src/game/spatial";
+import { CoverField } from "../src/game/ai/cover";
 import { mulberry32 } from "../src/game/utils";
+import { Vehicle, type VehicleWorld } from "../src/game/vehicles";
+import { BoatManager } from "../src/game/boats";
+import { ChaseCamera, type ChaseTarget } from "../src/game/vehicleCamera";
+import type { InputState } from "../src/game/player";
 
 const BOT_COUNT = 60;
 const TICKS = 900; // 15 s at 60 Hz
@@ -37,6 +42,15 @@ interface BenchRow {
 }
 
 const rows: BenchRow[] = [];
+
+/**
+ * Budgets this phase promises, filled in by the sections below and reported at
+ * the end. A breach sets the exit code, so `npm run bench` is a gate rather
+ * than a printout (`5I`: 60-bot AI tick ≤ 150 µs, cover query ≤ 8 µs).
+ */
+const budgets: { label: string; actualUs: number; limitUs: number }[] = [];
+/** Keeps query results alive so V8 cannot drop the measured work. */
+let sink = 0;
 
 function fmt(ms: number): string {
   if (ms >= 1) return `${ms.toFixed(2)} ms`;
@@ -284,6 +298,7 @@ console.log("\n=== 60-bot AI tick ===");
 
   resetBots();
   const every = measure("AI tick, no LOD (before)", TICKS, () => runEveryBot(linearAcquire), "60 AI ticks per frame");
+  budgets.push({ label: "60-bot AI tick, no LOD", actualUs: every * 1000, limitUs: 150 });
   console.log(`  ${"no LOD (every bot, before)".padEnd(34)} ${fmt(every).padStart(10)}/tick   60 ticked, 0 decimated`);
 
   resetBots();
@@ -294,6 +309,7 @@ console.log("\n=== 60-bot AI tick ===");
     "camPos inside the 150 m full-rate ring",
   );
   report("LOD, camera in the middle", middle, origin, linearAcquire);
+  budgets.push({ label: "60-bot AI tick, LOD (camera in the middle)", actualUs: middle * 1000, limitUs: 150 });
 
   resetBots();
   const cornerTick = measure(
@@ -303,6 +319,7 @@ console.log("\n=== 60-bot AI tick ===");
     "camPos far from every bot",
   );
   report("LOD, camera in a corner", cornerTick, corner, linearAcquire);
+  budgets.push({ label: "60-bot AI tick, LOD (camera in a corner)", actualUs: cornerTick * 1000, limitUs: 150 });
 
   // Decimation only applies to bots that are *not* engaged, which is the design:
   // a firefight is never down-sampled. Isolate it by removing the acquisition.
@@ -318,6 +335,49 @@ console.log("\n=== 60-bot AI tick ===");
     `  frame budget 16.67 ms at 60 Hz → the busiest measured tick uses ` +
       `${((every / 16.67) * 100).toFixed(1)}% of a frame`,
   );
+}
+
+// ------------------------------------------------------------------
+// 4b. cover field (5I): bake cost and the query budget
+// ------------------------------------------------------------------
+console.log("\n=== 5I cover field ===");
+{
+  const rngC = mulberry32(7);
+  const boxes: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }[] = [];
+  for (let i = 0; i < 420; i++) {
+    const x = (rngC() - 0.5) * 1100;
+    const z = (rngC() - 0.5) * 1100;
+    const w = 2 + rngC() * 9;
+    const d = 2 + rngC() * 9;
+    const h = 1.4 + rngC() * 5;
+    const y = terrainHeight(x, z);
+    boxes.push({ min: { x: x - w / 2, y, z: z - d / 2 }, max: { x: x + w / 2, y: y + h, z: z + d / 2 } });
+  }
+  const bakeStart = process.hrtime.bigint();
+  const field = CoverField.bake(boxes);
+  const bakeMs = Number(process.hrtime.bigint() - bakeStart) / 1e6;
+  console.log(`  baked ${field.size} points from ${boxes.length} boxes in ${bakeMs.toFixed(1)} ms (once per match)`);
+
+  const PROBES = 4000;
+  const xs = new Float64Array(PROBES);
+  const zs = new Float64Array(PROBES);
+  for (let i = 0; i < PROBES; i++) {
+    xs[i] = (rngC() - 0.5) * 1100;
+    zs[i] = (rngC() - 0.5) * 1100;
+  }
+  const threat = { x: 120, z: -80 };
+  const cover = measure(
+    "5I cover query (index + score, 26 m)",
+    PROBES,
+    () => {
+      for (let i = 0; i < PROBES; i++) {
+        const p = field.best(xs[i], zs[i], threat, "stand", 26);
+        sink += p === null ? 0 : p.quality + p.height;
+      }
+    },
+    "one pick per think tick: 60 bots at 1.5 s is 40 queries/s",
+  );
+  budgets.push({ label: "cover query (best-of-26 m)", actualUs: cover * 1000, limitUs: 8 });
 }
 
 // ------------------------------------------------------------------
@@ -339,6 +399,137 @@ console.log("\n=== allocation pressure (approximate, GC-dependent) ===");
 }
 
 // ------------------------------------------------------------------
+// 6. 5J: hulls on the tick — physics, the chase rig and the wake
+// ------------------------------------------------------------------
+console.log("\n=== 5J vehicles: cost of one frame on the tick ===");
+{
+  const rngV = mulberry32(23);
+  const flat: { colliders: { min: THREE.Vector3; max: THREE.Vector3 }[]; collidersNear: (x: number, z: number, r: number, out: number[]) => number[] } = {
+    colliders: [],
+    collidersNear: () => ([] as number[]).slice(),
+  };
+  // A handful of static boxes so the collision broad-phase has something to do.
+  for (let i = 0; i < 40; i++) {
+    const x = 200 + (rngV() - 0.5) * 160;
+    const z = 200 + (rngV() - 0.5) * 160;
+    flat.colliders.push({
+      min: new THREE.Vector3(x - 2, 380, z - 2),
+      max: new THREE.Vector3(x + 2, 386, z + 2),
+    });
+  }
+  const near = (x: number, z: number, r: number, out: number[]): number[] => {
+    out.length = 0;
+    for (let i = 0; i < flat.colliders.length; i++) {
+      const b = flat.colliders[i]!;
+      if (x >= b.min.x - r && x <= b.max.x + r && z >= b.min.z - r && z <= b.max.z + r) out.push(i);
+    }
+    return out;
+  };
+  const worldV: VehicleWorld = { colliders: flat.colliders, collidersNear: near, vehicleSpawns: [] };
+  const input: InputState = {
+    keys: new Set(["KeyW", "ShiftLeft"]),
+    lmb: false,
+    rmb: false,
+    lookDX: 0,
+    lookDY: 0,
+    wheel: 0,
+    justPressed: new Set<string>(),
+  };
+
+  const drive = new Vehicle("humvee", 200, 200, 0);
+  drive.enter(0);
+  const idle = [new Vehicle("truck", 240, 240, 1), new Vehicle("buggy", 260, 260, 2), new Vehicle("atv", 280, 280, 3)];
+  for (const hull of idle) hull.enter(0);
+  const VEHICLE_FRAMES = 1200;
+  const vehicleFrame = measure(
+    "5J vehicle frame (1 driven + 3 idle hulls)",
+    VEHICLE_FRAMES,
+    () => {
+      for (let tick = 0; tick < VEHICLE_FRAMES; tick++) {
+        drive.update(DT, input, worldV);
+        for (const hull of idle) hull.update(DT, null, worldV);
+      }
+      sink += drive.pos.x + drive.speed;
+    },
+    "substepped physics, tyre filter and tyre smoke for four hulls",
+  );
+  const addBudgetUs = 350; // the 5J promise: hulls + rig + boats cost under 0.35 ms/frame
+
+  const chase = new ChaseCamera();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 2000);
+  const target: ChaseTarget = {
+    x: drive.pos.x,
+    y: drive.pos.y,
+    z: drive.pos.z,
+    heading: drive.heading,
+    speed: drive.speed,
+    yawRate: 0.3,
+    boosting: true,
+    water: false,
+  };
+  const chaseFrame = measure(
+    "5J chase camera (with pull-in query)",
+    2400,
+    () => {
+      for (let tick = 0; tick < 2400; tick++) {
+        target.heading += 0.002;
+        camera.fov = chase.update(DT, target, camera, worldV, 70, 0, 0);
+      }
+      sink += camera.fov;
+    },
+    "boom damping, look-ahead, shake and the FOV push",
+  );
+
+
+  const boats = new BoatManager(new THREE.Scene());
+  boats.spawnAll([
+    { x: -520, z: 120, rot: 1.2 },
+    { x: -120, z: 520, rot: 3.4 },
+    { x: 100, z: -540, rot: 0.4 },
+    { x: 540, z: -120, rot: 2.3 },
+  ]);
+  const helmsman = boats.boats[0]!;
+  helmsman.enter(0);
+  const BOAT_FRAMES = 1200;
+  const boatFrame = measure(
+    "5J boat frame (1 driven + 3 moored, incl. wake)",
+    BOAT_FRAMES,
+    () => {
+      for (let tick = 0; tick < BOAT_FRAMES; tick++) boats.update(DT, input, helmsman, worldV);
+      sink += helmsman.wake.size;
+    },
+    "buoyancy, pintle slew, wake ribbon rebuild for four hulls",
+  );
+  // The gate is the *sum*: four hulls, the chase rig and four boats on one tick.
+  const addUs = (vehicleFrame + chaseFrame + boatFrame) * 1000;
+  budgets.push({ label: "5J frame add (hulls + rig + boats)", actualUs: addUs, limitUs: addBudgetUs });
+  console.log(
+    `  four hulls cost ${fmt(vehicleFrame)}/frame, the chase rig ${fmt(chaseFrame)}, ` +
+      `four boats ${fmt(boatFrame)} — and the promise is under 0.35 ms`,
+  );
+
+  boats.clear();
+  for (const hull of [drive, ...idle]) hull.dispose();
+}
+
+// ------------------------------------------------------------------
+// budgets — a breach fails the run
+// ------------------------------------------------------------------
+console.log("\n=== budgets ===");
+let breached = 0;
+for (const b of budgets) {
+  const ok = b.actualUs <= b.limitUs;
+  if (!ok) breached += 1;
+  console.log(
+    `  ${ok ? "PASS" : "FAIL"}  ${b.label.padEnd(44)} ${b.actualUs.toFixed(1).padStart(8)} µs  (limit ${b.limitUs} µs)`,
+  );
+}
+if (breached > 0) {
+  console.log(`  ${breached} budget(s) exceeded`);
+  process.exitCode = 1;
+}
+
+// ------------------------------------------------------------------
 // summary
 // ------------------------------------------------------------------
 console.log("\n=== summary (median of 3 runs) ===");
@@ -346,4 +537,5 @@ for (const row of rows) {
   console.log(`  ${row.label.padEnd(46)} ${fmt(row.perOpMs).padStart(10)}/op  ${row.detail}`);
 }
 manager.clear();
+void sink;
 console.log("\nDone. Re-run after any change to bots/, spatial/, loot/ or world/ and compare.\n");

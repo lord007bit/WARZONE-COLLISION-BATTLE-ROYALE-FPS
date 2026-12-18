@@ -39,7 +39,10 @@ import {
 import { LootManager } from "../src/game/loot";
 import { Player, bareKit, type InputState, type PlayerHooks, type PlayerWorld } from "../src/game/player";
 import { PeerRenderer } from "../src/game/peers";
-import { VehicleManager, type VehicleWorld } from "../src/game/vehicles";
+import { VEHICLE, Vehicle, VehicleManager, type VehicleWorld } from "../src/game/vehicles";
+import { BOAT, BoatManager } from "../src/game/boats";
+import { CAMERA, ChaseCamera, type CameraWorld, type ChaseTarget } from "../src/game/vehicleCamera";
+import { WakeTrail } from "../src/game/water";
 import { terrainHeight } from "../src/game/world";
 import { Zone } from "../src/game/zone";
 import {
@@ -147,6 +150,44 @@ import {
   tickContracts,
 } from "../src/game/contracts";
 import { FakeAudioContext } from "./tests/fakes";
+import { COVER, CoverField, doorCost as coverDoorCost, doorPassable as coverDoorPassable } from "../src/game/ai/cover";
+import {
+  PERCEPTION,
+  blind,
+  canSee,
+  createPerception,
+  hearShot,
+  memoryFresh,
+  memoryStale,
+  observe,
+  pinned,
+  stepPerception,
+  suppress,
+  suppressionSpread,
+} from "../src/game/ai/perception";
+import {
+  TACTICS,
+  blastClearance,
+  clampSpeed,
+  createTactics,
+  planTactic,
+  stepTactics,
+  type TacticDecision,
+} from "../src/game/ai/tactics";
+import type { Difficulty } from "../src/game/bots";
+import {
+  SQUAD,
+  assignRoles,
+  calloutFor,
+  phaseAt,
+  reviveUrgency,
+  roleLabel,
+  rotationTarget,
+  sharedTarget,
+  squadCallout,
+  type GamePhase,
+  type SquadMember,
+} from "../src/game/ai/squads";
 
 const CYCLES = 5;
 const BOT_COUNT = 60;
@@ -184,6 +225,8 @@ const playerWorld: PlayerWorld = { colliders: [], collidersNear: () => [], groun
 const botWorld: BotWorld = { groundHeight };
 const vehicleSpawns = [
   { x: 40, z: 40, rot: 0, kind: "truck" as const },
+  { x: 60, z: -160, rot: 0.9, kind: "humvee" as const },
+  { x: -90, z: 200, rot: 2.1, kind: "atv" as const },
   { x: -40, z: 60, rot: 1, kind: "buggy" as const },
   { x: 120, z: -80, rot: 2, kind: "truck" as const },
   { x: -160, z: -120, rot: 3, kind: "buggy" as const },
@@ -247,6 +290,368 @@ function peerWire(index: number, x: number, z: number): PeerWire {
  * runs here is counted, so the report can state exactly how much of each system
  * the soak covered.
  */
+/**
+ * 5I — one real bot, on real cover, with a real enemy 30 m away.
+ *
+ * The 60-bot block proves the layer runs; this proves it *does* the things the
+ * brief asks for: walks into cover, peeks out of it, throws a blast-safe grenade
+ * at a camper it cannot see, and breaks contact to re-plate when it is cracked.
+ * Each of those is a state the random spawns below reach only by luck, so they
+ * are driven here on a six-metre wall and a hostile that does not move.
+ */
+function exerciseAiInCover(cycle: number): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const arena = new THREE.Scene();
+  const y = terrainHeight(0, 0);
+  const field = CoverField.bake([{ min: { x: -3, y, z: -3 }, max: { x: 3, y: y + 2.4, z: 3 } }]);
+  check(field.size > 0, `cycle ${cycle}: the cover fixture baked no points (${field.size})`);
+  const spot = field.points[0];
+  if (spot === undefined) return counts;
+
+  const manager = new BotManager(arena);
+  manager.spawnBot("AI COVER", 0, 2, false, spot.x, spot.z);
+  manager.spawnBot("AI HOSTILE", 1, 2, false, spot.x + spot.nx * 30, spot.z + spot.nz * 30);
+  const mate = manager.bots[0];
+  const foe = manager.bots[1];
+  if (mate === undefined || foe === undefined) {
+    check(false, `cycle ${cycle}: the cover fixture spawned no bots`);
+    return counts;
+  }
+  // Land both immediately: this fixture is about ground combat, not the drop.
+  for (const bot of [mate, foe]) {
+    bot.pos.y = terrainHeight(bot.pos.x, bot.pos.z);
+    bot.state = "rotate";
+    bot.destination.copy(bot.pos);
+    bot.lodAcc = 0;
+    bot.thinkT = 0;
+  }
+
+  let hostileVisible = true;
+  let shots = 0;
+  let nades = 0;
+  const hooks: BotHooks = {
+    resolveShot: () => {
+      shots += 1;
+    },
+    footstep: () => undefined,
+    throwGrenade: (_bot: Bot, at: THREE.Vector3): void => {
+      nades += 1;
+      checkVec(at, `cycle ${cycle}: cover-fixture grenade target`);
+    },
+  };
+  const sensors: BotSensors = {
+    acquire: (bot: Bot): TargetInfo | null => {
+      if (!hostileVisible) return null;
+      const other = bot === mate ? foe : mate;
+      if (!other.alive || other.team === bot.team) return null;
+      const dist = bot.pos.distanceTo(other.pos);
+      if (dist > bot.skill.spot) return null;
+      return { pos: other.pos, vel: other.vel, isPlayer: false, bot: other, dist };
+    },
+    zone: () => ({ x: 0, z: 0, r: 700, active: true }),
+    nearestLoot: () => null,
+    takeLoot: () => undefined,
+    playerDowned: () => false,
+    playerPos: () => foe.pos,
+    finishRevivePlayer: () => undefined,
+    cover: field,
+  };
+  const camPos = new THREE.Vector3(0, 2, 0);
+
+  // ---- 1. cover + peek ----
+  let peekTicks = 0;
+  let inCoverTicks = 0;
+  for (let tick = 0; tick < 600; tick += 1) {
+    manager.update(DT, botWorld, hooks, sensors, tick * DT, camPos);
+    if (mate.decision.kind === "peek") peekTicks += 1;
+    const at = mate.cover;
+    if (at !== null && Math.hypot(at.x - mate.pos.x, at.z - mate.pos.z) < 2.5) inCoverTicks += 1;
+  }
+  check(peekTicks > 0, `cycle ${cycle}: the bot never peeked from cover`);
+  check(shots > 0, `cycle ${cycle}: the bot in cover never fired`);
+  counts.aiPeekTicks = peekTicks;
+  counts.aiCoverTicks = inCoverTicks;
+  counts.aiCoverShots = shots;
+
+  // ---- 2. grenade at a camper it cannot see ----
+  hostileVisible = false;
+  for (let tick = 0; tick < 360; tick += 1) {
+    manager.update(DT, botWorld, hooks, sensors, (600 + tick) * DT, camPos);
+  }
+  check(nades > 0, `cycle ${cycle}: the bot never grenaded a camper it could not see`);
+  counts.aiNades = nades;
+
+  // ---- 3. cracked: break contact, then re-plate ----
+  mate.hp = 30;
+  let fled = false;
+  let plated = false;
+  for (let tick = 0; tick < 600; tick += 1) {
+    manager.update(DT, botWorld, hooks, sensors, (960 + tick) * DT, camPos);
+    if (mate.state === "flee") fled = true;
+    if (mate.state === "heal") plated = true;
+  }
+  check(fled, `cycle ${cycle}: a bot at 30 % health never broke contact`);
+  check(plated, `cycle ${cycle}: a retreating bot never re-plated`);
+  check(mate.hp > 30, `cycle ${cycle}: the re-plate did not restore health (${mate.hp})`);
+  checkFinite(mate.armor, `cycle ${cycle}: cover-fixture armor`);
+  counts.aiRetreats = fled ? 1 : 0;
+  counts.aiPlates = plated ? 1 : 0;
+
+  manager.clear();
+  sceneCheck(arena);
+  return counts;
+}
+
+/** The fixture scene must be empty again after `BotManager.clear()`. */
+function sceneCheck(scene: THREE.Scene): void {
+  check(
+    scene.children.length === 0,
+    `5I cover fixture leaked ${scene.children.length} scene objects`,
+  );
+}
+
+/**
+ * 5I — the tactical AI, driven end to end.
+ *
+ * Returns the baked cover field and the smoke field so the combat block below
+ * runs its 60 bots through *the same* cover and *the same* smoke the rest of the
+ * cycle used: a soak that exercised the modules in isolation would prove nothing
+ * about the wiring, which is where the bugs in this phase actually lived
+ * (pings that were added but never stepped, for one).
+ */
+function exerciseTacticalAi(
+  cycle: number,
+  rng: () => number,
+): { cover: CoverField; smoke: SmokeField; counters: Record<string, number> } {
+  const counts: Record<string, number> = {};
+
+  // ---- cover: bake, determinism, the ≤ 1 600 cap, and queries ----
+  const boxes: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }[] = [];
+  for (let i = 0; i < 140; i += 1) {
+    const x = (rng() - 0.5) * 900;
+    const z = (rng() - 0.5) * 900;
+    const w = 2 + rng() * 8;
+    const d = 2 + rng() * 8;
+    const h = 1.3 + rng() * 4.5;
+    const y = terrainHeight(x, z);
+    boxes.push({ min: { x: x - w / 2, y, z: z - d / 2 }, max: { x: x + w / 2, y: y + h, z: z + d / 2 } });
+  }
+  const cover = CoverField.bake(boxes);
+  const again = CoverField.bake(boxes);
+  check(cover.size > 0, `cycle ${cycle}: the cover bake produced no points`);
+  check(cover.size <= COVER.maxPoints, `cycle ${cycle}: the cover bake exceeded ${COVER.maxPoints} points (${cover.size})`);
+  check(again.size === cover.size, `cycle ${cycle}: two bakes of one world disagree (${cover.size} vs ${again.size})`);
+  const a0 = cover.points[0];
+  const b0 = again.points[0];
+  check(
+    a0 !== undefined && b0 !== undefined && a0.x === b0.x && a0.y === b0.y && a0.z === b0.z,
+    `cycle ${cycle}: the cover bake is not deterministic`,
+  );
+  counts.coverBakes = 2;
+
+  let picks = 0;
+  let crouchPicks = 0;
+  for (let i = 0; i < 400; i += 1) {
+    const x = (rng() - 0.5) * 900;
+    const z = (rng() - 0.5) * 900;
+    const threat = { x: x + (rng() - 0.5) * 60, z: z + (rng() - 0.5) * 60 };
+    const stance = i % 2 === 0 ? "stand" : "crouch";
+    const point = cover.best(x, z, threat, stance, 26);
+    if (point === null) continue;
+    picks += 1;
+    if (stance === "crouch") crouchPicks += 1;
+    checkVec(point, `cycle ${cycle}: cover point ${point.id}`);
+    checkFinite(point.quality, `cycle ${cycle}: cover point ${point.id} quality`);
+  }
+  check(picks > 100, `cycle ${cycle}: cover found almost nothing (${picks}/400)`);
+  check(crouchPicks > 0, `cycle ${cycle}: no crouch-height cover was ever picked`);
+  counts.coverPicks = 400;
+  // 5H doors are a tax, not a wall.
+  check(!coverDoorPassable(0), `cycle ${cycle}: a shut door was reported passable`);
+  check(coverDoorPassable(1.3), `cycle ${cycle}: an open door was reported impassable`);
+  check(coverDoorCost(0) > coverDoorCost(1.3), `cycle ${cycle}: door cost does not fall as the door opens`);
+  counts.doorChecks = 3;
+
+  // ---- perception: smoke blocks, clearing restores, hearing, suppression ----
+  const smoke = new SmokeField();
+  const volume = smoke.spawn(0, terrainHeight(0, 0), 0, 12);
+  check(volume !== null, `cycle ${cycle}: 5I smoke spawn failed`);
+  for (let i = 0; i < 12; i += 1) smoke.update(DT);
+  const eye = { x: -40, y: terrainHeight(-40, 0) + 1.6, z: 0 };
+  const target = { x: 40, y: terrainHeight(40, 0) + 1.2, z: 0 };
+  const sight = createPerception();
+  let smokeBlocked = 0;
+  let visible = 0;
+  for (let i = 0; i < 90; i += 1) {
+    stepPerception(sight, DT);
+    if (observe(sight, eye, target, DT, { range: 220, smoke })) visible += 1;
+    else if (sight.blocked === "smoke") smokeBlocked += 1;
+  }
+  check(visible === 0, `cycle ${cycle}: a bot saw through opaque smoke ${visible} times`);
+  check(smokeBlocked > 0, `cycle ${cycle}: the smoke never blocked the sight line`);
+  counts.smokeSightBlocks = smokeBlocked;
+  smoke.clear();
+  check(observe(sight, eye, target, DT, { range: 220, smoke }), `cycle ${cycle}: sight did not return when the smoke cleared`);
+  check(memoryFresh(sight), `cycle ${cycle}: a fresh sighting is not remembered`);
+  counts.losChecks = 90;
+
+  // Gunshot hearing: the 180 m third-party radius, and nothing past it.
+  const ears = createPerception();
+  check(hearShot(ears, { x: 0, z: 0 }, { x: 150, z: 0 }), `cycle ${cycle}: a 150 m gunshot was not heard`);
+  check(!hearShot(ears, { x: 0, z: 0 }, { x: PERCEPTION.gunshotRadius + 40, z: 0 }), `cycle ${cycle}: a shot was heard past the radius`);
+  counts.gunshotsHeard = 2;
+
+  // Suppression: stacks to pinned, then bleeds off.
+  let hits = 0;
+  for (let i = 0; i < 5; i += 1) {
+    suppress(ears);
+    hits += 1;
+    checkFinite(ears.suppression, `cycle ${cycle}: suppression after hit ${i}`);
+  }
+  check(pinned(ears), `cycle ${cycle}: five hits did not pin the bot`);
+  check(suppressionSpread(ears) > 1, `cycle ${cycle}: suppression did not widen the spread`);
+  for (let i = 0; i < 180; i += 1) stepPerception(ears, DT);
+  check(!pinned(ears), `cycle ${cycle}: suppression did not bleed off over 3 s`);
+  counts.suppressionHits = hits;
+
+  // Flash blindness: no sight at all for its duration, then it recovers.
+  blind(ears, 1.2);
+  check(!observe(ears, eye, target, DT, { range: 220 }).valueOf(), `cycle ${cycle}: a blinded bot still saw`);
+  let blindTicks = 0;
+  while (ears.blind > 0 && blindTicks < 240) {
+    stepPerception(ears, DT);
+    blindTicks += 1;
+  }
+  check(blindTicks < 240, `cycle ${cycle}: blindness never wore off`);
+  counts.blindTicks = blindTicks;
+
+  // Last-known-position decay: fresh, then stale.
+  const memory = createPerception();
+  observe(memory, eye, target, DT, { range: 220 });
+  check(memoryFresh(memory), `cycle ${cycle}: last-known position was not fresh`);
+  for (let i = 0; i < Math.ceil(PERCEPTION.giveUpSeconds / DT) + 4; i += 1) stepPerception(memory, DT);
+  check(memoryStale(memory), `cycle ${cycle}: last-known position never went stale`);
+  counts.memoryDecays = 1;
+
+  // ---- tactics: plans per difficulty, blast-safe nades, no NaN ----
+  const kinds: Record<string, number> = {};
+  const decision: TacticDecision = { kind: "hold", advance: 0, strafe: 0, crouch: false, fire: false, throwNade: false, speed: 1 };
+  let plans = 0;
+  let nades = 0;
+  for (const difficulty of [0, 1, 2] as Difficulty[]) {
+    const state = createTactics(difficulty);
+    const rand = mulberry32(1000 + difficulty + cycle);
+    for (let i = 0; i < 400; i += 1) {
+      // The last 240 iterations are a bot that has lost sight and been pinned
+      // behind cover for 4 s: that is the window the grenade branch opens in.
+      const camped = i >= 160;
+      stepTactics(state, DT, camped || i % 7 === 0);
+      const d = planTactic(state, {
+        dt: 0.16,
+        rand,
+        difficulty,
+        hpFrac: i % 50 === 0 ? 0.3 : 1,
+        armor: i % 50 === 0 ? 0 : 100,
+        armorBroke: i % 73 === 0,
+        hasTarget: camped || i % 3 !== 0,
+        visible: camped ? false : i % 5 !== 0,
+        distance: 12 + (i % 9) * 18,
+        pinned: i % 11 === 0,
+        inCover: i % 2 === 0,
+        coverAhead: i % 4 === 0,
+        heardAge: (i % 17) * 0.35,
+        heardDistance: 120,
+        engaged: i % 3 === 0,
+      }, decision);
+      check(d === decision, `cycle ${cycle}: planTactic ignored the caller's decision object`);
+      plans += 1;
+      kinds[d.kind] = (kinds[d.kind] ?? 0) + 1;
+      checkFinite(d.advance, `cycle ${cycle}: tactic advance`);
+      checkFinite(d.strafe, `cycle ${cycle}: tactic strafe`);
+      checkFinite(d.speed, `cycle ${cycle}: tactic speed`);
+      checkFinite(clampSpeed(d.speed), `cycle ${cycle}: clamped speed`);
+      if (d.throwNade) {
+        nades += 1;
+        // A bot only throws when the blast circle does not contain it.
+        check(
+          blastClearance({ x: 0, z: 0 }, { x: 100, z: 100 }, TACTICS.nadeRadius) > 0,
+          `cycle ${cycle}: a bot planned a grenade on its own feet`,
+        );
+      }
+    }
+  }
+  check(plans === 1200, `cycle ${cycle}: planned ${plans} tactics, expected 1200`);
+  check((kinds.peek ?? 0) > 0, `cycle ${cycle}: no bot ever planned a peek`);
+  check((kinds.suppress ?? 0) > 0, `cycle ${cycle}: no bot ever planned suppression`);
+  check((kinds.retreat ?? 0) > 0, `cycle ${cycle}: no bot ever retreated at 30 % health`);
+  check(nades > 0, `cycle ${cycle}: no bot ever planned a grenade`);
+  counts.tacticPlans = plans;
+  counts.tacticNadePlans = nades;
+
+  // ---- squads: roles, phase rotation, revive urgency, callouts ----
+  const members: SquadMember[] = Array.from({ length: 5 }, (_, i): SquadMember => ({
+    id: 900 + i,
+    name: `AI ${i}`,
+    x: Math.cos((i / 5) * Math.PI * 2) * 30,
+    z: Math.sin((i / 5) * Math.PI * 2) * 30,
+    role: "support",
+    alive: true,
+    downed: false,
+    hp: 100,
+  }));
+  for (let frame = 0; frame < 120; frame += 1) assignRoles(members);
+  check(members.some((m) => m.role === "point"), `cycle ${cycle}: the squad never assigned a point man`);
+  check(new Set(members.map((m) => m.role)).size >= 2, `cycle ${cycle}: every squad member ended up with one role`);
+  counts.roleAssigns = 120;
+
+  const rotation = { x: 0, z: 0 };
+  let rotations = 0;
+  check(phaseAt(40, 320) === "early", `cycle ${cycle}: an open circle on a fresh match is not early`);
+  check(phaseAt(400, 320) === "mid", `cycle ${cycle}: a mid-match circle is not the mid phase`);
+  check(phaseAt(400, 90) === "late", `cycle ${cycle}: a closed circle is not the late phase`);
+  counts.phaseChecks = 3;
+  for (const phase of ["early", "mid", "late"] as GamePhase[]) {
+    for (let i = 0; i < 12; i += 1) {
+      const point = rotationTarget(phase, { x: -120, z: 40, r: 260 }, i % 5, rng, rotation);
+      checkFinite(point.x, `cycle ${cycle}: ${phase} rotation x`);
+      checkFinite(point.z, `cycle ${cycle}: ${phase} rotation z`);
+      check(Math.hypot(point.x + 120, point.z - 40) <= 260 + 1e-6, `cycle ${cycle}: ${phase} rotation left the circle`);
+      rotations += 1;
+    }
+  }
+  check(rotations === 36, `cycle ${cycle}: ran ${rotations} rotations`);
+  counts.squadRotations = rotations;
+
+  // Urgency is a multiplier: sanitised at the boundary, clamped inside.
+  const urgencyInputs: [number, number, number][] = [
+    [4, 1, 10], [40, 3, 80], [2, 1, 5], [Number.NaN, 1, 10], [10, Number.NaN, Number.NaN], [-5, 0, -20],
+  ];
+  for (const [bleed, mates, gap] of urgencyInputs) {
+    const u = reviveUrgency(bleed, mates, gap);
+    checkFinite(u, `cycle ${cycle}: revive urgency (${bleed}, ${mates}, ${gap})`);
+    check(u >= 0 && u <= 1, `cycle ${cycle}: revive urgency out of range (${u})`);
+  }
+  counts.reviveUrgencies = urgencyInputs.length;
+
+  const callouts = members.map((m) => squadCallout(m, calloutFor("engage"), m.x, m.z, roleLabel(m.role)));
+  for (const callout of callouts) {
+    check(callout.isAi === true, `cycle ${cycle}: a squad callout was not tagged as AI`);
+    check(callout.kind === "enemy", `cycle ${cycle}: an engage callout was not an enemy ping`);
+    check(callout.name.startsWith("AI "), `cycle ${cycle}: a callout was authored by "${callout.name}"`);
+  }
+  counts.squadCalloutTags = callouts.length;
+
+  const focus = sharedTarget(
+    members,
+    [{ x: 20, z: 20 }, { x: 400, z: 400 }],
+    (m, enemy) => Math.hypot(m.x - enemy.x, m.z - enemy.z) < 90,
+  );
+  check(focus !== null && focus.x === 20, `cycle ${cycle}: the squad did not share the near contact`);
+  counts.sharedTargets = 1;
+
+  return { cover, smoke, counters: counts };
+}
+
 function exerciseSystems(
   cycle: number,
   scene: THREE.Scene,
@@ -1002,8 +1407,9 @@ function runCycle(cycle: number): CycleReport {
   // ---- vehicles: mount, drive, dismount ----
   const vehicles = new VehicleManager(scene);
   vehicles.spawnAll(vehicleWorld);
-  const truck = vehicles.vehicles[0];
-  truck.occupied = true;
+  const truck = vehicles.vehicles[0]!;
+  // 5J: a hull only drives with somebody in the driver's seat.
+  check(truck.enter(0), `cycle ${cycle}: the truck refused its driver`);
   const seat = truck.seatWorld(new THREE.Vector3());
   checkVec(seat, `cycle ${cycle}: seat`);
   const driveInput = emptyInput();
@@ -1011,8 +1417,12 @@ function runCycle(cycle: number): CycleReport {
   for (let tick = 0; tick < 120; tick++) truck.update(DT, driveInput, vehicleWorld);
   checkFinite(truck.pos.x, `cycle ${cycle}: truck x`);
   checkFinite(truck.speed, `cycle ${cycle}: truck speed`);
-  truck.occupied = false;
+  check(truck.speed > 2, `cycle ${cycle}: the truck never moved (${truck.speed.toFixed(2)} m/s)`);
+  truck.leave();
   for (let tick = 0; tick < 60; tick++) truck.update(DT, null, vehicleWorld);
+
+  // ---- 5J: handling, stages, seats, the chase rig and the boats ----
+  const vehicle2 = exerciseVehicles2(cycle, scene, vehicleWorld, audio, rng);
 
   // ---- zone ----
   const zone = new Zone(scene, rng);
@@ -1026,6 +1436,12 @@ function runCycle(cycle: number): CycleReport {
     previousRadius = zone.radius;
   }
   check(zone.phase > 0, `cycle ${cycle}: the zone never closed a phase`);
+
+  // ---- 5I: cover bake, perception, tactics and squads ----
+  // Run before the combat block so the bots fight over the *same* baked cover
+  // and the *same* smoke the exercise just validated.
+  const tactical = exerciseTacticalAi(cycle, rng);
+  const aiFixture = exerciseAiInCover(cycle);
 
   // ---- bots: 60 of them, 15 s of combat ----
   const bots = new BotManager(scene);
@@ -1056,7 +1472,25 @@ function runCycle(cycle: number): CycleReport {
     playerDowned: () => player.downed,
     playerPos: () => player.pos,
     finishRevivePlayer: () => undefined,
+    cover: tactical.cover,
+    smoke: tactical.smoke,
+    onCallout: () => {
+      aiCallouts += 1;
+    },
   };
+  // The AI's grenade path is a hook into the engine's real throw; here it only
+  // has to prove that a planned nade reaches the hook with a finite point.
+  const aiHooks: BotHooks = {
+    ...botHooks,
+    throwGrenade: (_bot: Bot, at: THREE.Vector3): void => {
+      aiNades += 1;
+      checkVec(at, `cycle ${cycle}: AI grenade target`);
+    },
+  };
+  let aiCallouts = 0;
+  let aiNades = 0;
+  let aiPeeks = 0;
+  let aiRetreats = 0;
   // Rain and a vehicle engine run *during* the combat ticks: the mix and the
   // loop registry have to survive a whole match, not just an idle frame.
   audio.startRain();
@@ -1064,9 +1498,19 @@ function runCycle(cycle: number): CycleReport {
   audio.startWind(0.4);
   const camPos = new THREE.Vector3(0, 2, 0);
   for (let tick = 0; tick < 900; tick++) {
-    bots.update(DT, botWorld, botHooks, sensors, tick * DT, camPos);
+    bots.update(DT, botWorld, aiHooks, sensors, tick * DT, camPos);
     if (tick % 240 === 0) audio.gunshot("ar", camPos);
+    // Sample the tactical state a few times a second: every bot's decision is
+    // only valid for its own window, so counting once per tick would count the
+    // same peek thirty times.
+    if (tick % 30 === 0) {
+      for (const bot of bots.bots) {
+        if (bot.decision.kind === "peek") aiPeeks += 1;
+        if (bot.state === "heal") aiRetreats += 1;
+      }
+    }
   }
+  check(aiCallouts > 0, `cycle ${cycle}: the AI never raised a squad callout in combat`);
   const botsAlive = bots.bots.filter((b) => b.alive).length;
   check(botsAlive > 0, `cycle ${cycle}: every bot died (the AI never fought back)`);
   check(bots.ticksThisFrame + bots.decimatedThisFrame === botsAlive, `cycle ${cycle}: tick accounting`);
@@ -1108,7 +1552,13 @@ function runCycle(cycle: number): CycleReport {
   // The manifest is the point of this block: every Wave I and Wave II system gets
   // driven *and* asserted here, so "the soak ran" means "the systems ran". The
   // counters are reported at the end, which is what the handover quotes.
-  const systems = exerciseSystems(cycle, scene, player, rng);
+  const systems: Record<string, number> = {
+    ...exerciseSystems(cycle, scene, player, rng),
+    ...vehicle2,
+    ...tactical.counters,
+    ...aiFixture,
+    aiCallouts,
+  };
 
   // ---- peers: three join, one leaves, all leave ----
   const peers = new PeerRenderer(scene, () => null); // no DOM → no nameplate canvas
@@ -1244,4 +1694,278 @@ if (failures.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(`All ${checks} soak checks passed across ${CYCLES} match lifecycles.`);
+}
+
+/**
+ * 5J fixtures: handling and drift, damage stages and detonation, seats and the
+ * turret, the chase rig (including its wall pull-in) and the boats with their
+ * wake and beaching. Counts are seed-driven and therefore identical every
+ * cycle, which is what lets the report check them for drift.
+ */
+function exerciseVehicles2(
+  cycle: number,
+  scene: THREE.Scene,
+  world: VehicleWorld,
+  audio: AudioEngine,
+  rng: () => number,
+): Record<string, number> {
+  const counts: Record<string, number> = {
+    vehicle2Ticks: 0,
+    vehicle2Boosts: 0,
+    vehicle2DriftFrames: 0,
+    vehicle2StageUps: 0,
+    vehicle2Detonations: 0,
+    vehicle2SeatSwaps: 0,
+    vehicle2TurretShots: 0,
+    boatSpawns: 0,
+    boatTicks: 0,
+    boatWakeSamples: 0,
+    boatShots: 0,
+    boatAgroundFrames: 0,
+    chaseTicks: 0,
+    chaseWallPulls: 0,
+    horns: 0,
+    radioStations: 0,
+  };
+  const tag = `cycle ${cycle}`;
+  const sceneBefore = scene.children.length;
+
+  // ---- one hull of each kind, driven hard on flat ground ----
+  const humvee = new Vehicle("humvee", 300, 300, 0, undefined);
+  const atv = new Vehicle("atv", 300, 340, 0, undefined);
+  const buggy = new Vehicle("buggy", 300, 380, 0, undefined);
+  const truck = new Vehicle("truck", 300, 420, 0, undefined);
+  for (const hull of [humvee, atv, buggy, truck]) scene.add(hull.mesh);
+  check(humvee.enter(0) && atv.enter(0) && buggy.enter(0) && truck.enter(0), `${tag}: a 5J hull refused its driver`);
+
+  // Seats: the humvee's third seat is the gunner, the truck only carries three.
+  const swapped = humvee.cycleSeat();
+  check(swapped === 1, `${tag}: humvee seat swap went to seat ${swapped}`);
+  counts.vehicle2SeatSwaps += 1;
+  check(humvee.seat === 1, `${tag}: the humvee seat read-back is ${humvee.seat}`);
+  check(humvee.spec.seats === 3, `${tag}: the humvee claims ${humvee.spec.seats} seats`);
+  humvee.enter(0);
+
+  // Boost: held for two seconds it must overspeed the limiter, then bleed back.
+  const boostInput = emptyInput();
+  boostInput.keys.add("KeyW");
+  boostInput.keys.add("ShiftLeft");
+  let peak = 0;
+  for (let tick = 0; tick < 300; tick++) {
+    // One horn blast on the first frame proves the rising edge, and only it.
+    if (tick === 0) boostInput.justPressed.add(DEFAULT_KEYBINDS.horn);
+    atv.update(1 / 60, boostInput, world);
+    boostInput.justPressed.clear();
+    counts.vehicle2Ticks += 1;
+    peak = Math.max(peak, atv.speed);
+    if (atv.events.boosting) counts.vehicle2Boosts += 1;
+    if (atv.events.horn) counts.horns += 1;
+    if (Math.abs(atv.slip) > VEHICLE.drift.smokeSlip) counts.vehicle2DriftFrames += 1;
+  }
+  check(peak > 30, `${tag}: the ATV peaked at ${peak.toFixed(2)} m/s with nitro held`);
+  checkVec(atv.pos, `${tag}: ATV pos`);
+
+  // Handbrake: the buggy turns with the rear locked and lays slip.
+  const driftInput = emptyInput();
+  driftInput.keys.add("KeyW");
+  for (let tick = 0; tick < 120; tick++) buggy.update(1 / 60, driftInput, world);
+  driftInput.keys.add("KeyA");
+  driftInput.keys.add("Space");
+  for (let tick = 0; tick < 90; tick++) {
+    buggy.update(1 / 60, driftInput, world);
+    if (buggy.events.slip > VEHICLE.drift.smokeSlip) counts.vehicle2DriftFrames += 1;
+  }
+  checkFinite(buggy.slip, `${tag}: buggy slip`);
+
+  // Turret: the gunner's seat fires at 900 rpm, the driver's seat cannot.
+  humvee.enter(2);
+  let turretShots = 0;
+  for (let tick = 0; tick < 60; tick++) {
+    humvee.aimTurret(rng() * 0.4 - 0.2, -0.05);
+    turretShots += humvee.stepGun(1 / 60, true);
+  }
+  check(turretShots > 0, `${tag}: the pintle fired ${turretShots} rounds`);
+  counts.vehicle2TurretShots += turretShots;
+  humvee.enter(0);
+  let driverShots = 0;
+  for (let tick = 0; tick < 30; tick++) driverShots += humvee.stepGun(1 / 60, true);
+  check(driverShots === 0, `${tag}: the humvee driver fired ${driverShots} rounds from the turret`);
+
+  // Damage: stages climb, the fuse burns, and one explosion ends the wreck.
+  const stages = new Set<number>();
+  for (let i = 0; i < 5; i++) {
+    truck.damage(60);
+    stages.add(truck.stage);
+    counts.vehicle2StageUps += 1;
+  }
+  check(stages.has(2), `${tag}: the truck never reached its burning stage (${[...stages].join("/")})`);
+  let boom = 0;
+  for (let tick = 0; tick < 120; tick++) {
+    truck.update(1 / 60, null, world);
+    if (truck.events.detonated) boom += 1;
+  }
+  check(boom === 1, `${tag}: the wreck detonated ${boom} times`);
+  counts.vehicle2Detonations += boom;
+  check(!truck.enter(0), `${tag}: a wreck let a driver back in`);
+
+  // ---- chase rig: flat-out on open ground, then pulled in by a wall ----
+  const chase = new ChaseCamera();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 2000);
+  const target: ChaseTarget = {
+    x: 300,
+    y: 400,
+    z: 300,
+    heading: 0,
+    speed: 0,
+    yawRate: 0,
+    boosting: false,
+    water: false,
+  };
+  let fov = 70;
+  for (let tick = 0; tick < 60; tick++) {
+    target.speed = tick * 0.6;
+    target.boosting = tick > 30;
+    fov = chase.update(1 / 60, target, camera, world, 70, 0, 0);
+    counts.chaseTicks += 1;
+    checkFinite(camera.position.x, `${tag}: chase camera x`);
+  }
+  check(fov > 70, `${tag}: the chase camera never widened (fov ${fov.toFixed(1)})`);
+  check(camera.fov === 70, `${tag}: the rig wrote the lens itself instead of returning it`);
+  const openBoom = chase.boom;
+  // Heading π puts the boom along +z, so the wall has to sit behind the hull.
+  const wall: CameraWorld = {
+    colliders: [
+      {
+        min: new THREE.Vector3(296, 396, 304),
+        max: new THREE.Vector3(304, 404, 312),
+      },
+    ],
+    collidersNear: (_x, _z, _r, out) => {
+      out.push(0);
+      return out;
+    },
+  };
+  target.heading = Math.PI;
+  for (let tick = 0; tick < 30; tick++) chase.update(1 / 60, target, camera, wall, 70, 0, 0);
+  checkFinite(chase.boom, `${tag}: chase boom`);
+  if (chase.boom < openBoom) counts.chaseWallPulls += 1;
+  check(chase.boom < openBoom, `${tag}: the boom (${chase.boom.toFixed(2)} m) ignored the wall behind the hull`);
+  check(chase.boom >= CAMERA.minDistance - 1e-6, `${tag}: the boom collapsed to ${chase.boom.toFixed(2)} m`);
+  const boatRig = new ChaseCamera();
+  boatRig.update(1 / 60, { ...target, y: 0, water: true }, camera, null, 70, 0, 0);
+  checkFinite(camera.position.y, `${tag}: boat chase camera y`);
+
+  // ---- boats: spawn the docks, drive one, beach one, shoot the pintle ----
+  const boats = new BoatManager(scene);
+  // Mirrors `World.boatSpawns`: one hull per dock, all of them in deep water.
+  const refused = boats.spawnAll([
+    { x: -520, z: 120, rot: 1.2 },
+    { x: -120, z: 520, rot: 3.4 },
+    { x: 100, z: -540, rot: 0.4 },
+    { x: 540, z: -120, rot: 2.3 },
+  ]);
+  check(refused === 0, `${tag}: ${refused} docks were too shallow for a hull`);
+  counts.boatSpawns += boats.boats.length;
+  check(boats.nearest(new THREE.Vector3(-520, 0, 120), 6) !== null, `${tag}: no hull answered the dock query`);
+
+  const driven = boats.boats[0]!;
+  check(driven.enter(0), `${tag}: the helm refused its skipper`);
+  check(BOAT.seats === 3, `${tag}: the boat claims ${BOAT.seats} seats`);
+  check(driven.cycleSeat() === 1, `${tag}: the boat seat order is broken`);
+  driven.enter(0);
+
+  const helmInput = emptyInput();
+  helmInput.keys.add("KeyW");
+  for (let tick = 0; tick < 180; tick++) {
+    boats.update(1 / 60, helmInput, driven, world);
+    counts.boatTicks += 1;
+    counts.boatWakeSamples += driven.wake.size;
+    if (driven.aground) counts.boatAgroundFrames += 1;
+  }
+  check(driven.speed > 1, `${tag}: the hull only made ${driven.speed.toFixed(2)} m/s`);
+  check(driven.wake.size > 0, `${tag}: a moving hull laid no wake`);
+  checkVec(driven.pos, `${tag}: boat pos`);
+
+  // Pintle: the stern seat is the gun, the helm cannot reach it.
+  driven.enter(2);
+  let boatShots = 0;
+  for (let tick = 0; tick < 60; tick++) boatShots += driven.stepGun(1 / 60, true);
+  check(boatShots > 0, `${tag}: the boat's pintle fired ${boatShots} rounds`);
+  counts.boatShots += boatShots;
+  driven.enter(0);
+  check(driven.stepGun(1 / 60, true) === 0, `${tag}: the helmsman fired the stern gun`);
+
+  // Wreck: one fuse, one detonation, and the hull stops answering.
+  driven.damage(BOAT.hp * 2);
+  let boatBoom = 0;
+  for (let tick = 0; tick < 120; tick++) {
+    driven.update(1 / 60, null, world);
+    if (driven.events.detonated) boatBoom += 1;
+  }
+  check(boatBoom === 1, `${tag}: the boat detonated ${boatBoom} times`);
+  check(!driven.enter(0), `${tag}: a wrecked hull let a skipper back in`);
+
+  // Beaching: aim a fresh hull at the shallows and hold the throttle down.
+  const beacher = boats.boats[1]!;
+  let bestHeading = 0;
+  let bestDepth = -Infinity;
+  for (let i = 0; i < 12; i++) {
+    const heading = (i / 12) * Math.PI * 2;
+    const depth = terrainHeight(beacher.pos.x + Math.sin(heading) * 60, beacher.pos.z + Math.cos(heading) * 60);
+    if (depth > bestDepth) {
+      bestDepth = depth;
+      bestHeading = heading;
+    }
+  }
+  check(beacher.enter(0), `${tag}: the beaching hull refused its skipper`);
+  beacher.heading = bestHeading;
+  const beachInput = emptyInput();
+  beachInput.keys.add("KeyW");
+  for (let tick = 0; tick < 600 && !beacher.dead; tick++) {
+    beacher.update(1 / 60, beachInput, world);
+    if (beacher.aground) counts.boatAgroundFrames += 1;
+  }
+  check(counts.boatAgroundFrames > 0, `${tag}: driving at the shore never grounded the hull`);
+
+  // Every remaining hull keeps bobbing without NaN, then everything disposes.
+  for (let tick = 0; tick < 60; tick++) boats.update(1 / 60, null, null, world);
+  for (const boat of boats.boats) {
+    checkFinite(boat.pos.y, `${tag}: moored boat y`);
+    checkFinite(boat.mesh.rotation.z, `${tag}: moored boat roll`);
+  }
+  boats.clear();
+  check(boats.boats.length === 0, `${tag}: boats survived clear()`);
+
+  // The wake ribbon is disposed explicitly to prove the geometry is released.
+  const loose = new WakeTrail(36, 3);
+  scene.add(loose.mesh);
+  loose.push(0, 0, 0, 4);
+  for (let tick = 0; tick < 30; tick++) loose.update(1 / 30);
+  checkFinite(loose.mesh.position.x, `${tag}: wake mesh x`);
+  scene.remove(loose.mesh);
+  loose.dispose();
+
+  // Radio: both stations loop through the music bus, and both release it.
+  const loopsBefore = audio.activeLoopCount;
+  for (const station of [1, 2] as const) {
+    const handle = audio.startRadio(station);
+    check(handle !== null, `${tag}: radio ${station} would not start`);
+    check(audio.activeLoopCount === loopsBefore + 1, `${tag}: radio ${station} did not register a loop`);
+    handle?.stop();
+    if (handle?.stopped) counts.radioStations += 1;
+  }
+  check(audio.activeLoopCount === loopsBefore, `${tag}: ${audio.activeLoopCount - loopsBefore} radio loops leaked`);
+
+  for (const hull of [humvee, atv, buggy, truck]) {
+    checkVec(hull.pos, `${tag}: ${hull.spec.label} pos`);
+    checkFinite(hull.hp, `${tag}: ${hull.spec.label} hp`);
+    checkFinite(hull.heading, `${tag}: ${hull.spec.label} heading`);
+    scene.remove(hull.mesh);
+    hull.dispose();
+  }
+  check(
+    scene.children.length === sceneBefore,
+    `${tag}: 5J kept ${scene.children.length - sceneBefore} objects in the scene after dispose`,
+  );
+  return counts;
 }

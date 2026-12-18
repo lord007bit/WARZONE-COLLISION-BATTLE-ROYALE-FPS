@@ -55,6 +55,8 @@ import "./suites/lighting.test";
 import "./suites/weapons-viewmodel.test";
 import "./suites/soldier-rig.test";
 import "./suites/vehicles.test";
+import "./suites/vehicles2.test";
+import "./suites/boats.test";
 import "./suites/vfx-pooling.test";
 
 // ---- Phase 5A: feel, optics, the frame budget ----
@@ -68,6 +70,12 @@ import "./suites/locomotion.test";
 // ---- Phase 5G: landmarks and the living world ----
 import "./suites/landmarks.test";
 import "./suites/ambient.test";
+
+// ---- Phase 5I: the tactical AI ----
+import "./suites/ai-cover.test";
+import "./suites/ai-perception.test";
+import "./suites/ai-tactics.test";
+import "./suites/squad.test";
 
 // ---- Phase 5H: interiors, wetness and the information layer ----
 import "./suites/interiors.test";

@@ -594,13 +594,25 @@ export default function Hud(props: Props) {
       <div className="absolute left-4 bottom-4 w-[300px]">
         {hud.teammates.length > 0 && (
           <div className="flex flex-col gap-1 mb-2">
+            {/* Phase 5I: the squad board names every member's job and says, on
+                every row, that the member is a bot. The disclosure is not a
+                tooltip or a footnote — it is a chip in the row. */}
+            <div className="text-[9px] tracking-[0.2em] text-white/35 px-1">SQUAD · AI</div>
             {hud.teammates.map((t) => (
               <div key={t.name} className="panel px-2.5 py-1 flex items-center gap-2 text-[11px]">
                 <span className={`w-1.5 h-1.5 rounded-full ${!t.alive ? "bg-white/25" : t.downed ? "bg-[var(--danger)] pulse-warn" : "bg-[var(--good)]"}`} />
                 <span className={t.alive ? "text-white/85" : "text-white/30 line-through"}>{t.name}</span>
+                <span className="text-[8px] tracking-[0.14em] text-white/40">{t.role.toUpperCase()}</span>
+                <span className="text-[8px] tracking-[0.12em] text-[var(--info)] border border-white/15 px-1">AI</span>
                 {t.alive && <span className="ml-auto text-white/45">{t.downed ? "DOWN" : `${t.hp}`}</span>}
               </div>
             ))}
+            {hud.squadPings.length > 0 && (
+              <div className="text-[9px] tracking-[0.1em] text-white/45 px-1 truncate">
+                {hud.squadPings[hud.squadPings.length - 1].name} · {hud.squadPings[hud.squadPings.length - 1].label} ·{" "}
+                {hud.squadPings[hud.squadPings.length - 1].kind.toUpperCase()}
+              </div>
+            )}
           </div>
         )}
         <div className="panel clip-corner p-3">
@@ -704,16 +716,62 @@ export default function Hud(props: Props) {
           </div>
         </div>
         {(hud.inVehicle || hud.speed > 40) && (
-          <div className="panel clip-corner mt-2 p-2.5 flex items-center justify-between text-xs">
-            {hud.inVehicle && (
+          <div className="panel clip-corner mt-2 p-2.5 text-xs">
+            {hud.inVehicle ? (
               <>
-                <span className="text-white/50 tracking-widest text-[10px]">HULL</span>
-                <div className="h-1.5 w-24 bg-white/10">
-                  <div className={`h-full ${hud.vehicleHp > 40 ? "bg-[var(--good)]" : "bg-[var(--danger)]"}`} style={{ width: `${hud.vehicleHp}%` }} />
+                {/* 5J dashboard: hull, its damage stage, speed, nitro, seat and gun. */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] tracking-[0.18em] text-white/45 truncate">{hud.vehicleLabel}</span>
+                  <span className="text-[9px] tracking-[0.14em] text-white/40">{hud.seat}</span>
                 </div>
+                {hud.vehicleStage > 0 && (
+                  <div
+                    className={`mt-1 text-[9px] tracking-[0.16em] ${hud.vehicleStage >= 2 ? "text-[var(--danger)] pulse-warn" : "text-[var(--hazard)]"}`}
+                  >
+                    {hud.vehicleStage >= 3 ? "CRITICAL — DETONATION" : hud.vehicleStage === 2 ? "ENGINE FIRE" : "ENGINE SMOKE"}
+                  </div>
+                )}
+                <div className="flex items-center gap-2 mt-1.5">
+                  <span className="text-white/50 tracking-widest text-[10px]">HULL</span>
+                  <div className="h-1.5 flex-1 bg-white/10">
+                    <div
+                      className={`h-full ${hud.vehicleHp > 40 ? "bg-[var(--good)]" : "bg-[var(--danger)]"}`}
+                      style={{ width: `${hud.vehicleHp}%` }}
+                    />
+                  </div>
+                  <span className="font-display text-lg leading-none">
+                    {Math.round(hud.speed)}
+                    <span className="text-[10px] text-white/40"> km/h</span>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 mt-1">
+                  <span className={`text-[9px] tracking-widest ${hud.boostActive ? "text-[var(--info)]" : "text-white/40"}`}>NITRO</span>
+                  <div className="h-1 flex-1 bg-white/10">
+                    <div
+                      className={`h-full ${hud.boostActive ? "bg-[var(--info)]" : "bg-white/35"}`}
+                      style={{ width: `${Math.round(hud.boost * 100)}%` }}
+                    />
+                  </div>
+                  {hud.onGun && <span className="text-[9px] tracking-widest text-[var(--hazard)]">MOUNTED GUN</span>}
+                  <span className="text-[9px] tracking-widest text-white/35">
+                    {hud.radioStation === 0 ? "RADIO OFF" : hud.radioStation === 1 ? "88.3" : "102.9"}
+                  </span>
+                </div>
+                {hud.fuseLeft > 0 && (
+                  <div className="mt-1 text-[10px] tracking-[0.16em] text-[var(--danger)] pulse-warn">
+                    DETONATION IN {hud.fuseLeft.toFixed(1)} s — GET OUT
+                  </div>
+                )}
               </>
+            ) : (
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] tracking-widest text-white/40">ON FOOT</span>
+                <span className="font-display text-lg">
+                  {Math.round(hud.speed)}
+                  <span className="text-[10px] text-white/40"> km/h</span>
+                </span>
+              </div>
             )}
-            <span className="font-display text-lg ml-auto">{Math.round(hud.speed)}<span className="text-[10px] text-white/40"> km/h</span></span>
           </div>
         )}
       </div>

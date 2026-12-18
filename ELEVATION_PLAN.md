@@ -1393,3 +1393,78 @@ added because the calibration is per-machine: 0.70–1.20, step 0.01, default 1.
 **Deferred to later waves, as planned:** bots using door/glass/cover knowledge (5I), door/glass/chest cue
 scoring (5K), the ping wheel's controller bindings and squad voice cues (5K/5M), and armoury/career UI
 (5L). The playtest after 5H is the gate for Wave IV.
+
+### 13.9 Wave IV as built (record)
+
+Wave IV is complete: **5I `7d6741e`**, **5J `c8b824e`**. Each phase ran the full gate (§13.4) to 100 %
+before its own commit.
+
+| Phase | `tsc` | `eslint` | tests | soak | bench | build |
+|---|---|---|---|---|---|---|
+| 5I | 0 | 0/0 | **544 checks, 51 suites** | **310 530/310 530**, 5 lifecycles, 48 counters, 0 leaks, 0 NaN | AI tick 101.2 µs no-LOD / 79.0 µs LOD-middle / 78.5 µs LOD-corner (limit 150), cover query 1.6 µs (limit 8) | exit 0, 7 routes |
+| 5J | 0 | 0/0 | **574 checks, 53 suites** (vehicles2 19, boats 19) | **311 227/311 227**, 5 lifecycles, 75 counters, 0 leaks, 0 NaN | 5J frame add 26.1–35.6 µs (limit 350): four hulls 18.3–46.9 µs, chase rig 1.3–5.3 µs, four boats 6.3–16.1 µs | exit 0, 7 routes |
+
+`npm run db:roundtrip` stayed at **52/52** at both boundaries, and `npm run bench` now fails the run on a
+breach, so "the tick got slower" is a red gate rather than a footnote.
+
+#### 13.9.1 What the phases added
+
+| Phase | Player-visible |
+|---|---|
+| 5I | Bots that use the map: baked cover (1 600 points, `COVER`), smoke-aware line of sight, flash blindness, 180 m gunshot hearing, a memory that hunts a last-known position for 3.5 s and gives up at 6 s, suppression that widens their spread and pins them, peek / strafe / suppress / grenade / retreat-and-plate / flank / third-party behind per-difficulty cooldowns, squads with point / support / flank roles that rotate by match phase and call each other out (`isAi: true`, always), and a SQUAD · AI board on the HUD |
+| 5J | Four hulls that feel like machines (truck, buggy, humvee, ATV) with seats, handbrake drift, nitro, damage stages, a fuse and one explosion per wreck; a 900 rpm turret on the humvee and a 420 rpm pintle on the boat; four patrol boats with buoyancy that is never still, a wake ribbon and a shoreline that stops you; a collided chase camera with speed/boost FOV; per-kind engine voices, horn, skid, detonation warning and two generated radio stations; a hull dashboard on the HUD with a detonation countdown; boats on the minimap |
+
+#### 13.9.2 5I as built — deviations that matter
+
+* **Cover is baked from colliders, not authored.** `CoverField.bake` samples up to `COVER.maxPoints`
+  (1 600) points at 2.6 m spacing along every face that is at least 1.15 m tall and between 1.6 m and 70 m
+  wide, merges duplicates inside 0.9 m and indexes them in a `SpatialHash` with 12 m cells. A 5H door is a
+  *cost*, not a wall: 4.5 m of detour shut, 0 m past the 1.2 rad clearance angle the door itself uses.
+* **Perception, not omniscience.** `PERCEPTION` is the single source of truth: 3.5 s memory, 6 s give-up,
+  0.22 suppression per near miss decaying at 0.45/s, pinned at 0.55, spread ×2.1 at full suppression,
+  180 m gunshot audibility (60 m suppressed), 26 m footsteps, 12 m close awareness. A heavy mounted gun is
+  louder and carries 240 m — that constant is what 5J added to the same table.
+* **Grenades are blast-safe by construction.** `nadeSafe` refuses a throw whose landing point is inside the
+  bot's own blast radius (7.5 m plus a 2.5 m margin) or inside a squadmate's, so the AI cannot suicide for
+  a kill it cannot see.
+* **The AI does not run at full rate.** Animation LOD gives 90 m full rate, 20 Hz beyond it and nothing past
+  the visibility cut, and the ground probe runs at 30 Hz. That is the whole reason the 60-bot tick is
+  *faster* than the pre-5I baseline despite doing far more work.
+* **Callouts are labelled at the source.** `SquadCallout.isAi` is set where the callout is authored, not
+  where it is drawn, so no HUD path can ever present an AI line as a human one.
+* **`game.ts` learned to step 5H.** The ping wheel shipped in 5H without a per-frame stepper; it now ages
+  and expires, and rain wetness is stepped per frame in the same place.
+
+#### 13.9.3 5J as built — deviations that matter
+
+* **`speed` is engine output, `slip` is the lateral component.** The first implementation re-assigned
+  `this.speed` from the tyre-filtered forward component every substep. That silently zeroed throttle (hulls
+  crawled at ~2.8 m/s) and deleted the drift, because a drift *is* the gap between heading and velocity.
+  Both `vehicles.ts` and `boats.ts` now keep the two separate.
+* **Nitro overspeeds the limiter instead of being clamped away.** `Math.min(speed + accel·h, maxSpeed)`
+  made boost invisible; a boosted hull now charges past `maxSpeed` and bleeds back through a damped
+  term (measured: ATV peaks at 39.0 m/s against a 30 m/s limiter).
+* **Drift is measured as a slip angle, not a speed.** Grip-only yaw produces ~7.9 m/s of lateral slip;
+  handbrake drift produces 8.3 m/s at 24–28°, so the suite asserts *angle* (> grip + 4°, ≥ 24°) rather
+  than a number that both cases pass.
+* **An empty hull cannot drive.** `Vehicle.update` ignores input unless `enter()` was called, which is what
+  makes a wreck refuse a driver — and what broke the legacy wheel-spin test until it seated a driver.
+* **A `Boat` is not a `Vehicle` with a different mesh.** `boats.ts` also owns the buoyancy
+  (never still: swell + squat + turn-driven roll), the shoreline (a wall at the draft line, with impact
+  damage), and its own `WakeTrail`. `VehicleLikeWorld` keeps the two modules from importing each other.
+* **The chase camera returns its FOV; it does not write it.** `ChaseCamera.update` hands back
+  `baseFov + clamp(speed/20, 0, 1.4)·3 + (boosting ? 9 : 0)` so the caller owns the lens (the ADS path
+  already does). The boom is damped 18× in and 4.5× out, never nearer than 2.2 m, and the shake is seeded
+  — a replay matches frame for frame.
+* **Radio is generated, not streamed.** Two stations (96 BPM A-minor, 138 BPM E-minor) are synthesised into
+  an 8 s buffer, cached per sample rate, and played through a bandpass (1 100 / 1 500 Hz) on the music bus,
+  so `activeLoopCount` stays honest and the soak can prove no loop survives a match.
+* **The HUD derives one hull, not two.** `emitHud` picks `drivenVehicle ?? drivenBoat` once and reports
+  `hullLabel` / `hullSeat` / `hullStage` from it; `hullStageOf` (0 intact, 1 ≤ 60 %, 2 ≤ 30 %, 3 dead) is
+  exported so the suite can pin the thresholds without building a `Game`.
+* **Boat docks are four, and all four are in deep water.** `BoatManager.spawnAll` refuses a dock shallower
+  than the draft and returns the count; the soak asserts that count is 0 every cycle.
+
+**Deferred to later waves, as planned:** the AI's use of vehicle-mounted guns and drivers as targets (5K
+scoring), career/armoury UI for the new hulls (5L), radio station ownership and squad voice (5K/5M), and
+controller bindings for the driving keys (5K). The playtest after 5J is the gate for Wave V.

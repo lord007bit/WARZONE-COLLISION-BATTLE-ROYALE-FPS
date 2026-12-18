@@ -296,6 +296,21 @@ const LOOP_FADE_SEC = 0.9;
 /** How long a stopped one-shot's nodes are given before they are collected. */
 const ONESHOT_TAIL_SEC = 0.05;
 
+/** Engine voices: each one is a different oscillator pair and filter. */
+export type EngineVoice = "truck" | "buggy" | "humvee" | "atv" | "boat";
+
+/** The two procedural stations (task 5J). */
+export type RadioStation = 1 | 2;
+
+/** How each engine voice is built. Asserted by the audio suite. */
+export const ENGINE_VOICES: Record<EngineVoice, { base: number; second: number; spread: number; cutoff: number; level: number }> = {
+  truck: { base: 55, second: 28, spread: 90, cutoff: 300, level: 0.12 },
+  buggy: { base: 72, second: 36, spread: 130, cutoff: 420, level: 0.1 },
+  humvee: { base: 46, second: 23, spread: 74, cutoff: 260, level: 0.14 },
+  atv: { base: 90, second: 45, spread: 160, cutoff: 520, level: 0.1 },
+  boat: { base: 40, second: 20, spread: 66, cutoff: 240, level: 0.13 },
+};
+
 export interface LoopHandle {
   /** Fades the loop out and stops its sources. Safe to call more than once. */
   stop: () => void;
@@ -332,6 +347,8 @@ export class AudioEngine {
   /** Player-facing levels (0..1). */
   volumes = { master: 0.8, sfx: 0.9, music: 0.5, ambience: 0.8 };
   private startedLoops: LoopHandle[] = [];
+  /** Procedural radio loops, cached per station and per context rate. */
+  private readonly radioCache = new Map<RadioStation, { rate: number; buffer: AudioBufferLike }>();
   private pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   private assetsRequested = false;
 
@@ -1281,36 +1298,166 @@ export class AudioEngine {
     });
   }
 
-  startEngine(): LoopHandle | null {
+  /**
+   * The engine loop.
+   *
+   * One oscillator pair per voice, tuned so a humvee rumbles, an ATV screams and
+   * a boat burbles — and a `boost` parameter that opens a whine on top. `rpm` is
+   * 0..1 and comes from the hull's speed, so the pitch follows the wheels.
+   */
+  startEngine(voice: EngineVoice = "truck"): LoopHandle | null {
     if (!this.ctx) return null;
     const c = this.ctx;
+    const tuning = ENGINE_VOICES[voice];
     const o = c.createOscillator();
     o.type = "sawtooth";
-    o.frequency.value = 55;
+    o.frequency.value = tuning.base;
     const o2 = c.createOscillator();
     o2.type = "square";
-    o2.frequency.value = 28;
+    o2.frequency.value = tuning.second;
     const f = c.createBiquadFilter();
     f.type = "lowpass";
-    f.frequency.value = 300;
+    f.frequency.value = tuning.cutoff;
     const g = c.createGain();
     g.gain.value = 0.0001;
-    g.gain.linearRampToValueAtTime(0.12, c.currentTime + 0.4);
+    g.gain.linearRampToValueAtTime(tuning.level, c.currentTime + 0.4);
+    // The boost whine: a third oscillator that is silent until the nitro lights.
+    const whine = c.createOscillator();
+    whine.type = "triangle";
+    whine.frequency.value = tuning.base * 6;
+    const whineGain = c.createGain();
+    whineGain.gain.value = 0.0001;
     o.connect(f);
     o2.connect(f);
     f.connect(g);
+    whine.connect(whineGain);
+    whineGain.connect(g);
     g.connect(this.ambience!);
     o.start();
     o2.start();
-    return this.registerLoop(c, g, [o, o2], {
+    whine.start();
+    return this.registerLoop(c, g, [o, o2, whine], {
       setParam: (key, value) => {
-        if (key !== "rpm") return;
-        const rpm = clamp(Number.isFinite(value) ? value : 0, 0, 1);
-        // Engine pitch, ramped so a gear change does not click.
-        o.frequency.setTargetAtTime(55 + rpm * 90, c.currentTime, 0.08);
-        o2.frequency.setTargetAtTime(28 + rpm * 45, c.currentTime, 0.08);
+        const amount = clamp(Number.isFinite(value) ? value : 0, 0, 1);
+        if (key === "rpm") {
+          // Engine pitch, ramped so a gear change does not click.
+          o.frequency.setTargetAtTime(tuning.base + amount * tuning.spread, c.currentTime, 0.08);
+          o2.frequency.setTargetAtTime(tuning.second + amount * tuning.spread * 0.5, c.currentTime, 0.08);
+        } else if (key === "boost") {
+          whineGain.gain.setTargetAtTime(amount > 0 ? 0.02 + amount * 0.05 : 0.0001, c.currentTime, 0.12);
+          whine.frequency.setTargetAtTime(tuning.base * 6 + amount * 120, c.currentTime, 0.1);
+        }
       },
     });
+  }
+
+  /** Two-tone horn: a short blast, band-limited so it cuts through the engine. */
+  horn(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.5, 0, 3200, this.ambience ?? undefined);
+    this.tone(392, 0.32, 0.16, out, "square");
+    this.tone(294, 0.36, 0.12, out, "square");
+  }
+
+  /** Tyre screech while the hull drifts. `intensity` 0..1 lifts the filter. */
+  skid(intensity = 0.5): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.4, 0, 5200);
+    const level = clamp(Number.isFinite(intensity) ? intensity : 0.5, 0.15, 1);
+    this.noise(0.16 + level * 0.12, 1500, "bandpass", 0.35 * level, 0.5, out, {
+      q: 3.2,
+      sweepTo: 900 + level * 900,
+    });
+  }
+
+  /**
+   * The imminent-detonation tone: 0.9 s, exactly the fuse on a wrecked hull.
+   *
+   * Two alternating tones with a rising tail. Its length *is* the warning — the
+   * blast lands when the sound stops, which is the only fair way to tell the
+   * driver to get out.
+   */
+  detonationWarning(): void {
+    if (!this.ctx) return;
+    const out = this.chain(0.55, 0, 6000);
+    this.tone(660, 0.42, 0.2, out, "square");
+    this.tone(880, 0.42, 0.2, out, "square");
+    this.later(() => this.tone(1320, 0.2, 0.16, out, "square"), 640);
+  }
+
+  /**
+   * One of the two procedural radio stations.
+   *
+   * Both are generated sample-by-sample into a looping buffer on first request
+   * and cached per context: no asset, no network, and the two sound nothing
+   * alike. The buffer is 8 s at the context rate, band-limited on the way out as
+   * though it were coming through a field set.
+   */
+  startRadio(station: RadioStation = 1): LoopHandle | null {
+    if (!this.ctx) return null;
+    const c = this.ctx;
+    const buffer = this.radioBuffer(station);
+    if (buffer === null) return null;
+    const src = c.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+    const band = c.createBiquadFilter();
+    band.type = "bandpass";
+    band.frequency.value = station === 1 ? 1100 : 1500;
+    band.Q.value = 0.7;
+    const gain = c.createGain();
+    gain.gain.value = 0.0001;
+    gain.gain.linearRampToValueAtTime(station === 1 ? 0.1 : 0.09, c.currentTime + 0.6);
+    src.connect(band);
+    band.connect(gain);
+    gain.connect(this.music!);
+    src.start();
+    return this.registerLoop(c, gain, [src], {
+      setLevel: (level) => this.rampLevel(c, gain, 0.1 * clamp(level, 0, 1), 0.3),
+    });
+  }
+
+  /** Builds (and caches) the loop for a station. Deterministic, no RNG. */
+  private radioBuffer(station: RadioStation): AudioBufferLike | null {
+    const c = this.ctx;
+    if (!c) return null;
+    const cached = this.radioCache.get(station);
+    if (cached !== undefined && cached.rate === c.sampleRate) return cached.buffer;
+    const rate = Math.max(8000, Math.floor(c.sampleRate));
+    const length = Math.floor(rate * 8);
+    const buffer = c.createBuffer(1, length, rate);
+    const data = buffer.getChannelData(0);
+    const bpm = station === 1 ? 96 : 138;
+    const beat = (60 / bpm) * rate;
+    // Station 1: A minor pentatonic, warm triangle bass and a soft backbeat.
+    // Station 2: E minor power chords, saw-square, hard kick, driven.
+    const bassNotes = station === 1 ? [110, 110, 146.8, 130.8] : [82.4, 82.4, 110, 98];
+    const leadNotes = station === 1 ? [440, 523.3, 587.3, 523.3] : [329.6, 392, 493.9, 392];
+    const TWO_PI = Math.PI * 2;
+    for (let i = 0; i < length; i += 1) {
+      const t = i / rate;
+      const beatIndex = Math.floor(i / beat);
+      const inBeat = (i % beat) / beat;
+      const bar = beatIndex % 4;
+      // Kick: a pitch-swept sine on every beat (station 1) or every beat + offbeat.
+      const kickPhase = inBeat * beat / rate;
+      let sample = Math.sin(TWO_PI * (station === 1 ? 55 : 48) * kickPhase * Math.exp(-7 * inBeat)) * Math.exp(-9 * inBeat) * 0.5;
+      // Snare: a noise burst on 2 and 4 (1) or on every backbeat with drive (2).
+      const snareHit = station === 1 ? bar === 1 || bar === 3 : bar % 2 === 1;
+      if (snareHit && inBeat < 0.12) sample += Math.sin(i * 12.9898) * 0.28 * (1 - inBeat / 0.12);
+      // Bass: one note per beat, low and round.
+      const bass = bassNotes[bar] ?? bassNotes[0];
+      sample += Math.sin(TWO_PI * bass * t) * 0.22;
+      // Pad / lead: an arpeggio, filtered by the bar position.
+      const lead = leadNotes[(beatIndex + Math.floor(inBeat * 2)) % leadNotes.length] ?? leadNotes[0];
+      const led = Math.sin(TWO_PI * lead * t) * (station === 1 ? 0.1 : 0.14);
+      sample += station === 2 ? Math.tanh(led * 4) * 0.5 : led * (0.6 + inBeat * 0.4);
+      // Cheeky tie into the beat so the loop does not click.
+      const edge = Math.min(1, t / 0.02, (8 - t) / 0.02);
+      data[i] = Math.max(-1, Math.min(1, sample * 0.6 * edge));
+    }
+    this.radioCache.set(station, { rate: c.sampleRate, buffer });
+    return buffer;
   }
 
   startPlaneLoop(): LoopHandle | null {

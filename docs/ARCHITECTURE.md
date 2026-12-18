@@ -467,6 +467,76 @@ caused the Wave II whiteout (gas wall, cloud deck) are asserted to stay inside t
 
 ---
 
+## 13.7 Tactical AI and vehicles (Wave IV)
+
+Wave IV added the two systems that make the world fight back: `src/game/ai/*` (5I) and the driving stack
+(5J). The as-built record with every deviation is `ELEVATION_PLAN.md` §13.9; this section is the map for
+someone who has to change the code.
+
+### The AI is four modules and one consumer
+
+```
+bots.ts (the consumer)
+  ├─ ai/perception.ts  what can this bot see and hear?
+  ├─ ai/cover.ts       where should it stand?
+  ├─ ai/tactics.ts     what should it do this window?
+  └─ ai/squads.ts      what did its squad just decide?
+```
+
+Each module is a pure function over a small struct, which is what lets the suites test them without a
+`Game`: `CoverField.bake(boxes)` then `.best(x, z, threat, stance, radius)`; `observe(perception, …)`
+returns a boolean and updates memory; `planTactics(...)` returns a plan object with cooldowns in it;
+`assignRoles` / `rotatePhase` / `scoreCallout` are plain functions over arrays.
+
+**The tick budget is the design.** Bots think per frame but *plan* per window (1.5 s), poll perception per
+frame with a cheap LOS test, and animate at 90 m full rate / 20 Hz beyond / not at all past the visibility
+cut, with the ground probe at 30 Hz. Measured: 95–98 µs/frame for 60 bots without LOD, 78–84 µs with it,
+against a 150 µs gate that `scripts/bench.ts` enforces.
+
+**Everything the AI knows is in one table.** `PERCEPTION` (3.5 s memory, 6 s give-up, 0.22 suppression
+per near miss decaying at 0.45/s, 180 m gunshot / 240 m heavy gunshot / 26 m footsteps, 12 m close
+awareness) and `COVER` (1 600 points, 2.6 m step, 1.15 m minimum height, 26 m query, 12 m index cell) are
+exported `as const`, read by `bots.ts` and asserted by the suites. Retuning the AI is a table edit, not a
+hunt for magic numbers.
+
+**Callouts are labelled where they are authored.** `SquadCallout.isAi` is set by `ai/squads.ts` itself, so
+no HUD path can present an AI line as a human one; the SQUAD · AI board renders the chip from that field.
+
+### The driving stack
+
+| Module | Owns | Does not own |
+|---|---|---|
+| `vehicles.ts` | `VehicleKind` / `VEHICLE_SPECS`, substeps (1/120), grip and slip, drift, nitro, seats, turret, stages, fuse | input mapping, camera, audio, explosions |
+| `boats.ts` | buoyancy, shoreline, wake, pintle, `BoatManager`, `VehicleLikeWorld` | the same input mapping, and vehicles' collision shape |
+| `vehicleCamera.ts` | the chase boom (damping + `segmentAabb` pull-in), look-ahead, seeded shake, the FOV *value* | writing the lens (it returns the FOV; `game.ts` applies it, so ADS still wins) |
+| `game.ts` | mounting, seat selection, the mounted gun's real hitscan, the fuse → `explodeVehicle`/`explodeBoat`, prompts, HUD fields, map dots | per-hull physics |
+
+Three invariants are load-bearing and each has a test:
+
+1. **`speed` is engine output; `slip` is the lateral component.** Re-assigning `speed` from the
+   tyre-filtered forward component deletes both throttle and drift — that bug cost a debugging session in
+   5J and `vehicles2.test.ts` now asserts the slip *angle* under a handbrake (> grip-only + 4°, ≥ 24°).
+2. **A hull with nobody in the driver's seat does not move.** `Vehicle.update` / `Boat.update` ignore
+   input unless `enter()` succeeded, and `enter()` refuses a wreck. That is what makes "the truck is on
+   fire, get out" a real decision.
+3. **One detonation per wreck.** `damage()` → `kill()` starts a 0.9 s fuse; `events.detonated` fires
+   exactly once and the hull stays in the scene as a wreck.
+
+**Audio is a loop, not a sound effect.** `startEngine(voice)` is the only thing that creates a vehicle
+loop, so `AudioEngine.activeLoopCount` stays truthful and the soak can prove nothing survives a match end.
+Radio is generated (96 BPM A-minor / 138 BPM E-minor, 8 s buffer, cached per sample rate) and played
+through a bandpass on the music bus — no files, no streaming.
+
+### Where to extend
+
+* **A new hull kind:** add to `VehicleKind` + `VEHICLE_SPECS`, give it seats and a gun block if it has
+  one, add a spawn in `world.ts`, and let `vehicles2.test.ts` pick it up by iterating the spec table.
+* **A new boat behaviour:** `boats.ts` `step()` is the only place that reads input; buoyancy, wake and
+  shoreline all live in `update()` after it, in that order.
+* **AI that drives or mans hulls:** the seam is `game.ts`'s mount/dismount block — `BoatManager.nearest`
+  and `VehicleManager.nearest` already return the hull and its seats, and `stepGun` is input-agnostic, so a
+  bot can man a pintle without touching `boats.ts`.
+
 ## 14. Quarantine (v2)
 
 `src/engine/**`, `src/components/{Barracks,Gunsmith,Overlays,weaponIcon}.tsx` and

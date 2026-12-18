@@ -11,6 +11,55 @@ Line counts measured with `wc -l`; reachability measured with an import-graph sc
 
 ---
 
+## 0.7 Wave IV additions (5I, 5J — 2026-12-17)
+
+Two phases, two commits, no new dependencies: **5I `7d6741e`** (tactical AI) and **5J `c8b824e`**
+(vehicles 2.0 & mobility). File-by-file record:
+
+### New modules
+
+| Path | Lines | Purpose |
+|---|---|---|
+| `batlefield/src/game/ai/cover.ts` | 283 | `COVER` table, `CoverField` — bake up to 1 600 points from collider AABBs (2.6 m step, ≥ 1.15 m tall, 1.6–70 m spans, 0.9 m merge), `best()` scoring by facing / height band / stance, `SpatialHash` index with 12 m cells. A 5H door costs 4.5 m shut and 0 m past 1.2 rad. |
+| `batlefield/src/game/ai/perception.ts` | 251 | `PERCEPTION` table and the sight model: smoke-aware LOS through `SmokeField`, flash blindness, 180 m gunshot hearing (60 m suppressed), **240 m heavy gunshot** (5J), 26 m footsteps, 3.5 s memory, 6 s give-up, suppression 0.22/hit decaying 0.45/s, pinned 0.55, spread ×2.1. |
+| `batlefield/src/game/ai/tactics.ts` | 380 | `TACTICS` table + `planTactics`: peek, strafe, suppress, nade (3 s blocked, 0.18 chance, `nadeSafe` with a 2.5 m self margin), retreat-and-plate at 45 % HP (`plateSeconds` 2.2), flank, third-party (180 m / 4.5 s), each behind per-difficulty cooldowns. |
+| `batlefield/src/game/ai/squads.ts` | 262 | `SQUAD` table + role assignment (point / support / flank), phase rotation by time (120 s) or circle (300 / 120 m), target + gunfire sharing, revive urgency (NaN-sanitised), callouts authored with `isAi: true`. |
+| `batlefield/src/game/boats.ts` | 577 | `BOAT` spec (19 m/s, 320 HP, 3 seats, 420 rpm pintle), `Boat` (buoyancy, draft 0.45, shoreline wall, wake, seats, damage/fuse/one detonation), `BoatManager.spawnAll/nearest/update/clear`, `VehicleLikeWorld`. |
+| `batlefield/src/game/vehicleCamera.ts` | 254 | `CAMERA` table, `segmentAabb`, `ChaseCamera` — collided boom (18 in / 4.5 out damping, min 2.2 m), look-ahead, seeded shake, FOV returned not written. |
+
+### Rewritten / extended
+
+| Path | Phase | Change |
+|---|---|---|
+| `src/game/vehicles.ts` | 5I/5J | Rewritten: `VehicleKind` (truck 17 m/s 260 HP, buggy 24/150, humvee 15/420 + 900 rpm turret, ATV 30/90), 1/120 substeps (frame ≤ 50 ms), grip/slip tyre filter, handbrake drift (grip ×0.22, steer ×1.5, 28° cap), nitro (1.6×, 3 s burn / 18 s refill), seats, `aimTurret`/`stepGun`, `damage`/`stage`/`fuse`, `VehicleEvents` |
+| `src/game/water.ts` | 5J | `WakeTrail` appended: 36 samples, 3 m spacing, 2.6 s life, one dynamic draw, `dispose()` |
+| `src/game/world.ts` | 5J | `VehicleSpawn` gains 4 kinds, new `BoatSpawn` + `boatSpawns` (4 docks), `WATER_Y` export, `vehicleSpawns` grown 8 → 12 (humvees and ATVs join the trucks and buggies) |
+| `src/game/audio.ts` | 5J | `EngineVoice`/`ENGINE_VOICES` (5 voices), `startEngine`, `horn`, `skid`, `detonationWarning`, `RadioStation`, `startRadio` + generated 8 s buffers cached per rate |
+| `src/game/particles.ts` | 5J | `vehicleSmoke`, `vehicleFire`, `tyreSmoke`, `boostFlame` |
+| `src/game/player.ts` | 5J | `leanOut`; fire/reload gated on `(!inVehicle \|\| leanOut)` so a driver cannot shoot |
+| `src/game/ai/perception.ts` | 5J | `heavyGunshotRadius: 240` |
+| `src/game/bots.ts` | 5I | Drives cover / perception / tactics / squads from `think`; animation LOD (90 m full rate, 20 Hz beyond), 30 Hz ground probe |
+| `src/game/game.ts` | 5I/5J | Cover bake at match start, AI sensors, bot nades into the real spawn, gunshot broadcast, ping/wetness steppers (5I); driving, seats, guns, fuse + explosions, chase camera, radio, hull HUD, prompts, boat map dots (5J) |
+| `src/game/types.ts` | 5I/5J | `HudState` gained squad/AI fields (5I) and ten vehicle fields (5J) |
+| `src/components/Hud.tsx` | 5I/5J | SQUAD · AI board (5I); hull dashboard with ON FOOT fallback (5J) |
+| `src/lib/keybinds.ts` | 5J | `handbrake`, `boost`, `horn`, `swapSeat`, `radio` + `DRIVING` group |
+
+### Tests and harness
+
+| Path | Change |
+|---|---|
+| `scripts/tests/suites/ai-cover.test.ts` | new (5I) |
+| `scripts/tests/suites/ai-perception.test.ts` | new (5I) |
+| `scripts/tests/suites/ai-tactics.test.ts` | new (5I) |
+| `scripts/tests/suites/squad.test.ts` | new (5I) |
+| `scripts/tests/suites/vehicles2.test.ts` | new (5J, 19 checks): specs, seats, substep NaN sweep, empty-hull refusal, handbrake slip angle, boost burn/refill, stages/fuse, wreck refusal, turret slew, wading, geometry and draw budget, determinism |
+| `scripts/tests/suites/boats.test.ts` | new (5J, 19 checks): dock depth, spawn refusal, 0.016–0.05 s dt, bob, beach-as-wall, wake lifecycle, seats/pintle, one detonation, determinism |
+| `scripts/tests/suites/vehicles.test.ts` | seated driver + `justPressed` (5J physics makes an empty hull immobile) |
+| `scripts/tests/suites/keybinds.test.ts` | conflict matrix widened for the five driving actions |
+| `scripts/tests/run.ts` | registers the six new suites |
+| `scripts/soak.ts` | 5I added the cover / perception / tactics / squad counters, 5J added 16 more (hulls, boost, drift, stages, detonations, seats, turret, boat spawns / ticks / wake / shots / groundings, chase rig, horn, radio) — **75 counters reported**, and the 5J fixture asserts it leaves zero scene objects behind |
+| `scripts/bench.ts` | 5I: AI tick + cover query budgets; 5J: vehicle / chase / boat frame rows with a 350 µs combined gate |
+
 ## 0.6 Wave III additions (5G.0, 5G, 5H, 2026-12-17)
 
 New modules (commits `3bba8d6`, `ce4da26`, `79a03d1`). Line counts at the 5H commit; every file is

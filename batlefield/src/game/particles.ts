@@ -696,6 +696,109 @@ export class ParticleFX {
     });
   }
 
+  /**
+   * A damaged hull smoking (task 5J).
+   *
+   * Stage 1 (below 60 %) is oil smoke out of the engine bay; stage 2 (below 30 %)
+   * is the same puff with fire added, which `vehicleFire` layers on top. `strength`
+   * scales with how hurt it is, so the plume thickens as the hull dies.
+   */
+  vehicleSmoke(pos: THREE.Vector3, strength: number) {
+    const s = Math.max(0, Math.min(1, strength));
+    if (s <= 0.05) return;
+    this.smoke.emit(pos.x, pos.y + 0.9, pos.z, {
+      count: Math.max(1, Math.floor(this.mult * (1 + s * 2))),
+      spread: 0.5,
+      speed: 0.5,
+      up: 1.8 + s * 1.6,
+      life: [1.1, 2.4],
+      size: [1.4, 3.0],
+      color: [[0.22, 0.23, 0.24], [0.34, 0.33, 0.32]],
+      grav: -0.4,
+      drag: 1.1,
+    });
+  }
+
+  /** A burning hull: black smoke with flame licks and a spark or two. */
+  vehicleFire(pos: THREE.Vector3) {
+    this.smoke.emit(pos.x, pos.y + 1.0, pos.z, {
+      count: Math.max(1, Math.floor(this.mult * 2)),
+      spread: 0.4,
+      speed: 0.6,
+      up: 2.6,
+      life: [0.9, 1.9],
+      size: [1.0, 2.2],
+      color: [[0.06, 0.06, 0.07], [0.14, 0.13, 0.13]],
+      grav: -0.6,
+      drag: 1.2,
+    });
+    this.smoke.emit(pos.x, pos.y + 0.8, pos.z, {
+      count: 2,
+      spread: 0.3,
+      speed: 0.8,
+      up: 2.2,
+      life: [0.18, 0.34],
+      size: [0.5, 1.0],
+      color: [[1.0, 0.62, 0.16], [1.0, 0.36, 0.06]],
+      grav: -1.6,
+      drag: 1.6,
+    });
+    this.sparks.emit(pos.x, pos.y + 0.9, pos.z, {
+      count: 1,
+      spread: 0.25,
+      speed: 2.2,
+      up: 3.4,
+      life: [0.25, 0.5],
+      size: [0.06, 0.12],
+      color: [[1.0, 0.7, 0.3], [1.0, 0.4, 0.1]],
+      grav: 9,
+      drag: 0.4,
+    });
+  }
+
+  /** Tyre smoke while the hull drifts. `slip` is m/s of lateral slide. */
+  tyreSmoke(pos: THREE.Vector3, slip: number, right: THREE.Vector3) {
+    const s = Math.max(0, Math.min(1, slip / 8));
+    if (s <= 0.05) return;
+    for (const side of [-1, 1]) {
+      this.smoke.emit(
+        pos.x + right.x * side * 0.9,
+        pos.y + 0.25,
+        pos.z + right.z * side * 0.9,
+        {
+          count: Math.max(1, Math.floor(this.mult * (1 + s * 2))),
+          spread: 0.35,
+          speed: 0.5 + s,
+          up: 0.5 + s * 0.8,
+          life: [0.5, 1.1],
+          size: [0.8, 1.8],
+          color: [[0.74, 0.74, 0.76], [0.6, 0.6, 0.62]],
+          grav: -0.3,
+          drag: 1.8,
+          dir: right,
+          dirSpread: 0.7,
+        },
+      );
+    }
+  }
+
+  /** A short exhaust flame on boost. */
+  boostFlame(pos: THREE.Vector3, dir: THREE.Vector3) {
+    this.sparks.emit(pos.x, pos.y, pos.z, {
+      count: Math.max(1, Math.floor(this.mult)),
+      spread: 0.12,
+      speed: 3.2,
+      up: 0,
+      life: [0.08, 0.16],
+      size: [0.16, 0.3],
+      color: [[1.0, 0.72, 0.2], [1.0, 0.42, 0.08]],
+      grav: 0,
+      drag: 2.2,
+      dir,
+      dirSpread: 0.25,
+    });
+  }
+
   /** Armour plate breaking: a burst of hard shards and a bright spark flash. */
   /**
    * A broken armour plate (Phase 5C).
