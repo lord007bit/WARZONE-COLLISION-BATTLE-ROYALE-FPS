@@ -62,6 +62,29 @@ export const PERF_BUDGETS: Record<"low" | "medium" | "high", PerfBudget> = {
 /** Hard caps used by tests: above these the build is rejected regardless. */
 export const PERF_CEILING: PerfBudget = { frameMs: 20, draws: 1_100, triangles: 2_800_000 };
 
+/**
+ * Delivery caps (task 5N): what the *download* may weigh, not what a frame may
+ * cost. `budget.test.ts` measures the real tree against these, so a stray 20 MB
+ * texture or a reintroduced audio file fails the gate instead of shipping.
+ *
+ * `audioFiles: 0` is the 5K promise stated as a number: the whole soundscape is
+ * synthesized, and `public/audio/manifest.json` is the only file allowed there.
+ */
+export const BUNDLE_BUDGET = {
+  /** First-load JS for the game shell, uncompressed KB (the chunks Next emits). */
+  firstLoadJsKb: 1_600,
+  /** Every JS chunk in the static output, uncompressed KB. */
+  totalChunksKb: 4_800,
+  /** Everything under `public/` in MB. */
+  publicAssetsMb: 16,
+  /** Fonts specifically, in KB — five woff2 faces ship today. */
+  fontsKb: 240,
+  /** Audio files under `public/`. Only the optional manifest is permitted. */
+  audioFiles: 0,
+  /** WebGL contexts the whole app may hold at once (armory + match = 1). */
+  webglContexts: 1,
+} as const;
+
 const HISTORY = 120;
 
 export class PerfMonitor {

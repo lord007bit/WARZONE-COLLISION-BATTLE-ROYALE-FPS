@@ -418,6 +418,25 @@ export class AudioEngine {
     return this.pendingTimers.size;
   }
 
+  /**
+   * Audio-thread telemetry for the F1 overlay (task 5N).
+   *
+   * These are the four things the 5K budget actually promises: a bounded set of
+   * shared convolvers, no surviving loops, no orphaned timers, and a mix that
+   * never asks for more than full scale. Reading them is free — no allocation,
+   * no graph walk.
+   */
+  get telemetry(): { loops: number; timers: number; convolvers: number; zone: AcousticZone; masked: boolean; peak: number } {
+    return {
+      loops: this.startedLoops.length,
+      timers: this.pendingTimers.size,
+      convolvers: Object.keys(this.zoneTails).length,
+      zone: this.zone,
+      masked: this.masked,
+      peak: Math.round(this.outputPeak * 1000) / 1000,
+    };
+  }
+
   ensure(): void {
     if (this.ctx) {
       if (this.ctx.state === "suspended") void this.ctx.resume();

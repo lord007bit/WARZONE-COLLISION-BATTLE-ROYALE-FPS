@@ -28,6 +28,11 @@ import { mulberry32 } from "../src/game/utils";
 import { Vehicle, type VehicleWorld } from "../src/game/vehicles";
 import { BoatManager } from "../src/game/boats";
 import { ChaseCamera, type ChaseTarget } from "../src/game/vehicleCamera";
+import { recoilStep } from "../src/game/feel";
+import { SmokeField } from "../src/game/smoke";
+import { AudioEngine } from "../src/game/audio";
+import { FakeAudioContext } from "./tests/fakes";
+import { stepQuality, AUTO_QUALITY, QUALITY_ORDER, createQualityState } from "../src/game/pipeline";
 import type { InputState } from "../src/game/player";
 
 const BOT_COUNT = 60;
@@ -510,6 +515,98 @@ console.log("\n=== 5J vehicles: cost of one frame on the tick ===");
 
   boats.clear();
   for (const hull of [drive, ...idle]) hull.dispose();
+}
+
+// ------------------------------------------------------------------
+// 5N rows: the pure per-shot / per-frame maths the wave added
+// ------------------------------------------------------------------
+console.log("\n=== 5N per-shot and per-frame maths ===");
+
+{
+  const SHOTS = 200_000;
+  console.log("  recoil step (class pattern, burst index, ADS blend, attachments)");
+  const recoil = measure(
+    "5N recoil step (ar, burst index, ADS blend)",
+    SHOTS,
+    () => {
+      for (let i = 0; i < SHOTS; i++) {
+        const step = recoilStep("ar", i % 40, (i % 100) / 100, { compensator: i % 2 === 0, grip: i % 3 === 0 });
+        sink += step.pitch + step.yaw;
+      }
+    },
+    "one call per fired bullet: 60 bots at 45 rpm is 45 calls/s",
+  );
+  budgets.push({ label: "recoil step", actualUs: recoil * 1000, limitUs: 2 });
+
+  console.log("  smoke line-of-sight (four live volumes, 600 probes)");
+  const smoke = new SmokeField();
+  smoke.spawn(10, 1.4, 4, 6);
+  smoke.spawn(-8, 1.4, 12, 5);
+  smoke.spawn(40, 1.4, -20, 6);
+  smoke.spawn(0, 1.4, 60, 4);
+  const eye = { x: 0, y: 1.6, z: 0 };
+  const target = { x: 12, y: 1.6, z: 6 };
+  const LOS = 600;
+  const smokeLos = measure(
+    "5N smoke LOS (4 volumes, obscuration)",
+    LOS,
+    () => {
+      for (let i = 0; i < LOS; i++) {
+        target.x = 12 + (i % 20);
+        sink += smoke.obscuration(eye, target);
+      }
+    },
+    "bots re-test sight when a smoke wall lands, not every frame",
+  );
+  budgets.push({ label: "smoke LOS", actualUs: smokeLos * 1000, limitUs: 6 });
+  smoke.clear();
+
+  console.log("  audio cue synthesis (graph build + schedule, fake context)");
+  // The synthesis cost is what the *audio thread* is asked to do: the graph for
+  // one cue is created and scheduled synchronously, so its wall-clock cost is a
+  // fair upper bound on the work a frame hands over.
+  const cueAudio = new AudioEngine();
+  const fakeCtx = new FakeAudioContext();
+  cueAudio.attach(fakeCtx);
+  const CUES = 2_000;
+  const cue = measure(
+    "5N audio cue synthesis (ui click + gunshot + stinger)",
+    CUES,
+    () => {
+      for (let i = 0; i < CUES; i++) {
+        fakeCtx.advance(0.016);
+        cueAudio.uiCue("click");
+        cueAudio.gunshot("ar");
+        if (i % 100 === 0) cueAudio.stinger("victory", 0.6);
+      }
+    },
+    "three cue families per iteration; the audio thread must stay near 1 ms",
+  );
+  // The 5K promise is ≤ 1.5 ms of audio-thread work for a *frame's* worth of
+  // cues; one frame never schedules more than a handful, so this measures a
+  // deliberately pessimistic burst.
+  budgets.push({ label: "audio cue synthesis (frame burst)", actualUs: cue * 1000, limitUs: 1500 });
+  // Leave nothing scheduled: the bench shares a process with nothing else, but a
+  // leaked timer would still keep the run alive.
+  cueAudio.cancelPending();
+  cueAudio.stopAllLoops();
+
+  console.log("  auto-quality stepper (one decision per frame)");
+  let qState = createQualityState("high");
+  const FRAMES = 500_000;
+  const stepper = measure(
+    "5N auto-quality step (per frame)",
+    FRAMES,
+    () => {
+      for (let i = 0; i < FRAMES; i++) {
+        qState = stepQuality(qState, i % 7 === 0 ? AUTO_QUALITY.slowFrameMs + 4 : 11, 16.7).state;
+      }
+      sink += QUALITY_ORDER.indexOf(qState.quality);
+    },
+    "once per rendered frame; must be free next to the render itself",
+  );
+  budgets.push({ label: "auto-quality step", actualUs: stepper * 1000, limitUs: 1 });
+  console.log(`  stepper settled at ${qState.quality} after ${qState.steps} automatic steps`);
 }
 
 // ------------------------------------------------------------------

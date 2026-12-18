@@ -166,6 +166,13 @@ function loadInitialSettings(): SettingsData {
   return sanitizeSettings(raw === null ? null : parseJson(raw));
 }
 
+/** Copy for an automatic tier change, so the HUD never shows a bare word. */
+function qualityNotice(quality: string): string {
+  if (quality === "low") return "QUALITY → LOW";
+  if (quality === "medium") return "QUALITY → MEDIUM";
+  return "QUALITY → HIGH";
+}
+
 /** The career blob, repaired from cache; a brand-new device gets today's defaults. */
 function loadInitialCareer(): CareerMeta {
   const storage = safeStorage();
@@ -750,6 +757,18 @@ function GameShell() {
         const id = flashId.current++;
         setFlashes((f) => [...f, { id, angle, amount: ev.ev.amount }]);
         setTimeout(() => setFlashes((f) => f.filter((x) => x.id !== id)), 950);
+        break;
+      }
+      case "quality": {
+        // The stepper moved the tier under the player. Say so: an unexplained
+        // resolution drop reads as a bug, an announced one reads as a feature.
+        setAnnounce({
+          title: qualityNotice(ev.quality),
+          sub: "AUTO-ADJUST · turn it off in Settings",
+          tone: ev.quality === "high" ? "good" : "info",
+          key: Date.now(),
+        });
+        setTimeout(() => setAnnounce((a) => (a && Date.now() - a.key > 3000 ? null : a)), 3400);
         break;
       }
       case "announce": {

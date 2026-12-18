@@ -375,6 +375,13 @@ export default function SettingsModal({ settings, onChange, onClose }: Props) {
               on={settings.autoSkipInsertion}
               onToggle={() => set("autoSkipInsertion", !settings.autoSkipInsertion)}
             />
+            {/* 5N: the stepper only ever moves the tier while this is on, so a
+                player who wants a fixed preset has one switch, not a fight. */}
+            <Toggle
+              label="AUTO-ADJUST QUALITY"
+              on={settings.autoQuality}
+              onToggle={() => set("autoQuality", !settings.autoQuality)}
+            />
           </Section>
 
           {/* ------------------------------------------------ keybinds */}

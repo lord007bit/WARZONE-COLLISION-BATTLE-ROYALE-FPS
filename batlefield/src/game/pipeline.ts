@@ -98,6 +98,128 @@ export function postBudget(quality: QualitySetting): PostBudget {
   }
 }
 
+// ------------------------------------------------------------
+// auto quality (task 5N)
+// ------------------------------------------------------------
+//
+// The stepper is a *pure function of frame time*: no timers, no `Date.now()`, no
+// reading the GPU. That is what makes it testable and what keeps it honest — a
+// frame either took longer than 19 ms or it did not.
+//
+// Rules, in order:
+//   * 19 ms (≈52 fps) sustained for 3 s → step one tier down;
+//   * 12 ms (≈83 fps) sustained for 12 s → step one tier up;
+//   * every step starts a cooldown, so a machine that sits exactly on a
+//     boundary cannot oscillate (hysteresis);
+//   * a locked stepper (the player chose a quality in Settings) never moves.
+//
+// The asymmetry is intentional: drop fast, climb slowly.
+
+export interface QualityStepState {
+  quality: QualitySetting;
+  /** Slow time accumulated towards a step down, in ms. */
+  slowMs: number;
+  /** Fast time accumulated towards a step up, in ms. */
+  fastMs: number;
+  /** Post-step cooldown, in ms; nothing accumulates while it is positive. */
+  cooldownMs: number;
+  /** True when the player pinned the quality in Settings. */
+  locked: boolean;
+  /** How many automatic steps have happened (telemetry). */
+  steps: number;
+}
+
+export const AUTO_QUALITY = {
+  /** A frame above this is "slow". */
+  slowFrameMs: 19,
+  /** …and this much slow time steps down one tier. */
+  slowForMs: 3_000,
+  /** A frame below this is "fast". */
+  fastFrameMs: 12,
+  /** …and this much fast time steps back up. */
+  fastForMs: 12_000,
+  /** Quiet period after any step, so the two thresholds cannot ping-pong. */
+  cooldownMs: 5_000,
+} as const;
+
+export const QUALITY_ORDER: readonly QualitySetting[] = ["low", "medium", "high"];
+
+export function createQualityState(quality: string, locked = false): QualityStepState {
+  return { quality: normalizeQuality(quality), slowMs: 0, fastMs: 0, cooldownMs: 0, locked, steps: 0 };
+}
+
+/**
+ * Feeds one frame to the stepper.
+ *
+ * `frameMs` is the wall-clock frame time and `dtMs` the same frame in ms; both
+ * are needed because a *stutter* must count for its real duration while a
+ * paused tab (a 4-second frame) must not instantly drop a tier — frames longer
+ * than `AUTO_QUALITY.slowFrameMs * 8` are treated as a hitch and ignored.
+ */
+export function stepQuality(
+  state: QualityStepState,
+  frameMs: number,
+  dtMs: number = frameMs,
+): { state: QualityStepState; changed: boolean } {
+  if (state.locked) return { state, changed: false };
+  if (!Number.isFinite(frameMs) || !Number.isFinite(dtMs) || frameMs <= 0 || dtMs <= 0) {
+    return { state, changed: false };
+  }
+  // Ignore tab-switch hitches: they say nothing about the machine.
+  if (frameMs > AUTO_QUALITY.slowFrameMs * 8) return { state, changed: false };
+
+  const cool = Math.max(0, state.cooldownMs - dtMs);
+  if (cool > 0) {
+    return { state: { ...state, cooldownMs: cool }, changed: false };
+  }
+
+  if (frameMs > AUTO_QUALITY.slowFrameMs) {
+    const slowMs = state.slowMs + dtMs;
+    if (slowMs < AUTO_QUALITY.slowForMs) {
+      return { state: { ...state, slowMs, fastMs: 0, cooldownMs: 0 }, changed: false };
+    }
+    const next = downOne(state.quality);
+    return {
+      state: { quality: next, slowMs: 0, fastMs: 0, cooldownMs: AUTO_QUALITY.cooldownMs, locked: false, steps: state.steps + 1 },
+      changed: next !== state.quality,
+    };
+  }
+
+  if (frameMs < AUTO_QUALITY.fastFrameMs) {
+    const fastMs = state.fastMs + dtMs;
+    if (fastMs < AUTO_QUALITY.fastForMs) {
+      return { state: { ...state, fastMs, slowMs: 0, cooldownMs: 0 }, changed: false };
+    }
+    const next = upOne(state.quality);
+    return {
+      state: { quality: next, slowMs: 0, fastMs: 0, cooldownMs: AUTO_QUALITY.cooldownMs, locked: false, steps: state.steps + 1 },
+      changed: next !== state.quality,
+    };
+  }
+
+  // Inside the comfortable band: decay both counters rather than resetting, so
+  // an alternating pattern still trends somewhere instead of freezing.
+  return {
+    state: {
+      ...state,
+      slowMs: Math.max(0, state.slowMs - dtMs * 0.5),
+      fastMs: Math.max(0, state.fastMs - dtMs * 0.5),
+      cooldownMs: 0,
+    },
+    changed: false,
+  };
+}
+
+function downOne(quality: QualitySetting): QualitySetting {
+  const index = QUALITY_ORDER.indexOf(quality);
+  return QUALITY_ORDER[Math.max(0, index - 1)];
+}
+
+function upOne(quality: QualitySetting): QualitySetting {
+  const index = QUALITY_ORDER.indexOf(quality);
+  return QUALITY_ORDER[Math.min(QUALITY_ORDER.length - 1, index + 1)];
+}
+
 const VIGNETTE_SHADER = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },

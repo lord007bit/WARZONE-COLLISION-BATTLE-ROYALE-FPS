@@ -126,6 +126,8 @@ export function sanitizeSettings(input: unknown): SettingsData {
   // Phase 5D: opt-in skip of the insertion cinematic. Absent in older profiles,
   // which is exactly the default (`false`).
   if (typeof input.autoSkipInsertion === "boolean") out.autoSkipInsertion = input.autoSkipInsertion;
+  // Phase 5N: the auto-quality stepper. Absent means on, which is the default.
+  if (typeof input.autoQuality === "boolean") out.autoQuality = input.autoQuality;
   // Always complete: a corrupt or missing map yields the shipped defaults, so
   // the player can always move.
   out.keybinds = sanitizeKeybinds(input.keybinds);
@@ -209,6 +211,12 @@ export function parseSettingsPatch(input: unknown): SettingsParseResult {
       continue;
     }
 
+    if (key === "autoQuality") {
+      if (typeof raw !== "boolean") return { ok: false, error: "settings.autoQuality must be a boolean" };
+      patch.autoQuality = raw;
+      continue;
+    }
+
     if (key === "keybinds") {
       const parsed = parseKeybinds(raw);
       if (!parsed.ok) return { ok: false, error: parsed.error };
@@ -241,6 +249,7 @@ export function settingsEqual(a: SettingsData, b: SettingsData): boolean {
     a.colorblind === b.colorblind &&
     a.subtitles === b.subtitles &&
     a.autoSkipInsertion === b.autoSkipInsertion &&
+    a.autoQuality === b.autoQuality &&
     a.cameraShake === b.cameraShake &&
     a.reticleScale === b.reticleScale &&
     a.recoilScale === b.recoilScale &&

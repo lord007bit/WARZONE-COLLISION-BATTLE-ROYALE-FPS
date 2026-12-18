@@ -9,22 +9,38 @@ versus claimed.
 
 ---
 
-## 1. The five quality gates
+## 1. The quality gate — one command
 
-Every change must pass all of these before it is pushed. Run them from `batlefield/`.
+There is no CI workflow in this repository. `npm run gate` **is** the gate, and every change must
+leave it green before it is pushed. Run it from `batlefield/`:
 
-| # | Command | Passing means |
+```bash
+npm run gate                      # all seven steps, one table, non-zero exit on any red
+npm run gate -- --list            # what it would run
+npm run gate -- --only test,soak  # a fast loop while iterating
+```
+
+It scrubs `DATABASE_URL` for every step, so a passing build can never be a connected database in
+disguise, and it prints a summary table rather than the first failure — one glance shows everything
+that is red.
+
+| # | Step | Passing means |
 |---|---|---|
-| 1 | `npx tsc --noEmit` | **zero output.** Strict mode, `noUncheckedIndexedAccess`-style care, no `any` |
+| 1 | `npx tsc --noEmit` | **zero output.** Strict mode, no `any`, no `@ts-ignore` |
 | 2 | `npx eslint .` | **zero output** — no errors *and* no warnings |
-| 3 | `npm test` | every check passes; the summary prints `All N checks passed across M suites.` |
-| 4 | `npm run build` | exit 0 **with `DATABASE_URL` unset** (offline builds are a hard requirement) |
-| 5 | `npm run test:soak` | `All N soak checks passed across 5 match lifecycles.` |
+| 3 | `npm test` | `All N checks passed across M suites.` |
+| 4 | `npm run test:soak` | `All N soak checks passed across 5 match lifecycles.` |
+| 5 | `npm run bench` | every row under its budget (a breach fails the run) |
+| 6 | `npm run db:roundtrip` | PGlite: schema, migrations, `400`s, legacy hydration |
+| 7 | `npx next build` | exit 0 **with `DATABASE_URL` unset** (offline builds are a hard requirement) |
 
-Plus, when the change touches the network or the database:
+Budget and delivery limits are tested, not remembered: `budget.test.ts` holds each quality tier to
+its draw/triangle envelope and measures the real tree against the JS/asset/font caps and **0 audio
+files**. `gate.test.ts` runs the gate itself as a subprocess, so `--only`/`--skip` cannot go green
+while running nothing.
 
-- `npm run bench` — quote the before/after numbers in the PR if you touched
-  `bots/`, `spatial/`, `loot/`, `particles/` or `player/`.
+Optionally, when the change touches the browser path:
+
 - `npm run test:e2e` — needs `npx playwright install chromium`. **If Chromium is missing the
   command skips and says so**; a skip is not a pass, and must not be described as one.
 

@@ -8,14 +8,76 @@ Audit baseline: commit `d4925fe`, branch `arena/de0638a4-warzone-collision-battl
 
 **Phase 4 (migrating to the quarantined v2 engine) has not been started.** Everything in this file describes the live v1 tree plus the Phase 0–3 remediation on top of it.
 
-**Current state (2026-12-17): Waves I–IV of `ELEVATION_PLAN.md` are shipped** — 5A/5B/5C on the
+**Current state (2026-12-17): Waves I–V-Core of `ELEVATION_PLAN.md` are shipped** — 5A/5B/5C on the
 feel pass, 5D/5E/5F on the insertion, economy and endgame, 5G.0/5G/5H on brightness, landmarks,
-interiors and the information layer, then 5I and 5J on the tactical AI and vehicles 2.0. The per-phase
-records live in `ELEVATION_PLAN.md` §13.6 (Wave I), §13.7 (Wave II), §13.8 (Wave III) and §13.9
-(Wave IV); this file keeps the feature matrix honest about what those waves changed. Wave V (5K+) has
-deliberately **not** been started: the playtest after 5J is the gate, per the plan's cadence rule.
+interiors and the information layer, 5I and 5J on the tactical AI and vehicles 2.0, and then Wave V-Core
+(5K cinema audio, 5L progression + AAA UI, 5N hardening and ship). The per-phase records live in
+`ELEVATION_PLAN.md` §13.6 (Wave I), §13.7 (Wave II), §13.8 (Wave III), §13.9 (Wave IV) and §13.10
+(Wave V-Core); this file keeps the feature matrix honest about what those waves changed.
+
+**Wave V-Core is complete and the next step is a human playtest — not another phase.** `5M`
+(online 2.0 prediction) is **deliberately deferred** (see §0.8 and `ELEVATION_PLAN.md` §13.10): the
+online model is still the polling transport of §8, and this build makes no claim beyond it.
 
 ---
+
+## 0.8 Wave V-Core — Elevation phases 5K, 5L, 5N (applied 2026-12-17)
+
+Scope executed: **5K (cinema-grade procedural audio) → 5L (progression + AAA UI) → 5N (hardening,
+telemetry, ship)**, one clean commit per phase, the full gate re-run at every boundary.
+
+| Phase | Commit | Player-visible result |
+|---|---|---|
+| 5K — audio | `f57b3f0` | The island has rooms: open air / interior / bunker reverb (RT60 1.1 / 0.55 / 2.4 s) crossfading in 0.35 s, walls that cost 6 dB and 1.2 kHz, distance air absorption, supersonic cracks and whiz-bys, five material footsteps, armour crack vs flesh thud vs headshot chime, a 3-D supply-chest hum, gas-mask breath over a muffled bus, and a heartbeat that climbs 60 → 104 BPM with the music ducking under it. Victory/defeat/draw stingers, a five-sound UI kit, and subtitles for every gameplay cue |
+| 5L — progression + UI | `2219eba` | 18 medals (150–1 200 XP, paid once ever), 24 daily orders (3 a day, deterministic per UTC day, claim-once), 12 perks over three tiers with every axis capped at ±8 %, 8 medal-gated calling cards; a career panel with dossier / medals / dailies / perks / trends; an **armory firing range** on the same WebGL preview (damage, headshot and TTK from the shipped ballistics); medal toasts; best-moment and next-unlock on the end screen; today's orders and the calling card on the deploy screen; a 3-2-1 host countdown in online rooms |
+| 5N — hardening + ship | *(this commit)* | `npm run gate` — seven steps, one table, non-zero exit, `DATABASE_URL` scrubbed; an auto-quality stepper (> 19 ms for 3 s steps down, < 12 ms for 12 s steps up, 5 s hysteresis, Settings lock, announced never silent); F1 telemetry with a frame graph, heap and **audio** rows (loops, timers, convolvers, zone, peak, mask); four new bench rows with budgets; `budget.test.ts` (per-tier draw/triangle envelopes + real-tree JS/asset/font caps + 0 audio files) and `gate.test.ts` |
+
+### Systems added to the live tree (Wave V-Core)
+
+| File | Phase | Role |
+|---|---|---|
+| `src/game/acoustics.ts` | 5K | `zoneAt` / `volumeAt`, `occlusion`, `airAbsorb`, `heartbeatBpm`, the zone IR table (4 shared convolvers) |
+| `src/game/audio.ts` (extended) | 5K | Zone crossfades, occlusion filter, mask bus, heartbeat bed, 3-D hum, `uiCue` kit, three stingers, `telemetry` |
+| `src/lib/medals.ts` | 5L | 18 medals, 24 challenges, deterministic daily draw, claim-once, 8 calling cards |
+| `src/lib/perks.ts` | 5L | 12 perks / 3 tiers, `PERK_CAPS`, additive-then-clamped `perkEffects`, strict `parsePerks` |
+| `src/lib/career-meta.ts` | 5L | `CareerMeta` (medals, board, perks, card, `pendingXp`), strict parse / lenient sanitize, canonical compare, `warzone.career.v1` |
+| `src/lib/career-charts.ts` | 5L | Placement (field-normalised), K/D and accuracy series with 0..N match handling |
+| `src/lib/range.ts` | 5L | Armory damage / headshot / TTK from `weaponStats` + the engine's falloff curve |
+| `src/lib/highlights.ts` | 5L | Best moment + nearest unlock |
+| `src/components/{ArmoryRange,CareerCharts,MedalToast,CallingCard}.tsx` | 5L | The new UI surfaces |
+| `drizzle/0002_quick_stingray.sql` | 5L | `ALTER TABLE "profiles" ADD COLUMN "career" jsonb` (additive, nullable) |
+| `scripts/gate.ts` | 5N | The seven-step green board |
+| `src/game/pipeline.ts` (extended) | 5N | `AUTO_QUALITY`, `createQualityState`, `stepQuality` (pure) |
+| `scripts/tests/suites/{career,budget,gate}.test.ts` | 5L / 5N | 36 new checks for the career layer, the budgets and the gate |
+
+### Verification at the Wave V-Core boundary (exact commands, run in `batlefield/`)
+
+| Gate | Command | Result |
+|---|---|---|
+| Types | `npx tsc --noEmit` | **0 errors** (strict, no `any`, no suppressions) |
+| Lint | `npx eslint .` | **0 errors / 0 warnings** |
+| Unit + suite tests | `npm test` | **635 checks across 57 suites** (5L added `career` 24; 5N added `budget` 6 and `gate` 4) |
+| Soak | `npm run test:soak` | **312 470 checks**, 5 lifecycles, **89 counters**, 0 leaks (`scene.children.length === 0`), 0 NaN, 0 surviving loops/timers |
+| Bench | `npm run bench` | **PASS** all budgets — AI 84.5–109.1 µs (150), cover 1.7 µs (8), 5J frame add 31.9 µs (350), **recoil 62 ns (2 µs)**, **smoke LOS 1.9 µs (6 µs)**, **audio cue burst 47.1 µs (1 500 µs)**, **auto-quality 61 ns (1 µs)** |
+| DB round-trip | `npm run db:roundtrip` | **77/77** — including the 5L career blob, 11 malformed career payloads → `400`, claim-once, day rollover and legacy `NULL` hydration |
+| Build | `env -u DATABASE_URL npx next build` | **exit 0**, 7 routes, **1 859 KB** of JS chunks (cap 4 800 KB) |
+| Everything | `npm run gate` (from `rm -rf .next`) | **GATE GREEN — 7 of 7 in 71.7 s** |
+
+### Deferred on purpose
+
+| Item | Status | Why, and what would change it |
+|---|---|---|
+| **5M — Online 2.0 prediction** | ⛔ **deferred, not attempted** | Server-authoritative movement with client prediction and rollback is a rewrite of the netcode, the room model and the hit path, and the plan's cadence rule says the human playtest decides whether the co-op prototype is worth that. The online path is unchanged: polling, client-authoritative movement, victim-authoritative damage, no rollback, no anti-cheat — stated in `README.md` and `docs/ARCHITECTURE.md` §8 |
+
+### Feature-matrix deltas from Wave V-Core
+
+| Item | Was | Now |
+|---|---|---|
+| Sound | 🟡 100 % procedural | ✅ procedural **and** positional: rooms, occlusion, air, materials, tension, mask, stingers |
+| Progression | 🟡 levels/XP only | ✅ medals, dailies, perks, calling cards, career trends, armory range |
+| Lobby / career UI | 🟡 no career screens | ✅ DOSSIER / MEDALS / DAILIES / PERKS / TRENDS |
+| Verification | 🟡 manual gate list | ✅ one command, one table, non-zero exit, budgets and the gate itself under test |
+| Online model | 🟠 polling prototype | 🟠 unchanged — **5M deferred** |
 
 ## 0.7 Wave IV — Elevation phases 5I, 5J (applied 2026-12-17)
 

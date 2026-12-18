@@ -546,6 +546,12 @@ export interface SettingsData {
    * seen it enough.
    */
   autoSkipInsertion: boolean;
+  /**
+   * Let the engine drop or raise the quality tier on its own when frames miss
+   * the budget (task 5N). Default **on**; turning it off pins whatever tier is
+   * selected, which is the "Settings lock" the stepper respects.
+   */
+  autoQuality: boolean;
   /** Per-action key map; always complete (see `lib/keybinds.ts`). */
   keybinds: Keybinds;
 }
@@ -568,6 +574,7 @@ export const DEFAULT_SETTINGS: SettingsData = {
   recoilScale: 1,
   exposure: 1,
   autoSkipInsertion: false,
+  autoQuality: true,
   keybinds: defaultKeybinds(),
 };
 
@@ -604,6 +611,8 @@ export type UIEvent =
   | { type: "killfeed"; entry: KillEntry }
   | { type: "damageFlash"; ev: DamageEvent }
   | { type: "matchEnd"; stats: MatchEndStats }
+  /** The auto-quality stepper moved the tier (5N); `reason` is always "auto". */
+  | { type: "quality"; quality: "low" | "medium" | "high"; reason: "auto" }
   | { type: "announce"; title: string; sub?: string; tone?: "info" | "warn" | "good" }
   | { type: "killConfirm"; victim: string; headshot: boolean }
   | { type: "contract"; contracts: ContractState[] }

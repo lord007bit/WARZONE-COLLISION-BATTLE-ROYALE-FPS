@@ -17,6 +17,7 @@
     "db:studio": "drizzle-kit studio",
     "db:migrate": "drizzle-kit migrate",
     "test": "tsx scripts/tests/run.ts",
+    "gate": "tsx scripts/gate.ts",
     "test:soak": "tsx scripts/soak.ts",
     "db:roundtrip": "tsx scripts/db-roundtrip.ts",
     "test:e2e": "tsx scripts/e2e.ts",

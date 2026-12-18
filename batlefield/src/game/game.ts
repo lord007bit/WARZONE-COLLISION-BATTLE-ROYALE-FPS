@@ -27,7 +27,7 @@ import { CoverField } from "./ai/cover";
 import { PERCEPTION, suppressionSpread, suppress } from "./ai/perception";
 import { SQUAD, type SquadCallout } from "./ai/squads";
 import { contourLines, footprintsFrom, subAreaAt, visibleSubAreas, type ContourLine, type Footprint } from "./cartography";
-import { RenderPipeline, skyKindFor } from "./pipeline";
+import { AUTO_QUALITY, RenderPipeline, createQualityState, skyKindFor, stepQuality, type QualityStepState } from "./pipeline";
 import {
   WEATHERS,
   buildWeatherTimeline,
@@ -297,6 +297,18 @@ export class Game {
   perfVisible = false;
   /** Called by the F1 overlay toggle so React can re-render its HUD layer. */
   onPerfToggle: ((visible: boolean) => void) | null = null;
+  /** Audio-thread telemetry, surfaced by the F1 overlay (5N). */
+  get audioTelemetry() {
+    return audio.telemetry;
+  }
+  /**
+   * The 5N auto-quality stepper. It sees every frame, moves at most one tier
+   * per cooldown and never touches the lighting rig — `applyQuality` does the
+   * work and it is the same path a player's Settings change takes.
+   */
+  private qualityState: QualityStepState = createQualityState("high");
+  /** Last automatic step, for the overlay ("AUTO → MEDIUM"). */
+  autoQualityNotice: { quality: string; at: number } | null = null;
   /** What the optic overlay should draw this frame (published to the HUD). */
   opticFx: { spec: OpticSpec; ads: number; scale: number } | null = null;
   /** Scratch Euler for aiming a throw without allocating (task 5C). */
@@ -462,6 +474,9 @@ export class Game {
     this.canvas = canvas;
     this.emit = emit;
     this.settings = settings;
+    // Seed the stepper at the tier the profile ships with, locked if the player
+    // has auto-adjust off.
+    this.qualityState = createQualityState(settings.quality, !settings.autoQuality);
     this.controls = new PointerControl(canvas, {
       onLook: (dx, dy) => this.applyLook(dx, dy),
       onModeChange: (mode) => this.onLookModeChange(mode),
@@ -628,6 +643,12 @@ export class Game {
 
   setSettings(s: SettingsData) {
     this.settings = s;
+    // A manual tier choice re-seeds the stepper at that tier: the player's
+    // choice is the new baseline, and an unlock clears the accumulated drift.
+    if (this.qualityState.quality !== s.quality) {
+      this.qualityState = { ...createQualityState(s.quality, !s.autoQuality), steps: this.qualityState.steps };
+    }
+    this.qualityState.locked = !s.autoQuality;
     this.applyQuality();
     if (this.phase === "menu") this.camera.fov = s.fov;
     this.camera.updateProjectionMatrix();
@@ -3580,6 +3601,10 @@ export class Game {
       this.perf.countersFrom(this.renderer.info);
     }
 
+    // 5N: one frame-time sample per rendered frame. `dt` is clamped to 50 ms
+    // for the simulation, so the raw measurement is passed separately.
+    this.autoQualityStep(dt);
+
     // HUD at ~12Hz
     this.hudAcc += dt;
     if (this.hudAcc > 0.08) {
@@ -3593,6 +3618,31 @@ export class Game {
     this.input.lookDY = 0;
     this.input.justPressed.clear();
   };
+
+  /**
+   * Feeds the stepper one frame and applies a tier change.
+   *
+   * Locked while the player has auto-adjust off, while paused, and in the menu:
+   * a menu frame is not representative of a match and stepping there would
+   * silently change the preset a player picked.
+   */
+  private autoQualityStep(dt: number): void {
+    if (!this.settings.autoQuality) return;
+    if (this.paused || this.phase === "menu") return;
+    // What this frame actually took: CPU work measured so far plus the gap we
+    // already waited for. The GPU cost lands in the same wall clock gap, so the
+    // frame time is the honest number.
+    const frameMs = dt * 1000;
+    // The stepper is fed the *frame* time; `dt` is already clamped to 50 ms by
+    // the loop, which is exactly the hitch guard the stepper wants.
+    const result = stepQuality(this.qualityState, frameMs, Math.min(frameMs, AUTO_QUALITY.slowForMs));
+    this.qualityState = result.state;
+    if (!result.changed) return;
+    this.settings = { ...this.settings, quality: result.state.quality };
+    this.applyQuality();
+    this.autoQualityNotice = { quality: result.state.quality, at: this.time };
+    this.emit({ type: "quality", quality: result.state.quality, reason: "auto" });
+  }
 
   private updateMenu(dt: number) {
     this.menuAngle += dt * 0.03;

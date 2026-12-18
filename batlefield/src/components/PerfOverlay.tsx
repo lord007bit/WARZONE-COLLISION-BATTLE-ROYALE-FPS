@@ -54,8 +54,19 @@ function Graph({ history, budget }: { history: readonly number[]; budget: PerfBu
   );
 }
 
+/** Audio-thread rows (5N): the four things the 5K budget promises. */
+interface AudioTelemetry {
+  loops: number;
+  timers: number;
+  convolvers: number;
+  zone: string;
+  masked: boolean;
+  peak: number;
+}
+
 export function PerfOverlay({ visible, gameRef, preset = "high", onClose }: PerfOverlayProps) {
   const [snap, setSnap] = useState<PerfSnapshot | null>(null);
+  const [audioTel, setAudioTel] = useState<AudioTelemetry | null>(null);
   const budget = PERF_BUDGETS[preset];
 
   useEffect(() => {
@@ -69,6 +80,10 @@ export function PerfOverlay({ visible, gameRef, preset = "high", onClose }: Perf
       if (!game) return;
       const heap = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? 0;
       setSnap(game.perf.snapshot(heap));
+      // Audio lives outside the renderer, so it is sampled alongside: loops and
+      // timers must return to zero after every cue, and the convolver count is
+      // the shared-reverb budget (≤ 4, never one per sound).
+      setAudioTel(game.audioTelemetry);
     }, 200);
     return () => window.clearInterval(id);
   }, [visible, gameRef]);
@@ -116,7 +131,21 @@ export function PerfOverlay({ visible, gameRef, preset = "high", onClose }: Perf
           {snap && snap.heapMb > 0 && (
             <>
               <span className="text-white/45">HEAP</span>
-              <span className="text-right">{snap.heapMb.toFixed(0)} MB</span>
+              <span className="text-right">{snap.heapMb.toFixed(1)} MB</span>
+            </>
+          )}
+          {audioTel && (
+            <>
+              <span className="text-white/45">AUDIO</span>
+              <span className={`text-right ${audioTel.loops === 0 && audioTel.timers === 0 ? "text-white/80" : "text-[var(--warn,#ffae3d)]"}`}>
+                {audioTel.loops} LOOPS · {audioTel.timers} TIMERS
+              </span>
+              <span className="text-white/45">REVERB</span>
+              <span className="text-right">{audioTel.convolvers} CONV · {audioTel.zone.toUpperCase()}</span>
+              <span className="text-white/45">MIX</span>
+              <span className={`text-right ${audioTel.peak > 1 ? "text-[var(--danger)]" : "text-[var(--good)]"}`}>
+                PEAK {audioTel.peak.toFixed(2)}{audioTel.masked ? " · MASKED" : ""}
+              </span>
             </>
           )}
         </div>
